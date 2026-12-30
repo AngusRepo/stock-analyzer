@@ -1757,7 +1757,9 @@ def test_d1_cu_formula_with_sibling_shadow_and_15pct_headroom(tmp_path: Path) ->
 
 
 def test_a1_b2_b3_b5_c2_d2_f4_guards(tmp_path: Path) -> None:
-    # A1: Real repo r33_colab_equivalence_v1.json has empty `<lock>|A100` -> preflight MUST fail closed!
+    # A1: Real repo r33_colab_equivalence_v1.json has empty `<lock>|A100`:
+    # - `kind="full_fit"` MUST fail closed!
+    # - `kind="oof"` warns with `missing_from_table` without blocking boot (SA 12/30 ruling).
     env = _make_base_env(tmp_path, use_real_empty_equiv_table=True)
     cfg: MonthlyDirectConfig = env["config"]
     bucket: FakeGcsBucket = env["bucket"]
@@ -1772,7 +1774,30 @@ def test_a1_b2_b3_b5_c2_d2_f4_guards(tmp_path: Path) -> None:
     )
     _seed_oof_gcs_request(bucket, fixture)
 
-    pre_a1 = run_preflight(
+    ff_fixture = build_full_fit_outbox_fixture(
+        tmp_path / "fx_a1_ff",
+        cohort_id=cohort_id,
+        producer_sha=PRODUCER_SHA,
+        runtime=RUNTIME_A100,
+        release_models=("LightGBM", "TabM"),
+    )
+    _seed_full_fit_gcs_request(bucket, ff_fixture)
+
+    pre_a1_ff = run_preflight(
+        cfg,
+        gcs_store=gcs_store,
+        cohort_id=cohort_id,
+        kind="full_fit",
+        target="formal",
+        now_utc=datetime(2027, 1, 3, 18, 30, 0, tzinfo=timezone.utc),
+        adc_checker=_ok_adc,
+        colab_auth_checker=_ok_colab,
+        verify_pkgs_checker=_ok_pkgs,
+    )
+    assert not pre_a1_ff.ok
+    assert any("cross_env_full_fit_guard_blocked" in e for e in pre_a1_ff.errors)
+
+    pre_a1_oof = run_preflight(
         cfg,
         gcs_store=gcs_store,
         cohort_id=cohort_id,
@@ -1783,8 +1808,12 @@ def test_a1_b2_b3_b5_c2_d2_f4_guards(tmp_path: Path) -> None:
         colab_auth_checker=_ok_colab,
         verify_pkgs_checker=_ok_pkgs,
     )
-    assert not pre_a1.ok
-    assert any("cross_env_full_fit_guard_blocked" in e for e in pre_a1.errors)
+    assert pre_a1_oof.ok, f"OOF preflight should warn (not block) on missing_from_table: {pre_a1_oof.errors}"
+    assert not any("cross_env_full_fit_guard_blocked" in e for e in pre_a1_oof.errors)
+    assert pre_a1_oof.cross_env_guard.get("oof_preflight_allowed") is True
+    assert pre_a1_oof.cross_env_guard.get("oof_warn_models")
+    assert all(v == "missing_from_table" for v in pre_a1_oof.cross_env_guard["oof_warn_models"].values())
+    assert any("oof_candidates_uneligible_for_full_fit:" in w for w in pre_a1_oof.warnings)
 
     # B2: Boot ledger with 0644 permissions -> fails closed AND does NOT chmod!
     os.chmod(env["boot_ledger"], 0o644)

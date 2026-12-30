@@ -39,7 +39,7 @@ from .config import (
     validate_target_and_cohort,
 )
 from .heartbeat import MonthlyHeartbeatClient
-from .preflight import load_and_verify_request, run_preflight
+from .preflight import FULL_FIT_GPU_TYPE_OPERATOR_NOTICE, load_and_verify_request, run_preflight
 from .prepare import run_prepare
 from .publish import run_publish
 from .release import run_release_reservation
@@ -389,6 +389,14 @@ def main(
                 manual_shadow_prefix=args.shadow_prefix,
                 request_path_override=args.request_path,
             )
+            print(FULL_FIT_GPU_TYPE_OPERATOR_NOTICE, file=sys.stderr)
+            oof_warns = report.cross_env_guard.get("oof_warn_models")
+            if isinstance(oof_warns, dict) and oof_warns:
+                listed = ", ".join(f"{m} ({v})" for m, v in sorted(oof_warns.items()))
+                print(
+                    f"[preflight][WARNING] OOF 候選模型不具正式 full_fit 資格（開機不擋，若選入名單才擋）：{listed}",
+                    file=sys.stderr,
+                )
             print(json.dumps(report.to_dict(), sort_keys=True, indent=2, ensure_ascii=False))
             return 0 if report.ok else 1
 
@@ -416,6 +424,15 @@ def main(
                 manual_shadow_prefix=args.shadow_prefix,
                 request_path_override=args.request_path,
             )
+            print(FULL_FIT_GPU_TYPE_OPERATOR_NOTICE, file=sys.stderr)
+            if res_start.oof_warn_models:
+                listed = ", ".join(
+                    f"{m} ({v})" for m, v in sorted(res_start.oof_warn_models.items())
+                )
+                print(
+                    f"[start][WARNING] OOF 候選模型不具正式 full_fit 資格（開機不擋，若選入名單才擋）：{listed}",
+                    file=sys.stderr,
+                )
             print(json.dumps(res_start.to_dict(), sort_keys=True, indent=2, ensure_ascii=False))
             return 0 if res_start.ok else 1
 

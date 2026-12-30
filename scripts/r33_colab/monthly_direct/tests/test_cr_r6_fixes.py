@@ -65,6 +65,7 @@ for _p in (str(REPO_ROOT), str(CONTROLLER_DIR)):
         sys.path.insert(0, _p)
 
 from scripts.r33_colab.monthly_direct import config as md_config_mod
+from scripts.r33_colab.monthly_direct import preflight as md_preflight_mod
 from scripts.r33_colab.monthly_direct import release as md_release_mod
 from scripts.r33_colab.monthly_direct.auth import (
     ConsumedGrantStore,
@@ -72,7 +73,11 @@ from scripts.r33_colab.monthly_direct.auth import (
 )
 from scripts.r33_colab.monthly_direct.cli import main as cli_main
 from scripts.r33_colab.monthly_direct.config import MonthlyDirectConfig
-from scripts.r33_colab.monthly_direct.preflight import load_and_verify_request, run_preflight
+from scripts.r33_colab.monthly_direct.preflight import (
+    FULL_FIT_GPU_TYPE_OPERATOR_NOTICE,
+    load_and_verify_request,
+    run_preflight,
+)
 from scripts.r33_colab.monthly_direct.release import run_release_reservation
 from scripts.r33_colab.monthly_direct.start import run_start
 from scripts.r33_colab.monthly_direct.state import (
@@ -97,11 +102,15 @@ from scripts.r33_colab.monthly_direct.tests.test_monthly_direct import (
     _ok_adc,
     _ok_colab,
     _ok_pkgs,
+    _seed_full_fit_gcs_request,
     _seed_oof_gcs_request,
     _write_auth_file,
 )
 from scripts.r33_colab.poller.c3_adapter import default_pid_start_time
-from scripts.r33_colab.verify_publish.tests.conftest import build_oof_outbox_fixture
+from scripts.r33_colab.verify_publish.tests.conftest import (
+    build_full_fit_outbox_fixture,
+    build_oof_outbox_fixture,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -983,7 +992,10 @@ def test_r6_sa2_partial_reservation_refuses_release_and_status_gives_new_grant_g
 def test_r6_sa3_preflight_models_not_equivalent_includes_exact_blocked_model_names(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """SA Ruling #3 Suggestion 2: preflight `errors` lists exact blocked model names in `models_not_equivalent`."""
+    """SA Ruling #3 Suggestion 2 + 12/30 SA OOF/full_fit split:
+    - `full_fit` preflight `errors` lists exact blocked model names in `models_not_equivalent` and blocks;
+    - `oof` preflight downgrades `grade_D` and `missing_from_table` to warnings with exact names and passes.
+    """
     env = _make_base_env(tmp_path, target_is_shadow=True, monkeypatch=monkeypatch)
     cfg: MonthlyDirectConfig = env["config"]
     bucket: FakeGcsBucket = env["bucket"]
@@ -998,22 +1010,55 @@ def test_r6_sa3_preflight_models_not_equivalent_includes_exact_blocked_model_nam
     )
     _seed_oof_gcs_request(bucket, fx)
 
+    loaded = load_and_verify_request(store, cohort_id=cohort, kind="oof")
+    roster = tuple(loaded.models)
+    assert len(roster) >= 2
+    model_d = roster[0]
+    model_missing = roster[1]
+
+    fx_ff = build_full_fit_outbox_fixture(
+        tmp_path / "fx_sugg2_ff",
+        cohort_id=cohort,
+        producer_sha=PRODUCER_SHA,
+        runtime=RUNTIME_A100,
+        release_models=("LightGBM",),
+    )
+    fx_ff["full_fit_request"]["release_training_contract"]["models"] = list(roster)
+    _seed_full_fit_gcs_request(bucket, fx_ff)
+
     # Modify shadow equivalence table: make one model Grade D and drop another model completely!
     eq_path = Path(cfg.equivalence_table_path)  # type: ignore[arg-type]
     eq_doc = json.loads(eq_path.read_text(encoding="utf-8"))
     key = f"{cfg.lock_sha256}|A100"
     entry = dict(eq_doc[key])
-    loaded = load_and_verify_request(store, cohort_id=cohort, kind="oof")
-    roster = sorted(loaded.models)
-    assert len(roster) >= 2
-    model_d = roster[0]
-    model_missing = roster[1]
     entry[model_d] = "D"
     entry.pop(model_missing, None)
     eq_doc[key] = entry
     eq_path.write_text(json.dumps(eq_doc, sort_keys=True, indent=2), encoding="utf-8")
 
-    pre = run_preflight(
+    # 1. full_fit MUST block and list exact blocked model names in errors.
+    pre_ff = run_preflight(
+        cfg,
+        gcs_store=store,
+        cohort_id=cohort,
+        kind="full_fit",
+        target="shadow",
+        now_utc=datetime(2027, 1, 3, 18, 30, 0, tzinfo=timezone.utc),
+        adc_checker=_ok_adc,
+        colab_auth_checker=_ok_colab,
+        verify_pkgs_checker=_ok_pkgs,
+    )
+    assert pre_ff.ok is False
+    blocked_dict = pre_ff.cross_env_guard.get("blocked_models")
+    assert isinstance(blocked_dict, dict)
+    assert set(blocked_dict.keys()) == {model_d, model_missing}
+    expected_suffix = f"models_not_equivalent:{','.join(sorted([model_d, model_missing]))}"
+    matching_errs = [e for e in pre_ff.errors if expected_suffix in e]
+    assert matching_errs, f"Expected {expected_suffix!r} in preflight errors, got {pre_ff.errors!r}"
+    assert any(e.startswith("cross_env_full_fit_guard_blocked:") for e in matching_errs)
+
+    # 2. oof MUST NOT block on grade_D / missing_from_table, and MUST record exact model names in warnings.
+    pre_oof = run_preflight(
         cfg,
         gcs_store=store,
         cohort_id=cohort,
@@ -1024,14 +1069,17 @@ def test_r6_sa3_preflight_models_not_equivalent_includes_exact_blocked_model_nam
         colab_auth_checker=_ok_colab,
         verify_pkgs_checker=_ok_pkgs,
     )
-    assert pre.ok is False
-    blocked_dict = pre.cross_env_guard.get("blocked_models")
-    assert isinstance(blocked_dict, dict)
-    assert set(blocked_dict.keys()) == {model_d, model_missing}
-    expected_suffix = f"models_not_equivalent:{','.join(sorted([model_d, model_missing]))}"
-    matching_errs = [e for e in pre.errors if expected_suffix in e]
-    assert matching_errs, f"Expected {expected_suffix!r} in preflight errors, got {pre.errors!r}"
-    assert any(e.startswith("cross_env_full_fit_guard_blocked:") for e in matching_errs)
+    assert pre_oof.ok is True, f"OOF should warn, not block: {pre_oof.errors}"
+    assert pre_oof.cross_env_guard.get("oof_preflight_allowed") is True
+    assert pre_oof.cross_env_guard.get("oof_warn_models") == {
+        model_d: "grade_D",
+        model_missing: "missing_from_table",
+    }
+    assert pre_oof.cross_env_guard.get("oof_warn_model_names") == sorted([model_d, model_missing])
+    assert any(
+        "oof_candidates_uneligible_for_full_fit:" in w and model_d in w and model_missing in w
+        for w in pre_oof.warnings
+    )
 
 
 def test_r6_sa3_dead_release_audit_content_check_removed(
@@ -1096,3 +1144,532 @@ def test_r6_sa3_dead_release_audit_content_check_removed(
     )
     assert res.ok is True
     assert res.eligible is True
+
+
+# ---------------------------------------------------------------------------
+# 7. SA 2026-12-30 Pre-Launch OOF Grade-D / Missing Warning Split (6-Point Ruling):
+#    1. `kind=oof`: `grade_D` and `missing_from_table` become warnings (do NOT block boot),
+#       listed in receipt and screen output.
+#    2. All other failures STILL block on `kind=oof` (unreadable table, SHA mismatch,
+#       missing lock, mixed GPU, tree Grade R, invalid model name, empty roster).
+#    3. `kind=full_fit`: unchanged — any `D` or `missing_from_table` still blocks.
+#    4. `evaluate_cross_env_full_fit_guard` is untouched.
+#    5. Screen adds exact operator notice:
+#       "正式模型機型 A100 是本程式的設定，派工端要另外確認 OOF_MATERIALIZE_FULL_FIT_GPU_TYPE=A100"
+#    6. 30-candidate (incl. 4 Grade-D) tests + counterexamples.
+# ---------------------------------------------------------------------------
+
+_A100_30_MODEL_GRADES: dict[str, str] = {
+    # 10 Grade E (LightGBM family)
+    "LightGBM": "E",
+    "LightGBM_CHIPFUND": "E",
+    "LightGBM_CHIPFUND_MKT16O": "E",
+    "LightGBM_H20": "E",
+    "LightGBM_H20_MKT16O": "E",
+    "LightGBM_MKT0": "E",
+    "LightGBM_NOETF": "E",
+    "LightGBM_NOETF_CRASH": "E",
+    "LightGBM_NOTECH": "E",
+    "LightGBM_NOTECH_MKT16O": "E",
+    # 7 Grade N (ExtraTrees family)
+    "ExtraTrees": "N",
+    "ExtraTrees_MKT0": "N",
+    "ExtraTrees_MKT16": "N",
+    "ExtraTrees_MKT16O": "N",
+    "ExtraTrees_MKT18": "N",
+    "ExtraTrees_MKT18O": "N",
+    "ExtraTrees_MKT9": "N",
+    # 9 Grade R (non-tree NN/sequence/tabular)
+    "ALSTM": "R",
+    "MASTER": "R",
+    "MASTER_MKT16O": "R",
+    "MASTER_RESID3": "R",
+    "MASTER_RESID3_MKT16O": "R",
+    "ModernNCA": "R",
+    "ModernNCA_MKT16O": "R",
+    "TabM": "R",
+    "TabM_MKT9": "R",
+    # 4 Grade D (OOF candidates, NOT eligible for formal full_fit)
+    "GNN": "D",
+    "PatchTST": "D",
+    "TimeXer": "D",
+    "iTransformer": "D",
+}
+_FOUR_GRADE_D_MODELS: tuple[str, ...] = ("GNN", "PatchTST", "TimeXer", "iTransformer")
+
+
+def _write_30_model_equiv_table(eq_path: Path, lock_sha256: str, grades: dict[str, str] | None = None) -> None:
+    table_grades = dict(_A100_30_MODEL_GRADES if grades is None else grades)
+    row = {"evidence": "audits/r33-colab-a100-w6-20261230/REPORT.md", **table_grades}
+    doc = {f"{lock_sha256}|A100": row}
+    eq_path.write_text(json.dumps(doc, sort_keys=True, indent=2), encoding="utf-8")
+
+
+def _seed_30_model_oof_and_full_fit(
+    tmp_path: Path,
+    bucket: FakeGcsBucket,
+    cohort: str,
+    models: tuple[str, ...] | None = None,
+) -> tuple[str, str, str, str]:
+    from services.alpha_model_roster import R33_SLOT_ORDER
+
+    if models is None:
+        eff_models = tuple(m for m in R33_SLOT_ORDER if m in _A100_30_MODEL_GRADES)
+        assert len(eff_models) == 30
+    else:
+        eff_models = tuple(models)
+
+    fx_oof = build_oof_outbox_fixture(
+        tmp_path / f"fx_oof_{cohort}",
+        cohort_id=cohort,
+        producer_sha=PRODUCER_SHA,
+        runtime=RUNTIME_A100,
+        window_ids=(0,),
+    )
+    fx_oof["oof_request"]["models"] = list(eff_models)
+    fx_oof["oof_request"]["challenger_models"] = []
+    _, oof_req_sha, oof_rk = _seed_oof_gcs_request(bucket, fx_oof)
+
+    fx_ff = build_full_fit_outbox_fixture(
+        tmp_path / f"fx_ff_{cohort}",
+        cohort_id=cohort,
+        producer_sha=PRODUCER_SHA,
+        runtime=RUNTIME_A100,
+        release_models=("LightGBM",),
+    )
+    fx_ff["full_fit_request"]["release_training_contract"]["models"] = list(eff_models)
+    _, ff_req_sha, ff_rk = _seed_full_fit_gcs_request(bucket, fx_ff)
+    return oof_req_sha, oof_rk, ff_req_sha, ff_rk
+
+
+def test_r7_oof_30_candidates_with_4_grade_d_passes_warns_and_shows_notice(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """SA 12/30 #1/#5/#6: 30-candidate OOF incl. 4 Grade-D models passes preflight & dry-run start,
+    records all 4 in receipt/warnings, and prints exact A100 operator notice + warnings to screen.
+    """
+    assert len(_A100_30_MODEL_GRADES) == 30
+    env = _make_base_env(tmp_path, target_is_shadow=True, monkeypatch=monkeypatch)
+    cfg: MonthlyDirectConfig = env["config"]
+    bucket: FakeGcsBucket = env["bucket"]
+    store: FakeGcsStore = env["gcs_store"]
+    cohort = "shadow-2027-01-30models"
+
+    eq_path = Path(cfg.equivalence_table_path)  # type: ignore[arg-type]
+    _write_30_model_equiv_table(eq_path, cfg.lock_sha256)
+    oof_req_sha, oof_rk, _, _ = _seed_30_model_oof_and_full_fit(tmp_path, bucket, cohort)
+
+    # 1. Direct run_preflight(kind="oof") passes and lists all 4 Grade-D models as warnings.
+    pre = run_preflight(
+        cfg,
+        gcs_store=store,
+        cohort_id=cohort,
+        kind="oof",
+        target="shadow",
+        now_utc=FIXED_NOW,
+        adc_checker=_ok_adc,
+        colab_auth_checker=_ok_colab,
+        verify_pkgs_checker=_ok_pkgs,
+    )
+    assert pre.ok is True, f"30-candidate OOF preflight must pass, got errors={pre.errors}"
+    assert pre.errors == ()
+    assert pre.operator_notice == FULL_FIT_GPU_TYPE_OPERATOR_NOTICE
+    assert (
+        pre.operator_notice
+        == "正式模型機型 A100 是本程式的設定，派工端要另外確認 OOF_MATERIALIZE_FULL_FIT_GPU_TYPE=A100"
+    )
+    assert pre.cross_env_guard.get("oof_preflight_allowed") is True
+    assert pre.cross_env_guard.get("oof_warn_models") == {m: "grade_D" for m in _FOUR_GRADE_D_MODELS}
+    assert pre.cross_env_guard.get("oof_warn_model_names") == list(_FOUR_GRADE_D_MODELS)
+    warn_hits = [w for w in pre.warnings if w.startswith("oof_candidates_uneligible_for_full_fit:")]
+    assert len(warn_hits) == 1
+    for m in _FOUR_GRADE_D_MODELS:
+        assert f"{m}(grade_D)" in warn_hits[0]
+
+    # 2. run_start(kind="oof", execute=False) passes and carries warnings + oof_warn_models + operator_notice.
+    auth_path = _write_auth_file(
+        tmp_path / "auth_30oof.json",
+        request_sha256=oof_req_sha,
+        run_key=oof_rk,
+        kind="oof",
+        target="shadow",
+        cohort_id=cohort,
+        grant_id="grant-r7-30oof-1111111111",
+    )
+    st = run_start(
+        cfg,
+        gcs_store=store,
+        cohort_id=cohort,
+        kind="oof",
+        authorization_file=auth_path,
+        execute=False,
+        now_fn=lambda: FIXED_NOW,
+        adc_checker=_ok_adc,
+        colab_auth_checker=_ok_colab,
+        verify_pkgs_checker=_ok_pkgs,
+    )
+    assert st.ok is True
+    assert st.oof_warn_models == {m: "grade_D" for m in _FOUR_GRADE_D_MODELS}
+    assert st.operator_notice == FULL_FIT_GPU_TYPE_OPERATOR_NOTICE
+    assert any("oof_candidates_uneligible_for_full_fit:" in w for w in st.warnings)
+
+    # 3. CLI preflight & CLI start dry-run print exact operator notice + all 4 Grade-D models to stderr
+    #    while keeping stdout valid JSON with receipt fields intact.
+    monkeypatch.setattr(md_preflight_mod, "_default_check_adc", lambda *_a, **_kw: _ok_adc())
+    monkeypatch.setattr(md_preflight_mod, "_default_check_colab_auth", lambda *_a, **_kw: _ok_colab())
+    monkeypatch.setattr(md_preflight_mod, "_default_check_verify_packages", lambda *_a, **_kw: _ok_pkgs())
+    capsys.readouterr()
+
+    rc_pre = cli_main(
+        [
+            "preflight",
+            "--cohort",
+            cohort,
+            "--kind",
+            "oof",
+            "--target",
+            "shadow",
+            "--runs-root",
+            str(cfg.runs_root),
+            "--repo-root",
+            str(cfg.repo_root),
+            "--secrets-config",
+            str(cfg.secrets_config_path),
+            "--boot-attempts-ledger",
+            str(cfg.boot_attempts_ledger),
+            "--consumed-grants-dir",
+            str(cfg.consumed_grants_dir),
+            "--colab-bin",
+            str(cfg.colab_bin),
+            "--lock-receipt-path",
+            str(cfg.lock_receipt_path),
+            "--lock-sha256",
+            cfg.lock_sha256,
+            "--shim-sha256",
+            cfg.shim_sha256,
+            "--equivalence-table",
+            str(eq_path),
+        ],
+        gcs_store=store,
+    )
+    cap_pre = capsys.readouterr()
+    assert rc_pre == 0, f"CLI preflight failed: out={cap_pre.out} err={cap_pre.err}"
+    pre_json = json.loads(cap_pre.out)
+    assert pre_json["ok"] is True
+    assert pre_json["operator_notice"] == FULL_FIT_GPU_TYPE_OPERATOR_NOTICE
+    assert pre_json["cross_env_guard"]["oof_warn_model_names"] == list(_FOUR_GRADE_D_MODELS)
+    assert FULL_FIT_GPU_TYPE_OPERATOR_NOTICE in cap_pre.err
+    for m in _FOUR_GRADE_D_MODELS:
+        assert m in cap_pre.err
+
+    # Also test CLI start dry-run stderr notice & warnings.
+    from scripts.r33_colab.monthly_direct import start as md_start_mod
+
+    monkeypatch.setattr(md_start_mod, "datetime", type("_FixedDT", (), {"now": staticmethod(lambda tz=None: FIXED_NOW)}))
+    rc_st = cli_main(
+        [
+            "start",
+            "--cohort",
+            cohort,
+            "--kind",
+            "oof",
+            "--authorization-file",
+            str(auth_path),
+            "--runs-root",
+            str(cfg.runs_root),
+            "--repo-root",
+            str(cfg.repo_root),
+            "--secrets-config",
+            str(cfg.secrets_config_path),
+            "--boot-attempts-ledger",
+            str(cfg.boot_attempts_ledger),
+            "--consumed-grants-dir",
+            str(cfg.consumed_grants_dir),
+            "--colab-bin",
+            str(cfg.colab_bin),
+            "--lock-receipt-path",
+            str(cfg.lock_receipt_path),
+            "--lock-sha256",
+            cfg.lock_sha256,
+            "--shim-sha256",
+            cfg.shim_sha256,
+            "--equivalence-table",
+            str(eq_path),
+        ],
+        gcs_store=store,
+    )
+    cap_st = capsys.readouterr()
+    assert rc_st == 0, f"CLI start dry-run failed: out={cap_st.out} err={cap_st.err}"
+    st_json = json.loads(cap_st.out)
+    assert st_json["ok"] is True
+    assert st_json["operator_notice"] == FULL_FIT_GPU_TYPE_OPERATOR_NOTICE
+    assert st_json["oof_warn_models"] == {m: "grade_D" for m in _FOUR_GRADE_D_MODELS}
+    assert FULL_FIT_GPU_TYPE_OPERATOR_NOTICE in cap_st.err
+    for m in _FOUR_GRADE_D_MODELS:
+        assert m in cap_st.err
+
+
+def test_r7_full_fit_same_30_candidates_still_blocks_on_grade_d_and_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SA 12/30 #3/#6: Same 30 candidates on `kind=full_fit` MUST still block on Grade-D or missing."""
+    env = _make_base_env(tmp_path, target_is_shadow=True, monkeypatch=monkeypatch)
+    cfg: MonthlyDirectConfig = env["config"]
+    bucket: FakeGcsBucket = env["bucket"]
+    store: FakeGcsStore = env["gcs_store"]
+    cohort = "shadow-2027-01-30ff"
+
+    eq_path = Path(cfg.equivalence_table_path)  # type: ignore[arg-type]
+    _write_30_model_equiv_table(eq_path, cfg.lock_sha256)
+    _seed_30_model_oof_and_full_fit(tmp_path, bucket, cohort)
+
+    pre_ff = run_preflight(
+        cfg,
+        gcs_store=store,
+        cohort_id=cohort,
+        kind="full_fit",
+        target="shadow",
+        now_utc=datetime(2027, 1, 3, 18, 30, 0, tzinfo=timezone.utc),
+        adc_checker=_ok_adc,
+        colab_auth_checker=_ok_colab,
+        verify_pkgs_checker=_ok_pkgs,
+    )
+    assert pre_ff.ok is False
+    expected = "cross_env_full_fit_guard_blocked:models_not_equivalent:GNN,PatchTST,TimeXer,iTransformer"
+    assert expected in pre_ff.errors, f"Expected {expected!r} in {pre_ff.errors!r}"
+    assert "oof_warn_models" not in pre_ff.cross_env_guard
+
+    # Also verify a missing_from_table model on full_fit still blocks.
+    cohort_miss = "shadow-2027-01-ffmiss"
+    fx_miss = build_full_fit_outbox_fixture(
+        tmp_path / "fx_ff_miss",
+        cohort_id=cohort_miss,
+        producer_sha=PRODUCER_SHA,
+        runtime=RUNTIME_A100,
+        release_models=("LightGBM",),
+    )
+    fx_miss["full_fit_request"]["release_training_contract"]["models"] = ["LightGBM", "UnknownFutureModel"]
+    _seed_full_fit_gcs_request(bucket, fx_miss)
+    pre_miss = run_preflight(
+        cfg,
+        gcs_store=store,
+        cohort_id=cohort_miss,
+        kind="full_fit",
+        target="shadow",
+        now_utc=datetime(2027, 1, 3, 18, 30, 0, tzinfo=timezone.utc),
+        adc_checker=_ok_adc,
+        colab_auth_checker=_ok_colab,
+        verify_pkgs_checker=_ok_pkgs,
+    )
+    assert pre_miss.ok is False
+    assert "cross_env_full_fit_guard_blocked:models_not_equivalent:UnknownFutureModel" in pre_miss.errors
+
+
+def test_r7_oof_still_blocks_on_all_structural_and_non_grade_d_failures(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SA 12/30 #2/#6: `kind=oof` MUST still block on unreadable table, SHA mismatch, missing lock,
+    tree Grade R, invalid model name, mixed GPU, and empty roster.
+    """
+    env = _make_base_env(tmp_path, target_is_shadow=True, monkeypatch=monkeypatch)
+    cfg: MonthlyDirectConfig = env["config"]
+    bucket: FakeGcsBucket = env["bucket"]
+    store: FakeGcsStore = env["gcs_store"]
+    cohort = "shadow-2027-01-oofblock"
+    eq_path = Path(cfg.equivalence_table_path)  # type: ignore[arg-type]
+    _write_30_model_equiv_table(eq_path, cfg.lock_sha256)
+    _seed_30_model_oof_and_full_fit(tmp_path, bucket, cohort)
+
+    # 1. Unreadable / malformed equivalence table -> BLOCKS on kind=oof!
+    eq_path.write_text("{not-valid-json", encoding="utf-8")
+    pre_unreadable = run_preflight(
+        cfg,
+        gcs_store=store,
+        cohort_id=cohort,
+        kind="oof",
+        target="shadow",
+        now_utc=FIXED_NOW,
+        adc_checker=_ok_adc,
+        colab_auth_checker=_ok_colab,
+        verify_pkgs_checker=_ok_pkgs,
+    )
+    assert pre_unreadable.ok is False
+    assert any("cross_env_full_fit_guard_blocked:" in e for e in pre_unreadable.errors)
+
+    # 2. Missing equivalence table file & shim_sha256 mismatch -> BLOCKS on kind=oof!
+    missing_eq = tmp_path / "does_not_exist_equiv.json"
+    cfg_missing_eq = MonthlyDirectConfig(
+        **{
+            **cfg.__dict__,
+            "equivalence_table_path": missing_eq,
+        }
+    )
+    pre_missing_eq = run_preflight(
+        cfg_missing_eq,
+        gcs_store=store,
+        cohort_id=cohort,
+        kind="oof",
+        target="shadow",
+        now_utc=FIXED_NOW,
+        adc_checker=_ok_adc,
+        colab_auth_checker=_ok_colab,
+        verify_pkgs_checker=_ok_pkgs,
+    )
+    assert pre_missing_eq.ok is False
+    assert "equivalence_table_missing" in pre_missing_eq.errors
+
+    _write_30_model_equiv_table(eq_path, cfg.lock_sha256)
+    cfg_bad_shim_sha = MonthlyDirectConfig(
+        **{
+            **cfg.__dict__,
+            "shim_sha256": "0" * 64,
+        }
+    )
+    pre_sha = run_preflight(
+        cfg_bad_shim_sha,
+        gcs_store=store,
+        cohort_id=cohort,
+        kind="oof",
+        target="shadow",
+        now_utc=FIXED_NOW,
+        adc_checker=_ok_adc,
+        colab_auth_checker=_ok_colab,
+        verify_pkgs_checker=_ok_pkgs,
+    )
+    assert pre_sha.ok is False
+    assert any("shim_sha256_mismatch" in e for e in pre_sha.errors)
+
+    # 2b. Full-fit lock SHA mismatch from cross-env guard -> BLOCKS on kind=oof!
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            md_preflight_mod,
+            "evaluate_a1_cross_env_guard",
+            lambda *_a, **_kw: {
+                "triggered": True,
+                "allowed": False,
+                "reason": "r33_mixed_gpu_full_fit_blocked",
+                "detail": "full_fit_lock_sha256_mismatch",
+                "blocked_models": {},
+            },
+        )
+        pre_lock_sha = run_preflight(
+            cfg,
+            gcs_store=store,
+            cohort_id=cohort,
+            kind="oof",
+            target="shadow",
+            now_utc=FIXED_NOW,
+            adc_checker=_ok_adc,
+            colab_auth_checker=_ok_colab,
+            verify_pkgs_checker=_ok_pkgs,
+        )
+        assert pre_lock_sha.ok is False
+        assert any("full_fit_lock_sha256_mismatch" in e for e in pre_lock_sha.errors)
+
+    # 3. Missing lock_sha256 in table -> BLOCKS on kind=oof!
+    _write_30_model_equiv_table(eq_path, "f" * 64)
+    pre_lock = run_preflight(
+        cfg,
+        gcs_store=store,
+        cohort_id=cohort,
+        kind="oof",
+        target="shadow",
+        now_utc=FIXED_NOW,
+        adc_checker=_ok_adc,
+        colab_auth_checker=_ok_colab,
+        verify_pkgs_checker=_ok_pkgs,
+    )
+    assert pre_lock.ok is False
+    assert any("lock_sha256_not_in_table" in e for e in pre_lock.errors)
+
+    # 4. Tree model with Grade R (even alongside Grade-D models) -> BLOCKS on kind=oof!
+    bad_tree_grades = dict(_A100_30_MODEL_GRADES)
+    bad_tree_grades["LightGBM"] = "R"
+    _write_30_model_equiv_table(eq_path, cfg.lock_sha256, grades=bad_tree_grades)
+    pre_tree_r = run_preflight(
+        cfg,
+        gcs_store=store,
+        cohort_id=cohort,
+        kind="oof",
+        target="shadow",
+        now_utc=FIXED_NOW,
+        adc_checker=_ok_adc,
+        colab_auth_checker=_ok_colab,
+        verify_pkgs_checker=_ok_pkgs,
+    )
+    assert pre_tree_r.ok is False
+    assert "cross_env_full_fit_guard_blocked:models_not_equivalent:LightGBM" in pre_tree_r.errors
+    assert pre_tree_r.cross_env_guard.get("oof_preflight_allowed") is False
+    assert pre_tree_r.cross_env_guard.get("oof_warn_models") == {m: "grade_D" for m in _FOUR_GRADE_D_MODELS}
+
+    # 5. Invalid model name ("evidence") -> BLOCKS on kind=oof!
+    _write_30_model_equiv_table(eq_path, cfg.lock_sha256)
+    cohort_invalid = "shadow-2027-01-badmodel"
+    _seed_30_model_oof_and_full_fit(tmp_path, bucket, cohort_invalid, models=("LightGBM", "GNN", "evidence"))
+    pre_invalid = run_preflight(
+        cfg,
+        gcs_store=store,
+        cohort_id=cohort_invalid,
+        kind="oof",
+        target="shadow",
+        now_utc=FIXED_NOW,
+        adc_checker=_ok_adc,
+        colab_auth_checker=_ok_colab,
+        verify_pkgs_checker=_ok_pkgs,
+    )
+    assert pre_invalid.ok is False
+    assert "cross_env_full_fit_guard_blocked:models_not_equivalent:evidence" in pre_invalid.errors
+
+    # 6. Mixed GPU guard block (`r33_mixed_gpu_full_fit_blocked`) -> BLOCKS on kind=oof!
+    monkeypatch.setattr(
+        md_preflight_mod,
+        "evaluate_a1_cross_env_guard",
+        lambda *_a, **_kw: {
+            "triggered": True,
+            "allowed": False,
+            "reason": "r33_mixed_gpu_full_fit_blocked",
+            "detail": "mixed_gpu_type:L4->A100",
+            "blocked_models": {},
+        },
+    )
+    pre_mixed = run_preflight(
+        cfg,
+        gcs_store=store,
+        cohort_id=cohort,
+        kind="oof",
+        target="shadow",
+        now_utc=FIXED_NOW,
+        adc_checker=_ok_adc,
+        colab_auth_checker=_ok_colab,
+        verify_pkgs_checker=_ok_pkgs,
+    )
+    assert pre_mixed.ok is False
+    assert any("mixed_gpu_type:L4->A100" in e for e in pre_mixed.errors)
+
+    # 7. Empty roster -> BLOCKS on kind=oof!
+    monkeypatch.setattr(
+        md_preflight_mod,
+        "evaluate_a1_cross_env_guard",
+        lambda *_a, **_kw: {
+            "triggered": True,
+            "allowed": False,
+            "reason": "r33_cross_env_full_fit_blocked",
+            "detail": "empty_roster",
+            "blocked_models": {},
+        },
+    )
+    pre_empty = run_preflight(
+        cfg,
+        gcs_store=store,
+        cohort_id=cohort,
+        kind="oof",
+        target="shadow",
+        now_utc=FIXED_NOW,
+        adc_checker=_ok_adc,
+        colab_auth_checker=_ok_colab,
+        verify_pkgs_checker=_ok_pkgs,
+    )
+    assert pre_empty.ok is False
+    assert any("empty_roster" in e for e in pre_empty.errors)

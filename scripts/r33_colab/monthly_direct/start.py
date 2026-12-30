@@ -18,7 +18,7 @@ Strict ordering (REVIEW.md E2 + C1 + B6 + B7):
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import json
 import os
@@ -58,7 +58,7 @@ from .config import (
     validate_secrets_config_file,
 )
 from .heartbeat import MonthlyHeartbeatClient
-from .preflight import load_and_verify_request, run_preflight
+from .preflight import FULL_FIT_GPU_TYPE_OPERATOR_NOTICE, load_and_verify_request, run_preflight
 from .prepare import run_prepare
 from .state import (
     atomic_write_bytes_0600,
@@ -107,6 +107,9 @@ class StartResult:
     stage_cu_cap_override: float
     discord_error: str | None = None
     status: str | None = None
+    warnings: tuple[str, ...] = ()
+    oof_warn_models: dict[str, str] = field(default_factory=dict)
+    operator_notice: str = FULL_FIT_GPU_TYPE_OPERATOR_NOTICE
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -127,6 +130,9 @@ class StartResult:
             "stage_cu_cap_override": self.stage_cu_cap_override,
             "discord_error": self.discord_error,
             "status": self.status,
+            "warnings": list(self.warnings),
+            "oof_warn_models": dict(self.oof_warn_models),
+            "operator_notice": self.operator_notice,
         }
 
 
@@ -684,6 +690,8 @@ def run_start(
                 f"Resume effective stage CU cap ({effective_stage_cap}) <= prior usage ({preflight.cu_plan.current_run_prior_cu})",
             )
 
+    oof_warn_models_dict = dict(preflight.cross_env_guard.get("oof_warn_models") or {})
+
     # 7. Dry-run stops here: 0 CU, 0 boots, 0 consumed grants, 0 formal heartbeats written!
     if not execute:
         return StartResult(
@@ -702,6 +710,9 @@ def run_start(
             heartbeat_path=None,
             supervisor_pid=None,
             stage_cu_cap_override=effective_stage_cap,
+            warnings=preflight.warnings,
+            oof_warn_models=oof_warn_models_dict,
+            operator_notice=preflight.operator_notice,
         )
 
     # Install temporary SIGHUP/SIGTERM/SIGINT handlers so mid-download / mid-start interrupts
@@ -941,6 +952,9 @@ def run_start(
             "effective_stage_cu_cap": float(effective_stage_cap),
             "equivalence_source": equiv_source,
             "equivalence_table_sha256": equiv_sha256,
+            "preflight_warnings": list(preflight.warnings),
+            "oof_warn_models": dict(oof_warn_models_dict),
+            "operator_notice": preflight.operator_notice,
             "phase": "starting",
             "possibly_started": True,
             "active_session_id": planned_session_id,
@@ -1142,6 +1156,9 @@ def run_start(
             stage_cu_cap_override=effective_stage_cap,
             discord_error=discord_err,
             status=final_status,
+            warnings=preflight.warnings,
+            oof_warn_models=oof_warn_models_dict,
+            operator_notice=preflight.operator_notice,
         )
     except (Exception, _StartSignalInterrupt, KeyboardInterrupt) as exc:
         # Ignore SIGHUP/SIGTERM/SIGINT at the VERY start of rollback/cleanup so a 2nd signal

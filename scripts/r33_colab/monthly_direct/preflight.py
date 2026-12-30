@@ -85,6 +85,10 @@ from .state import has_prior_run, read_target_lock, run_dir_for
 _FF_RECEIPT_RE = re.compile(r"^(.+)/full_fit/(\d{4}-\d{2}-\d{2})\.json$")
 _QUOTA_PROJECT_RE = re.compile(r"^[a-z][a-z0-9-]{3,61}[a-z0-9]$")
 REQUIRED_VERIFY_PACKAGES: tuple[str, ...] = ("polars", "numpy")
+FULL_FIT_GPU_TYPE_OPERATOR_NOTICE = (
+    "正式模型機型 A100 是本程式的設定，派工端要另外確認 OOF_MATERIALIZE_FULL_FIT_GPU_TYPE=A100"
+)
+_OOF_WARN_ONLY_BLOCK_REASONS: frozenset[str] = frozenset({"grade_D", "missing_from_table"})
 
 
 @dataclass(frozen=True)
@@ -164,6 +168,7 @@ class PreflightReport:
     preboot_checks: dict[str, Any] = field(default_factory=dict)
     errors: tuple[str, ...] = ()
     warnings: tuple[str, ...] = ()
+    operator_notice: str = FULL_FIT_GPU_TYPE_OPERATOR_NOTICE
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -188,6 +193,7 @@ class PreflightReport:
             "preboot_checks": self.preboot_checks,
             "errors": list(self.errors),
             "warnings": list(self.warnings),
+            "operator_notice": self.operator_notice,
         }
 
 
@@ -1003,10 +1009,42 @@ def run_preflight(
             )
             cross_env_guard["equivalence_source"] = equiv_source
             cross_env_guard["equivalence_table_sha256"] = equiv_sha256
+            cross_env_guard["operator_notice"] = FULL_FIT_GPU_TYPE_OPERATOR_NOTICE
             if not cross_env_guard.get("allowed"):
-                detail = str(cross_env_guard.get("detail") or cross_env_guard.get("reason") or "blocked")
+                reason = str(cross_env_guard.get("reason") or "")
+                detail = str(cross_env_guard.get("detail") or reason or "blocked")
                 blocked_raw = cross_env_guard.get("blocked_models")
-                if isinstance(blocked_raw, Mapping) and blocked_raw:
+                if (
+                    kind == "oof"
+                    and reason == "r33_cross_env_full_fit_blocked"
+                    and detail == "models_not_equivalent"
+                    and isinstance(blocked_raw, Mapping)
+                    and blocked_raw
+                ):
+                    oof_warn_models = {
+                        str(m): str(v)
+                        for m, v in sorted(blocked_raw.items())
+                        if str(v) in _OOF_WARN_ONLY_BLOCK_REASONS
+                    }
+                    hard_blocked_models = {
+                        str(m): str(v)
+                        for m, v in sorted(blocked_raw.items())
+                        if str(v) not in _OOF_WARN_ONLY_BLOCK_REASONS
+                    }
+                    if oof_warn_models:
+                        cross_env_guard["oof_warn_models"] = dict(oof_warn_models)
+                        cross_env_guard["oof_warn_model_names"] = sorted(oof_warn_models.keys())
+                        warn_summary = ",".join(
+                            f"{m}({v})" for m, v in sorted(oof_warn_models.items())
+                        )
+                        warnings.append(f"oof_candidates_uneligible_for_full_fit:{warn_summary}")
+                    if hard_blocked_models:
+                        cross_env_guard["oof_preflight_allowed"] = False
+                        hard_names = ",".join(sorted(hard_blocked_models.keys()))
+                        errors.append(f"cross_env_full_fit_guard_blocked:{detail}:{hard_names}")
+                    else:
+                        cross_env_guard["oof_preflight_allowed"] = True
+                elif isinstance(blocked_raw, Mapping) and blocked_raw:
                     blocked_names = ",".join(sorted(str(m) for m in blocked_raw.keys()))
                     errors.append(f"cross_env_full_fit_guard_blocked:{detail}:{blocked_names}")
                 elif isinstance(blocked_raw, (list, tuple, set)) and blocked_raw:

@@ -146,15 +146,34 @@ def _parse_scheduler_states(raw: Any) -> dict[str, str]:
     return out
 
 
+VALID_RUN_PHASES: frozenset[str] = frozenset({"pre_cutover", "dry_run"})
+DEFAULT_RUN_PHASE = "pre_cutover"
+CONDITIONAL_PASS_VERDICT = "CONDITIONAL_PASS"
+CONDITIONAL_PASS_LABEL_ZH = "有條件通過"
+
+
+def _normalize_run_phase(run_phase: str | None) -> str:
+    val = str(run_phase or DEFAULT_RUN_PHASE).strip().lower()
+    if val not in VALID_RUN_PHASES:
+        raise ValueError(f"invalid_run_phase:{run_phase!r}:expected one of {sorted(VALID_RUN_PHASES)}")
+    return val
+
+
 def _evaluate_market_exclusion_paused_jobs(
     signed_non_daily_list: Sequence[Mapping[str, Any]],
     scheduler_job_states: Mapping[str, str] | None,
     *,
     flow_mode: str,
+    run_phase: str = DEFAULT_RUN_PHASE,
 ) -> tuple[list[str], dict[str, Any] | None]:
     """SA ruling #1 (12/28): Enforce that all 5 required cleanup jobs are PAUSED whenever
     `market:4d28e42b` or `market:8190743f` is excluded from the denominator.
+
+    - `run_phase="pre_cutover"` (default, 1/9 pre-cutover): any unpaused/unverified job blocks with NO_GO.
+    - `run_phase="dry_run"` (1/2–1/5 dry-run): unpaused/unverified jobs do NOT fail the whole run as NO_GO;
+      instead `market` is marked `CONDITIONAL_PASS` ("有條件通過") listing every unpaused job (never `GO`).
     """
+    phase = _normalize_run_phase(run_phase)
     active_keys = sorted(
         f"{str(e.get('domain') or '').lower()}:{str(e.get('sha8') or '').lower()}"
         for e in signed_non_daily_list
@@ -163,28 +182,73 @@ def _evaluate_market_exclusion_paused_jobs(
     if not active_keys:
         return [], None
     if scheduler_job_states is None:
-        blockers = ["required_paused_jobs_unverified:market"] if flow_mode == "production" else []
-        return blockers, {
+        unpaused = [{"job": jid, "state": "UNVERIFIED"} for jid in MARKET_EXCLUSION_REQUIRED_PAUSED_JOBS]
+        if flow_mode != "production":
+            return [], {
+                "statements": active_keys,
+                "run_phase": phase,
+                "rule": "all_required_jobs_must_be_PAUSED_else_NO_GO",
+                "required_paused_jobs": list(MARKET_EXCLUSION_REQUIRED_PAUSED_JOBS),
+                "verified_states": None,
+                "unpaused_jobs": unpaused,
+                "conditional_pass_unpaused_jobs": [],
+                "all_paused": None,
+            }
+        if phase == "dry_run":
+            return [], {
+                "statements": active_keys,
+                "run_phase": phase,
+                "rule": "dry_run_unpaused_jobs_mark_market_CONDITIONAL_PASS",
+                "required_paused_jobs": list(MARKET_EXCLUSION_REQUIRED_PAUSED_JOBS),
+                "verified_states": None,
+                "unpaused_jobs": unpaused,
+                "conditional_pass_unpaused_jobs": unpaused,
+                "all_paused": False,
+                "verdict_effect": CONDITIONAL_PASS_VERDICT,
+                "verdict_label_zh": CONDITIONAL_PASS_LABEL_ZH,
+            }
+        return ["required_paused_jobs_unverified:market"], {
             "statements": active_keys,
+            "run_phase": phase,
             "rule": "all_required_jobs_must_be_PAUSED_else_NO_GO",
             "required_paused_jobs": list(MARKET_EXCLUSION_REQUIRED_PAUSED_JOBS),
             "verified_states": None,
+            "unpaused_jobs": unpaused,
+            "conditional_pass_unpaused_jobs": [],
             "all_paused": None,
+            "verdict_effect": "NO_GO",
         }
     norm_states = _parse_scheduler_states(scheduler_job_states)
     verified_states: dict[str, str] = {}
+    unpaused_jobs: list[dict[str, str]] = []
     blockers: list[str] = []
     for job_id in MARKET_EXCLUSION_REQUIRED_PAUSED_JOBS:
         st = norm_states.get(job_id, "MISSING")
         verified_states[job_id] = st
         if st != "PAUSED":
-            blockers.append(f"required_paused_job_not_paused:{job_id}:{st}")
+            unpaused_jobs.append({"job": job_id, "state": st})
+            if phase == "pre_cutover":
+                blockers.append(f"required_paused_job_not_paused:{job_id}:{st}")
+    conditional_unpaused = unpaused_jobs if (phase == "dry_run" and unpaused_jobs) else []
     return blockers, {
         "statements": active_keys,
-        "rule": "all_required_jobs_must_be_PAUSED_else_NO_GO",
+        "run_phase": phase,
+        "rule": (
+            "dry_run_unpaused_jobs_mark_market_CONDITIONAL_PASS"
+            if phase == "dry_run"
+            else "all_required_jobs_must_be_PAUSED_else_NO_GO"
+        ),
         "required_paused_jobs": list(MARKET_EXCLUSION_REQUIRED_PAUSED_JOBS),
         "verified_states": verified_states,
-        "all_paused": len(blockers) == 0,
+        "unpaused_jobs": unpaused_jobs,
+        "conditional_pass_unpaused_jobs": conditional_unpaused,
+        "all_paused": len(unpaused_jobs) == 0,
+        "verdict_effect": (
+            "GO"
+            if not unpaused_jobs
+            else (CONDITIONAL_PASS_VERDICT if phase == "dry_run" else "NO_GO")
+        ),
+        "verdict_label_zh": CONDITIONAL_PASS_LABEL_ZH if conditional_unpaused else "",
     }
 
 
@@ -6274,6 +6338,7 @@ def _execute_one_day_on_loaded_engines(
     node_timeout_seconds: float = DEFAULT_NODE_TIMEOUT_SECONDS,
     sql_collector: list[dict[str, Any]] | None = None,
     scheduler_job_states: Mapping[str, str] | None = None,
+    run_phase: str = DEFAULT_RUN_PHASE,
 ) -> tuple[dict[str, Any], w5c.InMemoryKvStore, w5c.InMemoryKvStore]:
     """Run one trading day against already-loaded D1 (SQLite) & PG16 state (supports SA #2 carry-forward)."""
     import psycopg  # type: ignore[import-not-found]
@@ -6492,16 +6557,23 @@ def _execute_one_day_on_loaded_engines(
         global_blockers.extend(cassette.fixture_provenance_blockers())
 
     # 12/28 SA ruling #1: enforce PAUSED condition for conditional market exclusions
+    # (pre_cutover -> NO_GO; dry_run -> market CONDITIONAL_PASS listing unpaused jobs, never GO or overall NO_GO).
+    norm_run_phase = _normalize_run_phase(run_phase)
     exclusion_conditions: dict[str, Any] = {}
+    domain_conditional_unpaused: dict[str, list[dict[str, str]]] = {}
     mkt_paused_blockers, mkt_cond = _evaluate_market_exclusion_paused_jobs(
         coverage.get("signed_non_daily_exclusions") or [],
         scheduler_job_states,
         flow_mode=flow_mode,
+        run_phase=norm_run_phase,
     )
     if mkt_cond is not None:
         exclusion_conditions["market_retention_exclusions"] = mkt_cond
         if mkt_paused_blockers:
             domain_blockers_map.setdefault("market", []).extend(mkt_paused_blockers)
+        mkt_conditional_unpaused = list(mkt_cond.get("conditional_pass_unpaused_jobs") or [])
+        if mkt_conditional_unpaused:
+            domain_conditional_unpaused["market"] = mkt_conditional_unpaused
 
     report_domains = [*domains, *(d for d in CUTOVER_DOMAINS if d not in domains)]
     not_compared = {d: _domain_not_compared_reason(d, domain_tables, written_union) for d in report_domains}
@@ -6545,7 +6617,11 @@ def _execute_one_day_on_loaded_engines(
         if dom_unexplained:
             dom_specific_blockers.append(f"unexplained_diffs:{domain}:{len(dom_unexplained)}")
         dom_all_blockers = sorted(set(global_blockers) | set(dom_specific_blockers))
-        dom_cutover_verdict = "GO" if (dom_compare_verdict == "GO" and pre_deadline_ok and not dom_all_blockers) else "NO_GO"
+        dom_unpaused = list(domain_conditional_unpaused.get(domain, ()))
+        if dom_compare_verdict == "GO" and pre_deadline_ok and not dom_all_blockers:
+            dom_cutover_verdict = CONDITIONAL_PASS_VERDICT if dom_unpaused else "GO"
+        else:
+            dom_cutover_verdict = "NO_GO"
 
         if in_cutover:
             if dom_compare_verdict != "GO":
@@ -6560,6 +6636,8 @@ def _execute_one_day_on_loaded_engines(
             "in_cutover_scope": in_cutover,
             "comparison_verdict": dom_compare_verdict,
             "cutover_verdict": dom_cutover_verdict,
+            "cutover_verdict_label_zh": CONDITIONAL_PASS_LABEL_ZH if dom_cutover_verdict == CONDITIONAL_PASS_VERDICT else "",
+            "unpaused_jobs": dom_unpaused,
             "blockers": dom_all_blockers,
             "domain_blockers": sorted(set(dom_specific_blockers)),
             "tables_compared": len(tbl_results),
@@ -6595,14 +6673,26 @@ def _execute_one_day_on_loaded_engines(
             }
         )
 
+    cutover_any_no_go = any(domain_reports[dom]["cutover_verdict"] == "NO_GO" for dom in CUTOVER_DOMAINS) or not (
+        len(global_blockers) == 0 and len(kv_diffs) == 0 and pre_deadline_ok
+    )
+    cutover_any_conditional = any(domain_reports[dom]["cutover_verdict"] == CONDITIONAL_PASS_VERDICT for dom in CUTOVER_DOMAINS)
+    overall_cutover_verdict = (
+        "NO_GO"
+        if cutover_any_no_go
+        else (CONDITIONAL_PASS_VERDICT if cutover_any_conditional else ("GO" if cutover_overall_go else "NO_GO"))
+    )
+
     report = {
         "schema_version": REPORT_SCHEMA_VERSION,
         "trade_date": trade_date,
         "flow_mode": flow_mode,
+        "run_phase": norm_run_phase,
         "pg_adapter_mode": pg_prod_meta.get("pg_adapter_mode") or ("ts_pgD1Adapter_direct" if flow_mode == "production" else "python_pg_d1_adapter"),
         "node_pg_proxy": pg_prod_meta.get("node_pg_proxy") or {"active": False, "proxy_class": None, "port": None, "sql_count": 0},
         "comparison_verdict": "GO" if cutover_comparison_go else "NO_GO",
-        "cutover_verdict": "GO" if cutover_overall_go else "NO_GO",
+        "cutover_verdict": overall_cutover_verdict,
+        "cutover_verdict_label_zh": CONDITIONAL_PASS_LABEL_ZH if overall_cutover_verdict == CONDITIONAL_PASS_VERDICT else "",
         "cutover_blockers": cutover_blockers,
         "global_blockers": global_blockers,
         "learning_blockers": learning_blockers,
@@ -6724,6 +6814,7 @@ def run_single_day_e2e_parity(
     sql_collector: list[dict[str, Any]] | None = None,
     prior_parity_report: Mapping[str, Any] | None = None,
     scheduler_job_states: Mapping[str, str] | None = None,
+    run_phase: str = DEFAULT_RUN_PHASE,
 ) -> dict[str, Any]:
     """Run one trading day's full 4-phase E2E D1 vs PG16 parity replay and return structured report."""
     started_at = _utc_now_iso()
@@ -6764,6 +6855,7 @@ def run_single_day_e2e_parity(
             node_timeout_seconds=node_timeout_seconds,
             sql_collector=sql_collector,
             scheduler_job_states=scheduler_job_states,
+            run_phase=run_phase,
         )
         report["expected_daily_sql_sha256"] = _manifest_sha256(expected_daily_sql)
         if prior_parity_report is not None:
@@ -6808,6 +6900,7 @@ def run_multi_day_e2e_parity(
     receipt_kind: str = "three_day_parity",
     scenario_days: Sequence[Mapping[str, Any]] | None = None,
     scheduler_job_states: Mapping[str, str] | None = None,
+    run_phase: str = DEFAULT_RUN_PHASE,
 ) -> dict[str, Any]:
     """Run W5 4-phase E2E parity across multiple trading days (e.g. 12/28 -> 12/29 -> 12/30).
 
@@ -6890,6 +6983,7 @@ def run_multi_day_e2e_parity(
                     node_timeout_seconds=node_timeout_seconds,
                     sql_collector=real_day_sql_runs,
                     scheduler_job_states=scheduler_job_states,
+                    run_phase=run_phase,
                 )
                 per_day.append(res)
         finally:
@@ -6922,6 +7016,7 @@ def run_multi_day_e2e_parity(
                 node_timeout_seconds=node_timeout_seconds,
                 sql_collector=real_day_sql_runs,
                 scheduler_job_states=scheduler_job_states,
+                run_phase=run_phase,
             )
             per_day.append(res)
 
@@ -6961,6 +7056,7 @@ def run_multi_day_e2e_parity(
             node_timeout_seconds=node_timeout_seconds,
             sql_collector=sc_sql_runs,
             scheduler_job_states=scheduler_job_states,
+            run_phase=run_phase,
         )
         sc_rep["scenario_name"] = sc_name
         scenario_reports.append(sc_rep)
@@ -7063,22 +7159,37 @@ def run_multi_day_e2e_parity(
         all_compare_go = all(v == "GO" for v in day_compare.values()) and all(
             r["domains"][domain]["comparison_verdict"] == "GO" for r in scenario_reports
         )
+        dom_unpaused_jobs: list[dict[str, str]] = []
+        seen_unpaused: set[tuple[str, str]] = set()
+        for r in per_day:
+            for item in r["domains"][domain].get("unpaused_jobs") or []:
+                pair = (str(item.get("job") or ""), str(item.get("state") or ""))
+                if pair not in seen_unpaused:
+                    seen_unpaused.add(pair)
+                    dom_unpaused_jobs.append({"job": pair[0], "state": pair[1]})
         dom_go = (
             len(per_day) >= MIN_CUTOVER_DAYS
             and effective_carry
             and all_compare_go
             and not dom_blockers
         )
+        dom_verdict = (
+            "NO_GO"
+            if not dom_go
+            else (CONDITIONAL_PASS_VERDICT if dom_unpaused_jobs else "GO")
+        )
         imprecise_cnt = max((int(r["domains"][domain].get("baseline_imprecise_count") or 0) for r in per_day), default=0)
         domain_rollup[domain] = {
             "domain": domain,
             "in_cutover_scope": in_cutover,
             "comparison_verdict": "GO" if all_compare_go else "NO_GO",
-            "cutover_verdict": "GO" if dom_go else "NO_GO",
+            "cutover_verdict": dom_verdict,
+            "cutover_verdict_label_zh": CONDITIONAL_PASS_LABEL_ZH if dom_verdict == CONDITIONAL_PASS_VERDICT else "",
+            "unpaused_jobs": dom_unpaused_jobs,
             "blockers": dom_blockers,
             "baseline_imprecise_count": imprecise_cnt,
             "baseline_imprecise_note": BASELINE_IMPRECISE_CAVEAT if imprecise_cnt else "",
-            "days_passed": sum(1 for v in day_verdicts.values() if v == "GO"),
+            "days_passed": sum(1 for v in day_verdicts.values() if v in ("GO", CONDITIONAL_PASS_VERDICT)),
             "days_total": len(per_day),
             "unexplained_diff_count": unexplained_total,
             "by_day": day_verdicts,
@@ -7089,12 +7200,16 @@ def run_multi_day_e2e_parity(
         | {b for dom in CUTOVER_DOMAINS for b in domain_rollup[dom]["blockers"]}
     )
     learning_blockers = sorted(domain_rollup["learning"]["blockers"]) if "learning" in domain_rollup else []
-    overall_go = (
-        not blockers
-        and all(
-            domain_rollup[dom]["cutover_verdict"] == "GO"
-            for dom in CUTOVER_DOMAINS
-        )
+    overall_no_go = bool(blockers) or any(
+        domain_rollup[dom]["cutover_verdict"] == "NO_GO" for dom in CUTOVER_DOMAINS
+    )
+    overall_conditional = any(
+        domain_rollup[dom]["cutover_verdict"] == CONDITIONAL_PASS_VERDICT for dom in CUTOVER_DOMAINS
+    )
+    overall_multi_verdict = (
+        "NO_GO"
+        if overall_no_go
+        else (CONDITIONAL_PASS_VERDICT if overall_conditional else "GO")
     )
     all_unexplained = [
         {"trade_date": r["trade_date"], **d}
@@ -7120,6 +7235,7 @@ def run_multi_day_e2e_parity(
         "pre_market_tx_setup_round_trips": heaviest_pm_setup,
         "exclusion_conditions": multi_excl_conds or {},
         "flow_mode": flow_mode,
+        "run_phase": _normalize_run_phase(run_phase),
         "pg_adapter_mode": per_day[-1].get("pg_adapter_mode", "ts_pgD1Adapter_direct") if per_day else "ts_pgD1Adapter_direct",
         "node_pg_proxy": per_day[-1].get("node_pg_proxy") if per_day else {"active": False, "proxy_class": None, "port": None, "sql_count": 0},
         "carry_forward": effective_carry,
@@ -7134,7 +7250,8 @@ def run_multi_day_e2e_parity(
             for sc_r in scenario_reports
         ],
         "comparison_verdict": "GO" if all(r["comparison_verdict"] == "GO" for r in per_day + scenario_reports) else "NO_GO",
-        "cutover_verdict": "GO" if overall_go else "NO_GO",
+        "cutover_verdict": overall_multi_verdict,
+        "cutover_verdict_label_zh": CONDITIONAL_PASS_LABEL_ZH if overall_multi_verdict == CONDITIONAL_PASS_VERDICT else "",
         "cutover_blockers": blockers,
         "global_blockers": multi_global_blockers,
         "learning_blockers": learning_blockers,
@@ -7608,6 +7725,12 @@ def _main(argv: Sequence[str] | None = None) -> int:
         help="SA 12/28 #1: JSON file of Cloud Scheduler job states (`gcloud scheduler jobs list --format='json(name,state)'`; plain `--format=json` would write the jobs' auth headers to disk; or {job_id: 'PAUSED'}) verifying the 4 non-restored jobs + market-short are PAUSED.",
     )
     parser.add_argument(
+        "--run-phase",
+        choices=sorted(VALID_RUN_PHASES),
+        default=DEFAULT_RUN_PHASE,
+        help="SA 12/28 #1: 'pre_cutover' (default, 1/9 pre-cutover: unpaused cleanup jobs block with NO_GO) vs 'dry_run' (1/2–1/5 dry-run: unpaused jobs mark market CONDITIONAL_PASS listing unpaused jobs without GO or overall NO_GO).",
+    )
+    parser.add_argument(
         "--premarket-latency-only",
         action="store_true",
         help="SA D3/D5: Strict read-only 08:45 latency measurement over loopback Cloud SQL proxy against sv_trial_* ONLY.",
@@ -7767,6 +7890,7 @@ def _main(argv: Sequence[str] | None = None) -> int:
             receipt_kind=args.receipt_kind or "three_day_parity",
             scenario_days=scenario_day_specs,
             scheduler_job_states=scheduler_states,
+            run_phase=args.run_phase,
         )
     else:
         if not args.trade_date or not args.snapshot_dir or not args.cassette:
@@ -7795,6 +7919,7 @@ def _main(argv: Sequence[str] | None = None) -> int:
                 json.loads(Path(args.prior_parity_report).read_text(encoding="utf-8")) if args.prior_parity_report else None
             ),
             scheduler_job_states=scheduler_states,
+            run_phase=args.run_phase,
         )
 
     md_text = render_markdown_report(report)

@@ -1505,7 +1505,12 @@ def test_sa_1228_1212_rebuilt_official_fixtures_roundtrip_and_mismatch_nogo(tmp_
     )
     assert summary["official_roundtrip_verified"] is True
     assert summary["official_roundtrip_checked"] >= 10
-    assert summary["input_source"] in ("rebuilt_from_d1", "rebuilt_from_d1_and_synthetic")
+    assert summary["input_source"] in (
+        "rebuilt_from_d1",
+        "rebuilt_from_d1_and_kv",
+        "rebuilt_from_d1_and_synthetic",
+        "rebuilt_from_d1_kv_and_synthetic",
+    )
 
     cas = w5c.ExternalCassette.load(out_cas)
     assert cas.input_source_kind() != "recorded_cassette"
@@ -1515,7 +1520,7 @@ def test_sa_1228_1212_rebuilt_official_fixtures_roundtrip_and_mismatch_nogo(tmp_
     assert prov_by_key["POST https://mis.taifex.com.tw/futures/api/getQuoteList"]["source"] == "rebuilt_from_d1"
     assert prov_by_key["GET https://openapi.twse.com.tw/v1/news/newsList"]["source"] == "synthetic"
     assert prov_by_key["POST https://w5-frozen-controller.local/finlab/backfill/run"]["source"] == "rebuilt_from_d1"
-    assert prov_by_key["GET https://w5-frozen-controller.local/twse/ex-dividend"]["source"] == "rebuilt_from_d1"
+    assert prov_by_key["GET https://w5-frozen-controller.local/twse/ex-dividend"]["source"] == "rebuilt_from_kv"
     assert prov_by_key["GET https://w5-frozen-pages.local/"]["source"] == "synthetic"
 
     # Receipt disclosure must list every rebuilt/synthetic fixture individually
@@ -1701,3 +1706,99 @@ def test_cr_r6_scheduler_states_accept_only_live_paused_jobs() -> None:
     # `--format=json` would write every job's Authorization header to disk
     runbook = (w5.SCRIPT_DIR / "W5_M1C_RUNBOOK.md").read_text(encoding="utf-8")
     assert "--format='json(name,state)' >" in runbook and "--format=json >" not in runbook
+
+
+def test_sa_r6_1_run_phase_pre_cutover_blocks_and_dry_run_marks_market_conditional_pass() -> None:
+    """SA 12/28 #1: 5 paused cleanup jobs block ONLY pre-cutover (default); dry_run marks market
+    CONDITIONAL_PASS ('有條件通過') listing unpaused jobs (never GO and never overall NO_GO).
+    """
+    need = w5.MARKET_EXCLUSION_REQUIRED_PAUSED_JOBS
+    signed = [{"domain": "market", "sha8": "4d28e42b"}]
+    partial_live = [{"name": f"projects/p/locations/asia-east1/jobs/{j}", "state": ("ENABLED" if i < 2 else "PAUSED")} for i, j in enumerate(need)]
+
+    # 1. Default run_phase == pre_cutover: unpaused jobs -> hard blockers (NO_GO)
+    b_default, c_default = w5._evaluate_market_exclusion_paused_jobs(signed, partial_live, flow_mode="production")
+    assert c_default is not None and c_default["run_phase"] == "pre_cutover"
+    assert len(b_default) == 2
+    assert c_default["verdict_effect"] == "NO_GO"
+    assert c_default["conditional_pass_unpaused_jobs"] == []
+
+    # 2. dry_run with unpaused jobs: 0 blockers, market -> CONDITIONAL_PASS listing the 2 unpaused jobs!
+    b_dry, c_dry = w5._evaluate_market_exclusion_paused_jobs(signed, partial_live, flow_mode="production", run_phase="dry_run")
+    assert b_dry == []
+    assert c_dry is not None and c_dry["run_phase"] == "dry_run"
+    assert c_dry["verdict_effect"] == "CONDITIONAL_PASS"
+    assert c_dry["verdict_label_zh"] == "有條件通過"
+    assert [u["job"] for u in c_dry["conditional_pass_unpaused_jobs"]] == list(need[:2])
+    assert all(u["state"] == "ENABLED" for u in c_dry["conditional_pass_unpaused_jobs"])
+
+    # 3. dry_run with scheduler_job_states=None -> 0 blockers, all 5 listed as UNVERIFIED -> CONDITIONAL_PASS
+    b_none, c_none = w5._evaluate_market_exclusion_paused_jobs(signed, None, flow_mode="production", run_phase="dry_run")
+    assert b_none == []
+    assert c_none is not None and c_none["verdict_effect"] == "CONDITIONAL_PASS"
+    assert len(c_none["conditional_pass_unpaused_jobs"]) == len(need)
+
+    # 4. dry_run with all 5 PAUSED -> GO (0 blockers, 0 conditional_pass_unpaused_jobs)
+    all_paused = [{"name": f"projects/p/locations/asia-east1/jobs/{j}", "state": "PAUSED"} for j in need]
+    b_all, c_all = w5._evaluate_market_exclusion_paused_jobs(signed, all_paused, flow_mode="production", run_phase="dry_run")
+    assert b_all == []
+    assert c_all is not None and c_all["verdict_effect"] == "GO"
+    assert c_all["conditional_pass_unpaused_jobs"] == []
+
+    # 5. Invalid run_phase fails closed
+    with pytest.raises(ValueError, match="invalid_run_phase"):
+        w5._evaluate_market_exclusion_paused_jobs(signed, all_paused, flow_mode="production", run_phase="invalid")
+
+
+def test_sa_r6_2_kv_rebuilt_holiday_and_ex_dividend_tagged_rebuilt_from_kv_not_d1(tmp_path: Path) -> None:
+    """SA 12/28 #2: KV-rebuilt holiday calendar and ex-dividend fixtures MUST be tagged rebuilt_from_kv, never rebuilt_from_d1."""
+    import sqlite3
+
+    db = tmp_path / "market.sqlite"
+    with sqlite3.connect(str(db)) as c:
+        c.execute("CREATE TABLE stock_prices (stock_id INTEGER, date TEXT, open REAL, high REAL, low REAL, close REAL, volume INTEGER)")
+        c.commit()
+
+    dates_2026 = [
+        "2026-01-01", "2026-02-16", "2026-02-17", "2026-02-18", "2026-02-19",
+        "2026-02-20", "2026-02-27", "2026-04-03", "2026-04-06", "2026-05-01",
+        "2026-06-19", "2026-09-25", "2026-10-09", "2026-12-25",
+    ]
+    dates_2027 = [
+        "2027-01-01", "2027-02-05", "2027-02-08", "2027-02-09", "2027-02-10",
+        "2027-02-11", "2027-02-12", "2027-03-01", "2027-04-05", "2027-06-09",
+        "2027-09-15", "2027-10-11",
+    ]
+    kv_snap = {
+        "market:twse_holiday_schedule:v2:2026": json.dumps({"dates": dates_2026}),
+        "market:twse_holiday_schedule:v2:2027": json.dumps({"dates": dates_2027}),
+        "holiday:2026-01-01": "中華民國開國紀念日",
+        "holiday:2026-12-25": "行憲紀念日",
+        "holiday:2027-01-01": "中華民國開國紀念日",
+        "market:ex_dividend_forecast": json.dumps([
+            {"symbol": "2330", "ex_date": "2026-12-30", "type": "cash", "cash_dividend": 4.0, "stock_dividend": None}
+        ]),
+    }
+    res = w5j.rebuild_official_http_fixtures(db, "2026-12-28", kv_snapshot=kv_snap, verify_with_real_parsers=False)
+    prov = {p["fixture_key"]: p for p in res["fixture_provenance"]}
+
+    for key in (
+        "GET https://www.twse.com.tw/rwd/zh/holidaySchedule/holidaySchedule",
+        "GET https://www.twse.com.tw/rwd/zh/holidaySchedule/holidaySchedule?date=20260101&response=json",
+        "GET https://www.twse.com.tw/rwd/zh/holidaySchedule/holidaySchedule?date=20270101&response=json",
+        "GET https://openapi.twse.com.tw/v1/holidaySchedule/holidaySchedule",
+        "GET https://w5-frozen-controller.local/twse/ex-dividend",
+        "GET https://openapi.twse.com.tw/v1/exchangeReport/TWT48U_ALL",
+    ):
+        assert prov[key]["source"] == "rebuilt_from_kv", f"{key} must be rebuilt_from_kv, got {prov[key]}"
+        assert prov[key]["source"] != "rebuilt_from_d1"
+
+    # ExternalCassette input_source_kind keeps rebuilt_from_kv distinct from rebuilt_from_d1
+    rec = w5c.CassetteRecorder("2026-12-28")
+    rec.record_http_fixture("GET", "https://openapi.twse.com.tw/v1/holidaySchedule/holidaySchedule", body=[], source="rebuilt_from_kv", parser_verified=True, parser_name="p")
+    cas_kv = w5c.ExternalCassette.from_dict(json.loads(json.dumps(rec._cassette.to_dict())))
+    assert cas_kv.input_source_kind() == "rebuilt_from_kv"
+    assert cas_kv.fixture_provenance_blockers() == []
+    # Unverified rebuilt_from_kv with parser_name still blocks!
+    cas_kv.metadata["fixture_provenance"][0]["parser_verified"] = None
+    assert cas_kv.fixture_provenance_blockers() == ["official_fixture_roundtrip_unverified:1"]

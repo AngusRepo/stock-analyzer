@@ -46,11 +46,13 @@ OUTBOUND_NETWORK_BLOCKED_CODE = "w5_outbound_network_blocked"
 # 12/28 12:12 SA ruling: every cassette fixture must disclose whether it was rebuilt from D1
 # rows, synthetically generated, or directly recorded — never mislabeled as live website capture.
 FIXTURE_SOURCE_REBUILT_FROM_D1 = "rebuilt_from_d1"
+FIXTURE_SOURCE_REBUILT_FROM_KV = "rebuilt_from_kv"
 FIXTURE_SOURCE_SYNTHETIC = "synthetic"
 FIXTURE_SOURCE_RECORDED = "recorded"
 VALID_FIXTURE_SOURCES: frozenset[str] = frozenset(
     {
         FIXTURE_SOURCE_REBUILT_FROM_D1,
+        FIXTURE_SOURCE_REBUILT_FROM_KV,
         FIXTURE_SOURCE_SYNTHETIC,
         FIXTURE_SOURCE_RECORDED,
     }
@@ -849,7 +851,7 @@ class ExternalCassette:
                 why = "fixture_provenance_without_fixture"
             elif e["body_sha256"] != fixture_sha256(served):
                 why = "fixture_changed_after_generation"
-            elif e["source"] == FIXTURE_SOURCE_REBUILT_FROM_D1 and e["parser_name"] and e["parser_verified"] is not True:
+            elif e["source"] in {FIXTURE_SOURCE_REBUILT_FROM_D1, FIXTURE_SOURCE_REBUILT_FROM_KV} and e["parser_name"] and e["parser_verified"] is not True:
                 why = "official_fixture_roundtrip_unverified"
             else:
                 continue
@@ -857,7 +859,7 @@ class ExternalCassette:
         return [f"{why}:{n}" for why, n in sorted(counts.items())]
 
     def input_source_kind(self) -> str:
-        """Summarize whether this cassette uses rebuilt_from_d1, synthetic, or recorded inputs."""
+        """Summarize whether this cassette uses rebuilt_from_d1, rebuilt_from_kv, synthetic, or recorded inputs."""
         prov = self.fixture_provenance()
         sources = {e["source"] for e in prov if e.get("source")}
         if sources == {FIXTURE_SOURCE_UNLABELED}:
@@ -865,15 +867,30 @@ class ExternalCassette:
         if sources:
             if sources == {FIXTURE_SOURCE_REBUILT_FROM_D1}:
                 return FIXTURE_SOURCE_REBUILT_FROM_D1
+            if sources == {FIXTURE_SOURCE_REBUILT_FROM_KV}:
+                return FIXTURE_SOURCE_REBUILT_FROM_KV
             if sources == {FIXTURE_SOURCE_SYNTHETIC}:
                 return FIXTURE_SOURCE_SYNTHETIC
-            if FIXTURE_SOURCE_REBUILT_FROM_D1 in sources and FIXTURE_SOURCE_SYNTHETIC in sources:
+            if sources == {FIXTURE_SOURCE_RECORDED}:
+                return FIXTURE_SOURCE_RECORDED
+            has_d1 = FIXTURE_SOURCE_REBUILT_FROM_D1 in sources
+            has_kv = FIXTURE_SOURCE_REBUILT_FROM_KV in sources
+            has_syn = FIXTURE_SOURCE_SYNTHETIC in sources
+            if has_d1 and has_kv and has_syn:
+                return "rebuilt_from_d1_kv_and_synthetic"
+            if has_d1 and has_kv:
+                return "rebuilt_from_d1_and_kv"
+            if has_kv and has_syn:
+                return "rebuilt_from_kv_and_synthetic"
+            if has_d1 and has_syn:
                 return "rebuilt_from_d1_and_synthetic"
-            if FIXTURE_SOURCE_REBUILT_FROM_D1 in sources:
+            if has_d1:
                 return "mixed_rebuilt_from_d1"
-            if FIXTURE_SOURCE_SYNTHETIC in sources:
+            if has_kv:
+                return "mixed_rebuilt_from_kv"
+            if has_syn:
                 return "mixed_synthetic"
-            return FIXTURE_SOURCE_RECORDED if sources == {FIXTURE_SOURCE_RECORDED} else "mixed_unlabeled"
+            return "mixed_unlabeled"
         return FIXTURE_SOURCE_UNLABELED
 
     def to_dict(self) -> dict[str, Any]:

@@ -1821,7 +1821,7 @@ def rebuild_official_http_fixtures(
     openapi_src_cur = "synthetic"
     for yr in (cur_year, cur_year + 1):
         kv_rows = _extract_kv_holiday_dates(kv_snapshot, yr, exclude_date=trade_date)
-        yr_src = "rebuilt_from_d1" if kv_rows else "synthetic"
+        yr_src = "rebuilt_from_kv" if kv_rows else "synthetic"
         yr_rows = kv_rows if kv_rows else _synthetic_twse_holidays_for_year(yr, exclude_date=trade_date)
         expected_holidays[yr] = sorted({d for d, _name, _desc in yr_rows})
         rwd_body = {
@@ -1833,7 +1833,7 @@ def rebuild_official_http_fixtures(
             f"https://www.twse.com.tw/rwd/zh/holidaySchedule/holidaySchedule?date={yr}0101&response=json",
             rwd_body,
             source=yr_src,
-            source_table="kv.market:twse_holiday_schedule:v2" if yr_src == "rebuilt_from_d1" else "",
+            source_table="kv.market:twse_holiday_schedule:v2" if yr_src == "rebuilt_from_kv" else "",
             source_filter=f"year={yr}",
             row_count=len(yr_rows),
             parser_name="worker/src/lib/twseHolidayCalendar.ts::rwdPayloadToTwseRows",
@@ -1845,7 +1845,7 @@ def rebuild_official_http_fixtures(
                 "https://www.twse.com.tw/rwd/zh/holidaySchedule/holidaySchedule",
                 rwd_body,
                 source=yr_src,
-                source_table="kv.market:twse_holiday_schedule:v2" if yr_src == "rebuilt_from_d1" else "",
+                source_table="kv.market:twse_holiday_schedule:v2" if yr_src == "rebuilt_from_kv" else "",
                 source_filter=f"year={yr}",
                 row_count=len(yr_rows),
                 parser_name="worker/src/lib/twseHolidayCalendar.ts::rwdPayloadToTwseRows",
@@ -1863,7 +1863,7 @@ def rebuild_official_http_fixtures(
         "https://openapi.twse.com.tw/v1/holidaySchedule/holidaySchedule",
         openapi_rows_cur,
         source=openapi_src_cur,
-        source_table="kv.market:twse_holiday_schedule:v2" if openapi_src_cur == "rebuilt_from_d1" else "",
+        source_table="kv.market:twse_holiday_schedule:v2" if openapi_src_cur == "rebuilt_from_kv" else "",
         source_filter=f"year={cur_year}",
         row_count=len(openapi_rows_cur),
         parser_name="worker/src/lib/twseHolidayCalendar.ts::openApiRowsToTwseRows",
@@ -1881,7 +1881,7 @@ def rebuild_official_http_fixtures(
             parsed_ex = json.loads(raw_ex_div) if isinstance(raw_ex_div, str) else raw_ex_div
             if isinstance(parsed_ex, list):
                 ex_div_rows = [dict(r) for r in parsed_ex if isinstance(r, Mapping)]
-                ex_div_src = "rebuilt_from_d1"
+                ex_div_src = "rebuilt_from_kv"
         except Exception:
             ex_div_rows = []
     twse_ex_raw: list[dict[str, str]] = []
@@ -1908,7 +1908,7 @@ def rebuild_official_http_fixtures(
         "https://w5-frozen-controller.local/twse/ex-dividend",
         ex_div_rows,
         source=ex_div_src,
-        source_table="kv.market:ex_dividend_forecast" if ex_div_src == "rebuilt_from_d1" else "",
+        source_table="kv.market:ex_dividend_forecast" if ex_div_src == "rebuilt_from_kv" else "",
         source_filter="ex_dividend_forecast",
         row_count=len(ex_div_rows),
         parser_name="ml-controller/services/official_market_events.py::parse_twse_ex_dividend",
@@ -1919,7 +1919,7 @@ def rebuild_official_http_fixtures(
         "https://openapi.twse.com.tw/v1/exchangeReport/TWT48U_ALL",
         twse_ex_raw,
         source=ex_div_src,
-        source_table="kv.market:ex_dividend_forecast" if ex_div_src == "rebuilt_from_d1" else "",
+        source_table="kv.market:ex_dividend_forecast" if ex_div_src == "rebuilt_from_kv" else "",
         source_filter="TWT48U_ALL",
         row_count=len(twse_ex_raw),
         parser_name="ml-controller/services/official_market_events.py::parse_twse_ex_dividend",
@@ -2190,11 +2190,6 @@ def build_day_cassette(
     all_provenance.sort(key=lambda e: e["fixture_key"])
     for p in all_provenance:
         p["body_sha256"] = w5c.fixture_sha256(merged_fixtures[p["fixture_key"]])
-    sources_used = sorted({p["source"] for p in all_provenance})
-    input_source = "rebuilt_from_d1" if sources_used == ["rebuilt_from_d1"] else (
-        "synthetic" if sources_used == ["synthetic"] else "rebuilt_from_d1_and_synthetic"
-    )
-
     cassette = w5c.ExternalCassette.from_dict(
         {
             "trade_date": trade_date,
@@ -2203,12 +2198,13 @@ def build_day_cassette(
             "metadata": {
                 "quote_source": quotes["quote_source"],
                 "quote_source_disclosure": quotes["quote_source_disclosure"],
-                "input_source": input_source,
                 "fixture_provenance": all_provenance,
                 "official_fixture_roundtrip": official["official_fixture_roundtrip"],
             },
         }
     )
+    input_source = cassette.input_source_kind()
+    cassette.metadata["input_source"] = input_source
     ensure_private_dir(Path(out_path).parent)
     _chmod_private_file(cassette.save(out_path))
     return {

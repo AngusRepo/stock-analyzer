@@ -1,9 +1,9 @@
 """Card #996 §4 & Card #726: A100 equivalence table, Grade R full-fit guard, pre-seal check, and Modal new-cohort guard.
 
-Covers SPEC §4 & §測試 4–5 + Card #726 24-model A100 equivalence table:
-- Default r33_colab_equivalence_v1.json retains L4 row byte-identical and holds the 24 populated `<lock>|A100` grades (8 E + 3 N + 9 R + 4 D; 6 pending `trees6` omitted).
-- Grade D models (`GNN`, `TimeXer`, `PatchTST`, `iTransformer`) and unpopulated models (6 pending `trees6` + unknown) are blocked before dispatch/boot on A100 (no fallback to L4).
-- Purely eligible A100 subsets (`E`/`N`/`R`) pass the A100 equivalence gate.
+Covers SPEC §4 & §測試 4–5 + Card #726 30-model A100 equivalence table:
+- Default r33_colab_equivalence_v1.json retains L4 row byte-identical and holds all 30 `<lock>|A100` grades (10 E + 7 N + 9 R + 4 D; 100% of `R33_CANDIDATE_MODELS`).
+- Grade D models (`GNN`, `TimeXer`, `PatchTST`, `iTransformer`) and unknown/missing models are blocked before dispatch/boot on A100 (no fallback to L4).
+- All 26 eligible A100 models (`E`/`N`/`R`, including all 6 `trees6` tree variants) pass the A100 equivalence gate.
 - Legacy execution_receipt without `gpu_type` defaults to L4 (100% backward-compatible).
 - Grade R allowed ONLY when OOF Colab A100 + full-fit Colab A100 + matching `lock_sha256` (non-tree models only).
 - Full-fit on Modal with any Grade R model -> blocked with `r33_mixed_gpu_full_fit_blocked`.
@@ -36,19 +36,28 @@ SHADOW_A_LOCK = "a9057a1ab7976e93ae8e2b92e39b5ad3b7959c40d2f18074806d1e766c4d162
 L4_ROW_CANONICAL_SHA256 = "f4a31bdb1ccedbf178a268030483a4f813d5735b2a292705672e72906d2f12f4"
 A100_AUDIT_REPORT_REL = "audits/r33-colab-a100-w6-20261230/REPORT.md"
 A100_AUDIT_GRADES_REL = "audits/r33-colab-a100-w6-20261230/grades.json"
+A100_AUDIT_TREES6_GRADES_REL = "audits/r33-colab-a100-w6-20261230/grades-trees6.json"
 A100_GRADES_JSON_SHA256 = "22c94ce1bd1d725bb6f9a3696cc6efb29d5b6d69eb1df2b9dc56bb0e714fdb44"
 A100_SOURCE_EQUIVALENCE_SHA256 = "a31a4e18a8a9896f81228cbbaecb4a37fb89013ffb37d4a71d1783d252b69852"
+A100_TREES6_GRADES_JSON_SHA256 = "3ada174200f06ca492975478fa627a102ccbf8f36610dddd080362ac7ea517f5"
+A100_TREES6_SOURCE_EQUIVALENCE_SHA256 = "caca3d8e9a7aaee533e5a1ccd0b4b068b1b116edcf81a0867711ac8eabd1dce2"
 A100_EXPECTED_GRADES: dict[str, str] = {
     "ALSTM": "R",
     "ExtraTrees": "N",
+    "ExtraTrees_MKT0": "N",
+    "ExtraTrees_MKT16": "N",
     "ExtraTrees_MKT16O": "N",
+    "ExtraTrees_MKT18": "N",
     "ExtraTrees_MKT18O": "N",
+    "ExtraTrees_MKT9": "N",
     "GNN": "D",
     "LightGBM": "E",
     "LightGBM_CHIPFUND": "E",
     "LightGBM_CHIPFUND_MKT16O": "E",
     "LightGBM_H20": "E",
     "LightGBM_H20_MKT16O": "E",
+    "LightGBM_MKT0": "E",
+    "LightGBM_NOETF": "E",
     "LightGBM_NOETF_CRASH": "E",
     "LightGBM_NOTECH": "E",
     "LightGBM_NOTECH_MKT16O": "E",
@@ -65,14 +74,14 @@ A100_EXPECTED_GRADES: dict[str, str] = {
     "iTransformer": "D",
 }
 A100_GRADE_D_MODELS = ("GNN", "TimeXer", "PatchTST", "iTransformer")
-A100_PENDING_TREES6_MODELS = (
-    "ExtraTrees_MKT0",
-    "ExtraTrees_MKT9",
-    "ExtraTrees_MKT16",
-    "ExtraTrees_MKT18",
-    "LightGBM_MKT0",
-    "LightGBM_NOETF",
-)
+A100_TREES6_EXPECTED_GRADES: dict[str, str] = {
+    "ExtraTrees_MKT0": "N",
+    "ExtraTrees_MKT9": "N",
+    "ExtraTrees_MKT16": "N",
+    "ExtraTrees_MKT18": "N",
+    "LightGBM_MKT0": "E",
+    "LightGBM_NOETF": "E",
+}
 A100_ELIGIBLE_MODELS = tuple(sorted(m for m, g in A100_EXPECTED_GRADES.items() if g in ("E", "N", "R")))
 LOCK_A = "a" * 64
 LOCK_B = "b" * 64
@@ -126,7 +135,7 @@ def _run_lifecycle(
     )
 
 
-def test_default_equivalence_table_keeps_l4_row_byte_identical_and_matches_card726_a100_24_models():
+def test_default_equivalence_table_keeps_l4_row_byte_identical_and_matches_card726_a100_30_models():
     repo_root = Path(__file__).resolve().parents[2]
     raw_text = life.COLAB_EQUIVALENCE_TABLE_PATH.read_text(encoding="utf-8")
     raw = json.loads(raw_text)
@@ -140,7 +149,7 @@ def test_default_equivalence_table_keeps_l4_row_byte_identical_and_matches_card7
     assert raw[SHADOW_A_LOCK]["GNN"] == "D"
     assert raw[SHADOW_A_LOCK]["evidence"] == "audits/r33-colab-shadow-a-20261219/REPORT.md"
 
-    # 2) A100 entry exists in `<lock_sha256>|A100` format with exact 24 Card #726 models (8 E + 3 N + 9 R + 4 D)
+    # 2) A100 entry exists in `<lock_sha256>|A100` format with all 30 Card #726 models (10 E + 7 N + 9 R + 4 D)
     a100_key = f"{SHADOW_A_LOCK}|A100"
     assert a100_key in raw
     table, err = life.load_colab_equivalence_table()
@@ -149,23 +158,22 @@ def test_default_equivalence_table_keeps_l4_row_byte_identical_and_matches_card7
     assert a100_entry["evidence"] == A100_AUDIT_REPORT_REL
 
     populated_models = {k: v for k, v in a100_entry.items() if k != "evidence"}
-    assert len(populated_models) == 24
+    assert len(populated_models) == 30
     assert populated_models == A100_EXPECTED_GRADES
-    assert sum(1 for g in populated_models.values() if g == "E") == 8
-    assert sum(1 for g in populated_models.values() if g == "N") == 3
+    assert sum(1 for g in populated_models.values() if g == "E") == 10
+    assert sum(1 for g in populated_models.values() if g == "N") == 7
     assert sum(1 for g in populated_models.values() if g == "R") == 9
     assert sum(1 for g in populated_models.values() if g == "D") == 4
-    assert set(populated_models).issubset(set(R33_CANDIDATE_MODELS))
+    assert set(populated_models) == set(R33_CANDIDATE_MODELS)
 
-    # None of the 6 pending trees6 models may be present on A100 yet
-    for pending in A100_PENDING_TREES6_MODELS:
-        assert pending not in populated_models
-
-    # 3) Audit evidence files exist and match table + frozen SHA-256 digests
+    # 3) Audit evidence files (24-model grades.json + 6-model grades-trees6.json) match table + frozen SHA-256 digests
     report_path = repo_root / A100_AUDIT_REPORT_REL
     grades_path = repo_root / A100_AUDIT_GRADES_REL
+    trees6_path = repo_root / A100_AUDIT_TREES6_GRADES_REL
     assert report_path.is_file()
     assert grades_path.is_file()
+    assert trees6_path.is_file()
+
     grades_bytes = grades_path.read_bytes()
     assert hashlib.sha256(grades_bytes).hexdigest() == A100_GRADES_JSON_SHA256
     grades_doc = json.loads(grades_bytes.decode("utf-8"))
@@ -173,7 +181,22 @@ def test_default_equivalence_table_keeps_l4_row_byte_identical_and_matches_card7
     assert grades_doc["fold"] == "w6"
     assert grades_doc["lock_sha256"] == SHADOW_A_LOCK
     assert grades_doc["source_equivalence_sha256"] == A100_SOURCE_EQUIVALENCE_SHA256
-    assert grades_doc["grades"] == populated_models
+
+    trees6_bytes = trees6_path.read_bytes()
+    assert hashlib.sha256(trees6_bytes).hexdigest() == A100_TREES6_GRADES_JSON_SHA256
+    trees6_doc = json.loads(trees6_bytes.decode("utf-8"))
+    assert trees6_doc["gpu_type"] == "A100"
+    assert trees6_doc["fold"] == "w6"
+    assert trees6_doc["lock_sha256"] == SHADOW_A_LOCK
+    assert trees6_doc["source_equivalence_sha256"] == A100_TREES6_SOURCE_EQUIVALENCE_SHA256
+    assert trees6_doc["grades"] == A100_TREES6_EXPECTED_GRADES
+
+    assert set(grades_doc["grades"]).isdisjoint(set(trees6_doc["grades"]))
+    assert {**grades_doc["grades"], **trees6_doc["grades"]} == populated_models
+
+    report_text = report_path.read_text(encoding="utf-8")
+    assert A100_TREES6_GRADES_JSON_SHA256 in report_text
+    assert A100_TREES6_SOURCE_EQUIVALENCE_SHA256 in report_text
 
 
 def test_empty_a100_table_row_fails_closed_without_l4_fallback(tmp_path: Path, monkeypatch):
@@ -263,72 +286,63 @@ def test_live_a100_table_blocks_every_grade_d_model_before_dispatch(monkeypatch,
     assert BUNDLE_PATH not in bucket.store
 
 
-@pytest.mark.parametrize("missing_model", A100_PENDING_TREES6_MODELS)
-def test_live_a100_table_blocks_pending_trees6_models_before_dispatch(monkeypatch, missing_model: str):
-    from services import r33_roster_selection as sel
-
+@pytest.mark.parametrize(("trees6_model", "expected_grade"), sorted(A100_TREES6_EXPECTED_GRADES.items()))
+def test_live_a100_table_passes_every_trees6_model_and_allows_modal_or_a100_full_fit(
+    trees6_model: str, expected_grade: str
+):
     a100_key = f"{SHADOW_A_LOCK}|A100"
     receipt = {
         "producer": "colab",
         "gpu_type": "A100",
         "lock_sha256": SHADOW_A_LOCK,
     }
-    # 1) Standalone guard check (proves A100 never falls back to L4 where trees6 are E/N)
-    solo_guard = life.evaluate_cross_env_full_fit_guard(
-        roster=[missing_model],
-        execution_receipt=receipt,
-        oof_producer="colab",
-        full_fit_producer="colab",
-        full_fit_gpu_type="A100",
-        full_fit_lock_sha256=SHADOW_A_LOCK,
-    )
-    assert solo_guard["allowed"] is False
-    assert solo_guard["reason"] == life.CROSS_ENV_BLOCKED_REASON
-    assert solo_guard["detail"] == "models_not_equivalent"
-    assert solo_guard["table_key"] == a100_key
-    assert solo_guard["blocked_models"] == {missing_model: "missing_from_table"}
+    for full_fit_producer, ff_gpu, ff_lock in (
+        ("colab", "A100", SHADOW_A_LOCK),
+        ("modal", None, None),
+    ):
+        guard = life.evaluate_cross_env_full_fit_guard(
+            roster=[trees6_model],
+            execution_receipt=receipt,
+            oof_producer="colab",
+            full_fit_producer=full_fit_producer,
+            full_fit_gpu_type=ff_gpu,
+            full_fit_lock_sha256=ff_lock,
+        )
+        assert guard["triggered"] is True
+        assert guard["allowed"] is True
+        assert guard["blocked_models"] == {}
+        assert guard["table_key"] == a100_key
+        assert guard["grades"] == {trees6_model: expected_grade}
+        assert guard["has_rank_similar_models"] is False
 
-    # 2) Full lifecycle check: selection + OOF checks pass, then A100 equivalence gate blocks BEFORE dispatch/boot
-    bucket = Bucket()
-    bucket.store[RECEIPT_PATH] = json.dumps(receipt).encode()
-    selected = ["LightGBM", missing_model]
-    calls, _ = _patch_lifecycle(
-        monkeypatch,
-        selected=selected,
-        full_fit={"status": "completed", "retry_required": False, "release_registry": _subset_registry(bucket, ("LightGBM",))},
+
+def test_partial_a100_table_blocks_missing_model_without_l4_fallback(tmp_path: Path):
+    # Even when a model exists as E/N on L4, omitting it from `<lock>|A100` must fail closed (no L4 fallback).
+    table_path = _write_table(
+        tmp_path,
+        {
+            SHADOW_A_LOCK: {"LightGBM": "E", "LightGBM_NOETF": "E", "evidence": EVIDENCE},
+            f"{SHADOW_A_LOCK}|A100": {"LightGBM": "E", "evidence": EVIDENCE},
+        },
     )
-    monkeypatch.setattr(sel, "release_evidence_gaps", lambda **kw: {})
-    monkeypatch.setattr(
-        sel,
-        "load_challenger_oof",
-        lambda manifest, bucket: (
-            [{
-                "prediction_date": "2026-10-20",
-                "symbol": "SYM_A",
-                "model_name": missing_model,
-                "raw_score": 0.1,
-                "target_return": 0.01,
-                "fold_id": "w0",
-            }],
-            {missing_model: {"w0": {"test_start": "2026-10-02", "train_label_known_max": "2026-10-01"}}},
-        ),
-    )
-    res = _run_lifecycle(
-        bucket,
+    guard = life.evaluate_cross_env_full_fit_guard(
+        roster=["LightGBM", "LightGBM_NOETF"],
+        execution_receipt={
+            "producer": "colab",
+            "gpu_type": "A100",
+            "lock_sha256": SHADOW_A_LOCK,
+        },
         oof_producer="colab",
         full_fit_producer="colab",
         full_fit_gpu_type="A100",
         full_fit_lock_sha256=SHADOW_A_LOCK,
+        equivalence_table_path=table_path,
     )
-    assert res["status"] == "failed"
-    assert res["reason"] == life.CROSS_ENV_BLOCKED_REASON
-    assert res["training_dispatched"] is False
-    assert res["cross_env_guard"]["allowed"] is False
-    assert res["cross_env_guard"]["detail"] == "models_not_equivalent"
-    assert res["cross_env_guard"]["table_key"] == a100_key
-    assert res["cross_env_guard"]["blocked_models"] == {missing_model: "missing_from_table"}
-    assert calls["dispatch"] == []
-    assert BUNDLE_PATH not in bucket.store
+    assert guard["allowed"] is False
+    assert guard["reason"] == life.CROSS_ENV_BLOCKED_REASON
+    assert guard["detail"] == "models_not_equivalent"
+    assert guard["table_key"] == f"{SHADOW_A_LOCK}|A100"
+    assert guard["blocked_models"] == {"LightGBM_NOETF": "missing_from_table"}
 
 
 def test_live_a100_table_blocks_unknown_model_fail_closed():
@@ -353,16 +367,16 @@ def test_live_a100_table_blocks_unknown_model_fail_closed():
     assert guard["blocked_models"] == {unknown: "missing_from_table"}
 
 
-def test_live_a100_table_passes_all_20_eligible_models_and_materializes_subset(monkeypatch):
+def test_live_a100_table_passes_all_26_eligible_models_and_materializes_subset(monkeypatch):
     a100_key = f"{SHADOW_A_LOCK}|A100"
     receipt = {
         "producer": "colab",
         "gpu_type": "A100",
         "lock_sha256": SHADOW_A_LOCK,
     }
-    # 1) All 20 eligible E/N/R models together PASS the A100 equivalence gate
-    assert len(A100_ELIGIBLE_MODELS) == 20
-    guard_all20 = life.evaluate_cross_env_full_fit_guard(
+    # 1) All 26 eligible E/N/R models together PASS the A100 equivalence gate
+    assert len(A100_ELIGIBLE_MODELS) == 26
+    guard_all26 = life.evaluate_cross_env_full_fit_guard(
         roster=A100_ELIGIBLE_MODELS,
         execution_receipt=receipt,
         oof_producer="colab",
@@ -370,14 +384,14 @@ def test_live_a100_table_passes_all_20_eligible_models_and_materializes_subset(m
         full_fit_gpu_type="A100",
         full_fit_lock_sha256=SHADOW_A_LOCK,
     )
-    assert guard_all20["triggered"] is True
-    assert guard_all20["allowed"] is True
-    assert guard_all20["blocked_models"] == {}
-    assert guard_all20["table_key"] == a100_key
-    assert guard_all20["evidence"] == A100_AUDIT_REPORT_REL
-    assert guard_all20["has_rank_similar_models"] is True
-    assert guard_all20["requires_full_fit_a100_seal_check"] is True
-    assert guard_all20["grades"] == {m: A100_EXPECTED_GRADES[m] for m in A100_ELIGIBLE_MODELS}
+    assert guard_all26["triggered"] is True
+    assert guard_all26["allowed"] is True
+    assert guard_all26["blocked_models"] == {}
+    assert guard_all26["table_key"] == a100_key
+    assert guard_all26["evidence"] == A100_AUDIT_REPORT_REL
+    assert guard_all26["has_rank_similar_models"] is True
+    assert guard_all26["requires_full_fit_a100_seal_check"] is True
+    assert guard_all26["grades"] == {m: A100_EXPECTED_GRADES[m] for m in A100_ELIGIBLE_MODELS}
 
     # 2) Same live table STILL blocks Grade R models if full-fit is dispatched on Modal
     guard_modal_r = life.evaluate_cross_env_full_fit_guard(

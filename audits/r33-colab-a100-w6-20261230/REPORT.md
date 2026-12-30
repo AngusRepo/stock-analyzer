@@ -1,35 +1,39 @@
-# R33 Colab A100 Equivalence Evidence — 24 Models (`fold: w6`, Card `#726`)
+# R33 Colab A100 Equivalence Evidence — 30 Models (`fold: w6`, Card `#726`)
 
 ## 1. Scope & Frozen Digests
 
 - **GPU Type**: `A100`
 - **Equivalence Table Key**: `a9057a1ab7976e93ae8e2b92e39b5ad3b7959c40d2f18074806d1e766c4d1628|A100`
-- **Evaluated Fold**: `w6` only (24 of 30 `R33_CANDIDATE_MODELS`; 6 tree models pending `trees6` are intentionally omitted and remain fail-closed blocked on A100)
+- **Evaluated Fold**: `w6` only (all 30 of 30 `R33_CANDIDATE_MODELS`: `old9` + `new15` = 24 models, plus `trees6` = 6 tree models)
 - **Pinned `lock_sha256`**: `a9057a1ab7976e93ae8e2b92e39b5ad3b7959c40d2f18074806d1e766c4d1628`
-- **`grades.json` SHA-256**: `22c94ce1bd1d725bb6f9a3696cc6efb29d5b6d69eb1df2b9dc56bb0e714fdb44` ([grades.json](grades.json))
-- **`source_equivalence_sha256`**: `a31a4e18a8a9896f81228cbbaecb4a37fb89013ffb37d4a71d1783d252b69852`
+- **24-Model `grades.json` SHA-256** (`old9` + `new15`): `22c94ce1bd1d725bb6f9a3696cc6efb29d5b6d69eb1df2b9dc56bb0e714fdb44` ([grades.json](grades.json))
+- **24-Model `source_equivalence_sha256`**: `a31a4e18a8a9896f81228cbbaecb4a37fb89013ffb37d4a71d1783d252b69852`
+- **6-Model `grades-trees6.json` SHA-256** (`trees6`): `3ada174200f06ca492975478fa627a102ccbf8f36610dddd080362ac7ea517f5` ([grades-trees6.json](grades-trees6.json))
+- **6-Model `source_equivalence_sha256`** (`trees6`): `caca3d8e9a7aaee533e5a1ccd0b4b068b1b116edcf81a0867711ac8eabd1dce2`
 - **L4 Table Row**: Untouched (`a9057a1ab7976e93ae8e2b92e39b5ad3b7959c40d2f18074806d1e766c4d1628`)
 
-## 2. Grade Summary (24 Models, `fold: w6`)
+## 2. Grade Summary (30 Models, `fold: w6`)
 
 | Grade | Count | Gate Policy (A100 OOF + A100 Full-Fit + Matching Lock) | Models |
 |---|---:|---|---|
-| `E` | 8 | Eligible | `LightGBM`, `LightGBM_CHIPFUND`, `LightGBM_CHIPFUND_MKT16O`, `LightGBM_H20`, `LightGBM_H20_MKT16O`, `LightGBM_NOETF_CRASH`, `LightGBM_NOTECH`, `LightGBM_NOTECH_MKT16O` |
-| `N` | 3 | Eligible | `ExtraTrees`, `ExtraTrees_MKT16O`, `ExtraTrees_MKT18O` |
+| `E` | 10 | Eligible | `LightGBM`, `LightGBM_CHIPFUND`, `LightGBM_CHIPFUND_MKT16O`, `LightGBM_H20`, `LightGBM_H20_MKT16O`, `LightGBM_MKT0`, `LightGBM_NOETF`, `LightGBM_NOETF_CRASH`, `LightGBM_NOTECH`, `LightGBM_NOTECH_MKT16O` |
+| `N` | 7 | Eligible | `ExtraTrees`, `ExtraTrees_MKT0`, `ExtraTrees_MKT9`, `ExtraTrees_MKT16`, `ExtraTrees_MKT16O`, `ExtraTrees_MKT18`, `ExtraTrees_MKT18O` |
 | `R` | 9 | Eligible (A100 OOF + A100 full-fit + matching lock only; blocked on Modal full-fit) | `ALSTM`, `MASTER`, `MASTER_MKT16O`, `MASTER_RESID3`, `MASTER_RESID3_MKT16O`, `ModernNCA`, `ModernNCA_MKT16O`, `TabM`, `TabM_MKT9` |
 | `D` | 4 | **Blocked** (`r33_cross_env_full_fit_blocked`) | `GNN`, `PatchTST`, `TimeXer`, `iTransformer` |
-| **Total Populated** | **24** | **20 Eligible (`E`/`N`/`R`) + 4 Blocked (`D`)** | — |
+| **Total Populated** | **30** | **26 Eligible (`E`/`N`/`R`) + 4 Blocked (`D`)** | **100% of `R33_CANDIDATE_MODELS`** |
 
-## 3. Pending Models (Not Populated — Fail-Closed Blocked on A100)
+## 3. `trees6` Batch Grades (`fold: w6`, Completed 2026-12-30)
 
-The following 6 tree models (`trees6`) have not been run on A100 yet and are omitted from `<lock_sha256>|A100` (selection on A100 fails closed with `missing_from_table`; no fallback to the L4 row):
+Source: `grades-trees6.json` (`schema: card726-a100-grades-v1`, SHA-256 `3ada174200f06ca492975478fa627a102ccbf8f36610dddd080362ac7ea517f5`, `source_equivalence_sha256: caca3d8e9a7aaee533e5a1ccd0b4b068b1b116edcf81a0867711ac8eabd1dce2`). Environmental control `LightGBM` also passed as `E`.
 
-- `ExtraTrees_MKT0`
-- `ExtraTrees_MKT9`
-- `ExtraTrees_MKT16`
-- `ExtraTrees_MKT18`
-- `LightGBM_MKT0`
-- `LightGBM_NOETF`
+| Run Batch / Model | Canonical Model | Grade (`w6`) |
+|---|---|:-:|
+| `trees6/ExtraTrees_MKT0` | `ExtraTrees_MKT0` | `N` |
+| `trees6/ExtraTrees_MKT9` | `ExtraTrees_MKT9` | `N` |
+| `trees6/ExtraTrees_MKT16` | `ExtraTrees_MKT16` | `N` |
+| `trees6/ExtraTrees_MKT18` | `ExtraTrees_MKT18` | `N` |
+| `trees6/LightGBM_MKT0` | `LightGBM_MKT0` | `E` |
+| `trees6/LightGBM_NOETF` | `LightGBM_NOETF` | `E` |
 
 ## 4. Per-Model Grades & Artifact SHA-256 Digests (`fold: w6`)
 
@@ -69,4 +73,5 @@ Source: `grades.json` (`schema: card726-a100-grades-v1`). `LightGBM` was include
 |---|---:|---:|
 | `old9` | `24.17 CU` | — |
 | `new15` | `18.69 CU` | — |
-| **Cumulative** | **`42.86 CU`** | **`70 CU`** |
+| `trees6` | `8.14 CU` | — |
+| **Cumulative** | **`51.00 CU`** | **`70 CU`** |

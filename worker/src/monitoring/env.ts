@@ -19,6 +19,8 @@ export type MonitoringEnv = AuthEnv & {
   DB?: D1Database
   /** Dedicated read-only Cloudflare Hyperdrive PG binding for monitoring Worker (Card #988 W1). */
   HYPERDRIVE_MONITORING?: HyperdriveBinding
+  /** Deploy-time cutover marker (SPEC §2.7 / §8.3 #2): when "true", PG routing is read from KV and fails closed if HYPERDRIVE_MONITORING is missing. */
+  DB_ROUTING_STRICT?: string
   /** Main Worker KV; read-only allowlisted keys only (holiday/TWSE closure, serving state, pg-mirror routing & parity summaries). */
   KV: KVNamespace
   /** Optional override of the contract's 18:30 (Taiwan): a trading day with no chain row after it is a missed chain. */
@@ -110,20 +112,31 @@ function toMonitoringDomainEnv(env: Partial<MonitoringEnv>): Pick<Bindings, 'DB'
   } as Pick<Bindings, 'DB'> & Partial<Bindings>
 }
 
+// One wrapper per KV binding: the 30 s routing cache in `pgD1Adapter.ts` is keyed by the KV object.
+const allowlistedKvByBinding = new WeakMap<KVNamespace, KVNamespace>()
+
+function allowlistedKv(kv: KVNamespace): KVNamespace {
+  const existing = allowlistedKvByBinding.get(kv)
+  if (existing) return existing
+  const wrapped = {
+    get: (key: unknown, ...rest: unknown[]) => {
+      if (typeof key !== 'string' || !isAllowedMonitoringKvKey(key)) {
+        throw new KvAllowlistViolation(`monitoring KV key not allowlisted: ${String(key).slice(0, 64)}`)
+      }
+      return (kv.get as (...a: unknown[]) => unknown)(key, ...rest)
+    },
+  } as unknown as KVNamespace
+  allowlistedKvByBinding.set(kv, wrapped)
+  return wrapped
+}
+
 /** Expose only allowlisted KV.get() on MonitoringEnv (no put/delete, no MONITORING_CACHE). */
 export function withAllowlistedMonitoringKv(env: MonitoringEnv): MonitoringEnv {
   const out: Record<string, unknown> = { ...env }
   delete out.MONITORING_CACHE
   const kv = env.KV
   if (kv && typeof kv.get === 'function') {
-    out.KV = {
-      get: (key: unknown, ...rest: unknown[]) => {
-        if (typeof key !== 'string' || !isAllowedMonitoringKvKey(key)) {
-          throw new KvAllowlistViolation(`monitoring KV key not allowlisted: ${String(key).slice(0, 64)}`)
-        }
-        return (kv.get as (...a: unknown[]) => unknown)(key, ...rest)
-      },
-    } as unknown as KVNamespace
+    out.KV = allowlistedKv(kv)
   }
   return out as MonitoringEnv
 }

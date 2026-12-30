@@ -580,6 +580,9 @@ export function shadowDatabaseForDataDomain(
   env: Partial<Bindings>,
   domain: DataDomain,
 ): D1Database | null {
+  // Paper sandbox: same private database as databaseForDataDomain, never the raw production binding.
+  const scoped = scopedPaperDatabase(env, domain)
+  if (scoped) return scoped
   // Same routing as databaseForDataDomain: after a domain moves to PG its D1 copy is stale.
   return resolvePgD1AdapterForDomain(env, domain) ?? domainBindings(env)[domain] ?? null
 }

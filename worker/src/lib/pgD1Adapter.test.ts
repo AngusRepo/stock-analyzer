@@ -6,8 +6,10 @@ import { DATA_DOMAINS, databaseForDataDomain, shadowDatabaseForDataDomain } from
 import { isMissingColumnError, isMissingTableError } from './d1ErrorClassification'
 import { withPaperExecutionScope } from './paperExecutionScope'
 import {
+  buildPgRoutingStatus,
   createStaticPgSqlRegistry,
   currentDbRoutingScope,
+  DB_ROUTING_CACHE_TTL_MS,
   DB_ROUTING_STRICT_KV_KEY,
   DbRoutingScopeMissingError,
   getDbRoutingScopeMissingCounts,
@@ -21,6 +23,7 @@ import {
   resetDbRoutingScopeMissingCounts,
   runWithDbRouting,
   runWithDurableObjectDbRouting,
+  setDbRoutingClockForTesting,
   setDbRoutingStrictForTesting,
   sqlSha8,
   type PgClientLike,
@@ -28,11 +31,11 @@ import {
   type PgQueryConfigLike,
   type PgRawQueryResult,
 } from './pgD1Adapter'
-import { DomainRoutingConfigError, freezeFlowRouting } from './pgNativeRouting'
+import { DomainRoutingConfigError, freezeFlowRouting, PgTransportUnavailableError, routedExecute } from './pgNativeRouting'
 import { createMemoryKV } from './sqliteTestHarness.testSupport'
 import { accessHeaders, accessKeys, TEST_AUD, TEST_TEAM, TEST_TOKEN } from '../monitoring/monitoringAuth.testSupport'
 import { createMonitoringHandler } from '../monitoring/index'
-import type { MonitoringEnv } from '../monitoring/env'
+import { monitoringDomainDb, withAllowlistedMonitoringKv, type MonitoringEnv } from '../monitoring/env'
 import { OUTBOX_ACTIVE_COUNTS_SQL, OUTBOX_OLDEST_PENDING_SQL } from '../monitoring/pgMirror'
 
 function makeFakeD1(label: string): D1Database {
@@ -105,6 +108,8 @@ test('D1 zero regression: returns exact original D1 binding untouched even when 
 
 test('runWithDbRouting reads routing ONCE per invocation and never flips mid-request', async () => {
   resetDbRoutingScopeMissingCounts()
+  let nowMs = 1_000
+  setDbRoutingClockForTesting(() => nowMs)
   let kvGets = 0
   const baseKv = createMemoryKV()
   await baseKv.put('db:routing:v1:core', JSON.stringify({ mode: 'd1_only' }))
@@ -129,17 +134,28 @@ test('runWithDbRouting reads routing ONCE per invocation and never flips mid-req
     assert.equal(kvGets, countAfterEnter, 'must not re-read KV mid-invocation')
   })
 
-  // Next invocation sees the new KV routing ('pg_only')
+  // Within 30s isolate cache TTL: 2nd invocation does 0 KV reads and uses cached snapshot
+  nowMs += DB_ROUTING_CACHE_TTL_MS - 1
+  const beforeCached = kvGets
+  await runWithDbRouting(env, 'scheduled', async () => {
+    assert.strictEqual(databaseForDataDomain(env, 'core'), env.CORE_DB)
+  })
+  assert.equal(kvGets, beforeCached, 'within 30s TTL: must do 0 KV reads')
+
+  // After 30s TTL expiry: next invocation re-reads KV and sees the new routing ('pg_only')
+  nowMs += 1
   await runWithDbRouting(env, 'scheduled', async () => {
     const db = databaseForDataDomain(env, 'core')
     assert.ok(db instanceof PgD1Adapter)
   })
+  assert.equal(kvGets, beforeCached + 8, 'after 30s TTL: must re-read all 8 KV keys')
+  resetDbRoutingScopeMissingCounts()
 })
 
 test('missing scope handling: strict OFF records telemetry and falls back to D1; strict ON throws fail-closed', async () => {
   resetDbRoutingScopeMissingCounts()
   const kv = createMemoryKV()
-  const env = makeBaseEnv(kv)
+  const env = makeBaseEnv(kv, { HYPERDRIVE: { connectionString: FAKE_DSN } })
 
   // Strict OFF: returns original D1 binding AND increments db_routing_scope_missing:<entry>
   const db = databaseForDataDomain(env, 'ops', 'unwrapped_cron')
@@ -170,7 +186,7 @@ test('strict ON fails closed on missing domain routing KV key; corrupt JSON alwa
   await kv.put(DB_ROUTING_STRICT_KV_KEY, '1')
   await kv.put('db:routing:v1:core', JSON.stringify({ mode: 'd1_only' }))
   // market intentionally missing
-  const env = makeBaseEnv(kv)
+  const env = makeBaseEnv(kv, { HYPERDRIVE: { connectionString: FAKE_DSN } })
 
   await runWithDbRouting(env, 'queue', async () => {
     assert.strictEqual(databaseForDataDomain(env, 'core'), env.CORE_DB)
@@ -184,7 +200,7 @@ test('strict ON fails closed on missing domain routing KV key; corrupt JSON alwa
   resetDbRoutingScopeMissingCounts()
   const kv2 = createMemoryKV()
   await kv2.put('db:routing:v1:ops', '{not-valid-json')
-  const env2 = makeBaseEnv(kv2)
+  const env2 = makeBaseEnv(kv2, { HYPERDRIVE: { connectionString: FAKE_DSN } })
   await runWithDbRouting(env2, 'fetch', async () => {
     await assert.rejects(
       databaseForDataDomain(env2, 'ops').prepare('SELECT 1').first(),
@@ -422,6 +438,8 @@ test('CR r1: KV unreadable keeps D1 only while no PG marker is deployed; with a 
 
 test('CR r1: one failed KV read is retried; a longer outage keeps the last PG decision, never D1', async () => {
   resetDbRoutingScopeMissingCounts()
+  let nowMs = 1_000
+  setDbRoutingClockForTesting(() => nowMs)
   let mode: 'ok' | 'once' | 'down' = 'once'
   let failed = false
   const env = makeBaseEnv(kvFailing({ 'db:routing:v1:ops': '{"mode":"pg_only"}' }, (key) => {
@@ -435,6 +453,7 @@ test('CR r1: one failed KV read is retried; a longer outage keeps the last PG de
   assert.equal(await read(), true)
   assert.equal(failed, true)
   mode = 'down'
+  nowMs += DB_ROUTING_CACHE_TTL_MS + 1
   assert.equal(await read(), true)
   resetDbRoutingScopeMissingCounts()
   await runWithDbRouting(env, 'fetch', async () => {
@@ -445,16 +464,366 @@ test('CR r1: one failed KV read is retried; a longer outage keeps the last PG de
 
 test('CR r1: an unknown strict value is strict, and unscoped lookups refresh strict at most once a minute', async () => {
   resetDbRoutingScopeMissingCounts()
-  const env = makeBaseEnv(kvFailing({ [DB_ROUTING_STRICT_KV_KEY]: 'enabled!' }, () => false))
+  const env = makeBaseEnv(
+    kvFailing({ [DB_ROUTING_STRICT_KV_KEY]: 'enabled!' }, () => false),
+    { HYPERDRIVE: { connectionString: FAKE_DSN } } as Partial<Bindings>,
+  )
   await runWithDbRouting(env, 'fetch', async () => assert.equal(currentDbRoutingScope()?.strict, true))
   resetDbRoutingScopeMissingCounts()
   const state = { reads: 0 }
-  const job = makeBaseEnv(kvFailing({}, () => false, state))
+  const unbound = makeBaseEnv(kvFailing({}, () => false, state))
+  assert.strictEqual(databaseForDataDomain(unbound, 'ops'), unbound.OPS_DB)
+  await new Promise((resolve) => setImmediate(resolve)) // the refresh starts in a microtask
+  assert.equal(state.reads, 0, 'no Hyperdrive binding: PG cannot be active, so no KV read')
+  const job = makeBaseEnv(kvFailing({}, () => false, state), { HYPERDRIVE: { connectionString: FAKE_DSN } } as Partial<Bindings>)
   for (let i = 0; i < 50; i += 1) {
     assert.strictEqual(databaseForDataDomain(job, 'ops'), job.OPS_DB)
     await new Promise((resolve) => setImmediate(resolve))
   }
   assert.equal(state.reads, 1)
+  resetDbRoutingScopeMissingCounts()
+})
+
+test('Card #988 SA: unbound PG performs 0 KV reads; bound PG reads all 8 keys in 1 parallel batch, caches 30s, never serves stale on failure, and stays immutable mid-request', async () => {
+  resetDbRoutingScopeMissingCounts()
+  let nowMs = 10_000
+  setDbRoutingClockForTesting(() => nowMs)
+
+  // 1. Unbound PG (no HYPERDRIVE, no DB_ROUTING_STRICT): 0 KV reads in both runWithDbRouting and unscoped lookups!
+  const unboundState = { reads: 0 }
+  const unboundEnv = makeBaseEnv(kvFailing({}, () => false, unboundState))
+  await runWithDbRouting(unboundEnv, 'fetch', async () => {
+    for (const domain of DATA_DOMAINS) {
+      assert.strictEqual(databaseForDataDomain(unboundEnv, domain), unboundEnv[`${domain.toUpperCase()}_DB` as 'OPS_DB'])
+    }
+  })
+  assert.strictEqual(databaseForDataDomain(unboundEnv, 'core'), unboundEnv.CORE_DB)
+  assert.equal(unboundState.reads, 0, 'unbound PG must perform 0 KV reads')
+
+  // 2. Bound PG: all 8 KV keys (db:routing:strict + 7 domains) are dispatched concurrently in ONE Promise.all batch
+  const store: Record<string, string> = {
+    [DB_ROUTING_STRICT_KV_KEY]: 'true',
+    ...Object.fromEntries(DATA_DOMAINS.map((d) => [`db:routing:v1:${d}`, JSON.stringify({ mode: 'd1_only' })])),
+  }
+  let failKv = false
+  let totalReads = 0
+  let inFlight = 0
+  let peakInFlight = 0
+  const batchKeys: string[] = []
+  const deferredResolvers: Array<() => void> = []
+
+  const parallelKv = {
+    async get(key: string) {
+      totalReads += 1
+      batchKeys.push(key)
+      inFlight += 1
+      if (inFlight > peakInFlight) peakInFlight = inFlight
+      try {
+        // Yield on a gate that only releases once all 8 concurrent keys arrive (proves 1 batch, NOT 1 then 7)
+        if (!failKv && deferredResolvers.length < 7) {
+          await new Promise<void>((resolve) => {
+            deferredResolvers.push(resolve)
+          })
+        } else {
+          while (deferredResolvers.length > 0) deferredResolvers.shift()!()
+        }
+        if (failKv) throw new Error('kv_503')
+        return store[key] ?? null
+      } finally {
+        inFlight -= 1
+      }
+    },
+  } as unknown as KVNamespace
+
+  const boundEnv = makeBaseEnv(parallelKv, { HYPERDRIVE: { connectionString: FAKE_DSN } })
+
+  // Request 1 at t=10_000: reads all 8 keys in 1 concurrent batch
+  await runWithDbRouting(boundEnv, 'fetch', async () => {
+    assert.equal(currentDbRoutingScope()?.strict, true)
+    assert.strictEqual(databaseForDataDomain(boundEnv, 'core'), boundEnv.CORE_DB)
+  })
+  assert.equal(totalReads, 8, 'first request must read exactly 8 KV keys')
+  assert.equal(peakInFlight, 8, 'all 8 KV keys must be read concurrently in ONE Promise.all batch')
+  assert.equal(new Set(batchKeys).size, 8)
+  assert.ok(batchKeys.includes(DB_ROUTING_STRICT_KV_KEY))
+
+  // Request 2 at t=39_999 (within 30s TTL): 0 KV reads!
+  nowMs = 10_000 + DB_ROUTING_CACHE_TTL_MS - 1
+  await runWithDbRouting(boundEnv, 'scheduled', async () => {
+    assert.strictEqual(databaseForDataDomain(boundEnv, 'core'), boundEnv.CORE_DB)
+  })
+  assert.equal(totalReads, 8, '2nd request within 30s TTL must perform 0 KV reads')
+
+  // Request A starts at t=39_999 (cached d1_only) and stays open across TTL expiry & KV flip!
+  let releaseReqA!: () => void
+  const reqAGate = new Promise<void>((resolve) => { releaseReqA = resolve })
+  let reqAEntered!: () => void
+  const reqAStarted = new Promise<void>((resolve) => { reqAEntered = resolve })
+
+  const reqAPromise = runWithDbRouting(boundEnv, 'fetch', async () => {
+    assert.strictEqual(databaseForDataDomain(boundEnv, 'core'), boundEnv.CORE_DB)
+    reqAEntered()
+    await reqAGate
+    // Even after cache expired and Request B refreshed to pg_only, Request A MUST stay on its frozen snapshot!
+    assert.strictEqual(databaseForDataDomain(boundEnv, 'core'), boundEnv.CORE_DB)
+    assert.equal(currentDbRoutingScope()?.getEngine('core'), 'd1')
+  })
+  await reqAStarted
+
+  // Advance clock past 30s TTL, flip KV core -> pg_only, run Request B
+  nowMs = 10_000 + DB_ROUTING_CACHE_TTL_MS
+  store['db:routing:v1:core'] = JSON.stringify({ mode: 'pg_only' })
+  peakInFlight = 0
+  await runWithDbRouting(boundEnv, 'queue', async () => {
+    assert.ok(databaseForDataDomain(boundEnv, 'core') instanceof PgD1Adapter)
+    assert.equal(currentDbRoutingScope()?.getEngine('core'), 'pg')
+  })
+  assert.equal(totalReads, 16, 'after 30s TTL expiry, Request B must re-read all 8 keys')
+  assert.equal(peakInFlight, 8, 'post-TTL refresh must also read all 8 keys in 1 parallel batch')
+
+  // Now finish Request A and confirm mid-request immutability held
+  releaseReqA()
+  await reqAPromise
+
+  // 4. KV failure after TTL expiry: NEVER serve stale expired d1_only cache as success!
+  //    (market was cached as d1_only at t=40_000; at t=70_000 KV fails -> must fail closed!)
+  nowMs += DB_ROUTING_CACHE_TTL_MS
+  failKv = true
+  await runWithDbRouting(boundEnv, 'fetch', async () => {
+    await assert.rejects(
+      databaseForDataDomain(boundEnv, 'market').prepare('SELECT 1').first(),
+      /routing_config_unreadable:market/,
+    )
+  })
+  // Failed read must NOT be cached: once KV recovers immediately (same timestamp!), next request succeeds!
+  failKv = false
+  peakInFlight = 0
+  await runWithDbRouting(boundEnv, 'fetch', async () => {
+    assert.strictEqual(databaseForDataDomain(boundEnv, 'market'), boundEnv.MARKET_DB)
+    assert.ok(databaseForDataDomain(boundEnv, 'core') instanceof PgD1Adapter)
+  })
+  assert.equal(peakInFlight, 8, 'recovery after KV outage must re-read KV immediately without waiting 30s')
+
+  resetDbRoutingScopeMissingCounts()
+})
+
+test('CR r4: without a PG binding, one failed KV read does not stop routed helpers; two still fail closed', async () => {
+  resetDbRoutingScopeMissingCounts()
+  let failures = 0
+  const env = makeBaseEnv(kvFailing({ 'db:routing:v1:execution': '{"mode":"d1_only"}' }, () => failures-- > 0))
+  await runWithDbRouting(env, 'scheduled', async () => {
+    failures = 1
+    assert.equal((await freezeFlowRouting(env, ['execution'])).getEngine('execution'), 'd1')
+    failures = 2
+    await assert.rejects(freezeFlowRouting(env, ['execution']), /routing_config_unreadable:execution/)
+  })
+})
+
+test('CR r4: a snapshot read while the strict key was unreadable is not cached', async () => {
+  resetDbRoutingScopeMissingCounts()
+  const state = { reads: 0 }
+  let strictDown = true
+  const env = makeBaseEnv(
+    kvFailing(
+      Object.fromEntries(DATA_DOMAINS.map((domain) => [`db:routing:v1:${domain}`, '{"mode":"d1_only"}'])),
+      (key) => strictDown && key === DB_ROUTING_STRICT_KV_KEY,
+      state,
+    ),
+    { HYPERDRIVE: { connectionString: FAKE_DSN } },
+  )
+  await runWithDbRouting(env, 'fetch', () => undefined)
+  strictDown = false
+  state.reads = 0
+  await runWithDbRouting(env, 'fetch', () => assert.equal(currentDbRoutingScope()?.strict, false))
+  assert.equal(state.reads, 8)
+  resetDbRoutingScopeMissingCounts()
+})
+
+test('CR r4: the monitoring Worker shares the 30s routing cache across requests', async () => {
+  resetDbRoutingScopeMissingCounts()
+  const state = { reads: 0 }
+  const env = makeBaseEnv(kvFailing({}, () => false, state)) as unknown as MonitoringEnv
+  const hyperdriveBinding = { connectionString: FAKE_DSN }
+  for (let i = 0; i < 3; i += 1) {
+    await runWithDbRouting(
+      withAllowlistedMonitoringKv(env) as unknown as Partial<Bindings>, 'monitoring:fetch', () => undefined,
+      { hyperdriveBinding, readOnly: true },
+    )
+  }
+  assert.equal(state.reads, 8)
+})
+
+test('CR r4: a slow older routing read never replaces a newer cached snapshot', async () => {
+  resetDbRoutingScopeMissingCounts()
+  let nowMs = 0
+  setDbRoutingClockForTesting(() => nowMs)
+  let mode = 'd1_only'
+  let release!: () => void
+  let gate: Promise<void> | null = new Promise((resolve) => { release = resolve })
+  const kv = {
+    async get(key: string) {
+      const value = key === DB_ROUTING_STRICT_KV_KEY ? null : JSON.stringify({ mode })
+      if (gate) await gate
+      return value
+    },
+  } as unknown as KVNamespace
+  const env = makeBaseEnv(kv, { HYPERDRIVE: { connectionString: FAKE_DSN } })
+  const engine = () => runWithDbRouting(env, 'fetch', () => currentDbRoutingScope()?.getEngine('core'))
+  const slow = engine()
+  await new Promise((resolve) => setImmediate(resolve))
+  gate = null
+  mode = 'pg_only'
+  nowMs = 5_000
+  assert.equal(await engine(), 'pg')
+  nowMs = 20_000
+  release()
+  assert.equal(await slow, 'd1')
+  assert.equal(await engine(), 'pg')
+  resetDbRoutingScopeMissingCounts()
+})
+
+test('CR r4 SA #2: DB_ROUTING_STRICT=true without Hyperdrive fails closed on PG-routed domains and never writes/reads D1 (main + monitoring Workers)', async () => {
+  resetDbRoutingScopeMissingCounts()
+  const kv = createMemoryKV()
+  for (const domain of DATA_DOMAINS) {
+    await kv.put(`db:routing:v1:${domain}`, '{"mode":"d1_only"}')
+  }
+  await kv.put('db:routing:v1:ops', '{"mode":"pg_only"}')
+  await kv.put('db:routing:v1:execution', '{"mode":"pg_only"}')
+
+  let mainOpsCalls = 0
+  let mainExecCalls = 0
+  const spyD1 = (onCall: () => void): D1Database => ({
+    prepare() {
+      onCall()
+      return {
+        bind() { return this },
+        async first() { return null },
+        async all() { return { results: [], success: true, meta: { rows_read: 0 } } },
+        async run() { return { results: [], success: true, meta: { changes: 1 } } },
+        async raw() { return [] },
+      }
+    },
+    async batch() { onCall(); return [] },
+  } as unknown as D1Database)
+
+  // Main Worker: DB_ROUTING_STRICT='true', HYPERDRIVE intentionally unbound
+  const mainEnv = makeBaseEnv(kv, {
+    DB_ROUTING_STRICT: 'true',
+    OPS_DB: spyD1(() => { mainOpsCalls += 1 }),
+    EXECUTION_DB: spyD1(() => { mainExecCalls += 1 }),
+  })
+  assert.deepEqual(buildPgRoutingStatus(mainEnv, 'HYPERDRIVE'), { strict: true, hyperdrive_bound: false })
+
+  await runWithDbRouting(mainEnv, 'fetch', async () => {
+    await assert.rejects(
+      databaseForDataDomain(mainEnv, 'ops').prepare('INSERT INTO ops_test VALUES (1)').run(),
+      (err: unknown) => err instanceof PgD1AdapterError && err.code === 'pg_hyperdrive_binding_missing',
+    )
+    const flow = await freezeFlowRouting(mainEnv, ['execution'])
+    await assert.rejects(
+      routedExecute({
+        domain: 'execution',
+        db: mainEnv.EXECUTION_DB!,
+        routing: flow,
+        sql: { d1Sql: 'INSERT INTO exec_test VALUES (1)', pgSql: 'INSERT INTO exec_test VALUES (1)' },
+        params: [],
+      }),
+      (err: unknown) => err instanceof PgTransportUnavailableError && err.code === 'pg_transport_not_configured',
+    )
+  })
+  assert.equal(mainOpsCalls, 0, 'main Worker must never silently write/read D1 when routed to PG without Hyperdrive')
+  assert.equal(mainExecCalls, 0, 'routedExecute must never fall back to D1 when routed to PG without Hyperdrive')
+
+  // Monitoring Worker: DB_ROUTING_STRICT='true', HYPERDRIVE_MONITORING intentionally unbound
+  resetDbRoutingScopeMissingCounts()
+  let monOpsCalls = 0
+  const monEnv = {
+    ...makeBaseEnv(kv, {
+      DB_ROUTING_STRICT: 'true',
+      OPS_DB: spyD1(() => { monOpsCalls += 1 }),
+    }),
+    ACCESS_TEAM_DOMAIN: TEST_TEAM,
+    ACCESS_AUD: TEST_AUD,
+    MONITORING_READ_TOKEN: TEST_TOKEN,
+  } as unknown as MonitoringEnv
+  assert.deepEqual(buildPgRoutingStatus(monEnv, 'HYPERDRIVE_MONITORING'), { strict: true, hyperdrive_bound: false })
+
+  await runWithDbRouting(
+    withAllowlistedMonitoringKv(monEnv) as unknown as Partial<Bindings>,
+    'monitoring:fetch',
+    async () => {
+      await assert.rejects(
+        monitoringDomainDb(monEnv, 'ops').prepare('SELECT 1').first(),
+        (err: unknown) => err instanceof PgD1AdapterError && err.code === 'pg_hyperdrive_binding_missing',
+      )
+    },
+    { hyperdriveBinding: monEnv.HYPERDRIVE_MONITORING, readOnly: true },
+  )
+  assert.equal(monOpsCalls, 0, 'monitoring Worker must never fall back to D1 when routed to PG without HYPERDRIVE_MONITORING')
+  resetDbRoutingScopeMissingCounts()
+})
+
+test('CR r4 SA #2: DB_ROUTING_STRICT=true with d1_only routing leaves D1 behavior unchanged without Hyperdrive (main + monitoring Workers)', async () => {
+  resetDbRoutingScopeMissingCounts()
+  const kv = createMemoryKV()
+  await kv.put(DB_ROUTING_STRICT_KV_KEY, 'true')
+  for (const domain of DATA_DOMAINS) {
+    await kv.put(`db:routing:v1:${domain}`, '{"mode":"d1_only"}')
+  }
+
+  // Main Worker: DB_ROUTING_STRICT='true', no HYPERDRIVE, all domains d1_only -> exact original D1 binding untouched
+  const mainEnv = makeBaseEnv(kv, { DB_ROUTING_STRICT: 'true' })
+  await runWithDbRouting(mainEnv, 'fetch', async () => {
+    for (const domain of DATA_DOMAINS) {
+      assert.equal(currentDbRoutingScope()?.getEngine(domain), 'd1')
+    }
+    assert.strictEqual(databaseForDataDomain(mainEnv, 'ops'), mainEnv.OPS_DB)
+    assert.strictEqual(databaseForDataDomain(mainEnv, 'paper'), mainEnv.PAPER_DB)
+    const runRes = await databaseForDataDomain(mainEnv, 'ops').prepare('SELECT 1').run()
+    assert.equal(runRes.success, true)
+  })
+
+  // Monitoring Worker: DB_ROUTING_STRICT='true', no HYPERDRIVE_MONITORING, all domains d1_only -> HTTP 200 reading D1 normally
+  resetDbRoutingScopeMissingCounts()
+  let monOpsReads = 0
+  const keys = await accessKeys()
+  const nowMs = Date.parse('2026-12-28T06:00:00Z')
+  const monOpsDb = {
+    prepare(sql: string) {
+      monOpsReads += 1
+      return {
+        bind() { return this },
+        async first() {
+          if (sql === OUTBOX_ACTIVE_COUNTS_SQL) {
+            return {
+              pending: 0, poison: 0, quarantined_unknown_table: 0,
+              pending_payload: 0, pending_table_dirty: 0, pending_key_dirty: 0,
+              total_payload: 0, total_table_dirty: 0, total_key_dirty: 0,
+            }
+          }
+          if (sql === OUTBOX_OLDEST_PENDING_SQL) return null
+          return null
+        },
+        async all() { return { results: [], success: true, meta: { rows_read: 1 } } },
+      }
+    },
+  } as unknown as D1Database
+  const monEnv = {
+    ...makeBaseEnv(kv, { DB_ROUTING_STRICT: 'true', OPS_DB: monOpsDb }),
+    ACCESS_TEAM_DOMAIN: TEST_TEAM,
+    ACCESS_AUD: TEST_AUD,
+    MONITORING_READ_TOKEN: TEST_TOKEN,
+  } as unknown as MonitoringEnv
+  const handler = createMonitoringHandler({ now: () => nowMs, fetch: keys.fetcher, cache: null })
+  const response = await handler(
+    new Request('https://monitoring.test/v1/pg-mirror/learning', { headers: await accessHeaders(keys, nowMs) }),
+    monEnv,
+  )
+  assert.equal(response.status, 200)
+  const body = await response.json() as Record<string, unknown>
+  assert.deepEqual(body.pg_routing, { strict: true, hyperdrive_bound: false })
+  assert.ok(monOpsReads >= 1, 'd1_only monitoring request reads D1 normally when DB_ROUTING_STRICT=true')
   resetDbRoutingScopeMissingCounts()
 })
 

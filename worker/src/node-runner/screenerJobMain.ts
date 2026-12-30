@@ -11,6 +11,9 @@ import {
   RestEvidenceArtifactWriter,
   RestKVNamespace,
   createNoopQueue,
+  createNodeProxyPgExecutor,
+  readFrozenNodeProxyRouting,
+  type FrozenNodeProxyRouting,
 } from './cloudflareRestBindings'
 
 type Args = {
@@ -43,17 +46,17 @@ function resolveRunDate(value?: string, fallbackDate = twToday()): string {
   return trimmed
 }
 
-function buildBindings(): Bindings {
+function buildBindings(frozenRouting: FrozenNodeProxyRouting | null): Bindings {
   const env = process.env
   return {
     DB: RestD1Database.optionalFromEnv(),
-    CORE_DB: RestD1Database.fromEnv('CF_D1_CORE_DB_ID'),
-    MARKET_DB: RestD1Database.fromEnv('CF_D1_MARKET_DB_ID'),
-    LEARNING_DB: RestD1Database.fromEnv('CF_D1_LEARNING_DB_ID'),
-    OPS_DB: RestD1Database.fromEnv('CF_D1_OPS_DB_ID'),
-    EXECUTION_DB: RestD1Database.fromEnv('CF_D1_EXECUTION_DB_ID'),
-    PAPER_DB: RestD1Database.fromEnv('CF_D1_PAPER_DB_ID'),
-    RESEARCH_DB: RestD1Database.fromEnv('CF_D1_RESEARCH_DB_ID'),
+    CORE_DB: RestD1Database.fromEnvForDomain('CF_D1_CORE_DB_ID', 'core', frozenRouting),
+    MARKET_DB: RestD1Database.fromEnvForDomain('CF_D1_MARKET_DB_ID', 'market', frozenRouting),
+    LEARNING_DB: RestD1Database.fromEnvForDomain('CF_D1_LEARNING_DB_ID', 'learning', frozenRouting),
+    OPS_DB: RestD1Database.fromEnvForDomain('CF_D1_OPS_DB_ID', 'ops', frozenRouting),
+    EXECUTION_DB: RestD1Database.fromEnvForDomain('CF_D1_EXECUTION_DB_ID', 'execution', frozenRouting),
+    PAPER_DB: RestD1Database.fromEnvForDomain('CF_D1_PAPER_DB_ID', 'paper', frozenRouting),
+    RESEARCH_DB: RestD1Database.fromEnvForDomain('CF_D1_RESEARCH_DB_ID', 'research', frozenRouting),
     MULTI_D1_ACTIVE_DOMAINS: env.MULTI_D1_ACTIVE_DOMAINS ?? 'learning',
     MULTI_D1_STRICT: env.MULTI_D1_STRICT ?? 'true',
     KV: RestKVNamespace.fromEnv(),
@@ -122,7 +125,21 @@ async function main(): Promise<void> {
   const runDate = resolveRunDate(args.date, observedTaipeiDate)
   assertAllocatorContractRunDate(runDate, 'screener node runner')
   const runId = args.runId || `screener-node-${Date.now()}`
-  const baseEnv = buildBindings()
+  const frozenRouting = readFrozenNodeProxyRouting()
+  const baseEnv = buildBindings(frozenRouting)
+  const routingOptions = frozenRouting
+    ? {
+        frozenNodeProxyRouting: {
+          strict: frozenRouting.strict,
+          domains: frozenRouting.domains,
+          pgExecutorResolver: (domain: Parameters<typeof createNodeProxyPgExecutor>[0]) => (
+            frozenRouting.domains[domain].engine === 'pg'
+              ? createNodeProxyPgExecutor(domain, frozenRouting)
+              : null
+          ),
+        },
+      }
+    : {}
 
   await runWithDbRouting(baseEnv, 'job:node-screener', () => withNodeSpoolLearningMirror(
     baseEnv,
@@ -176,7 +193,7 @@ async function main(): Promise<void> {
 
       console.log(JSON.stringify(payload))
     },
-  ))
+  ), routingOptions)
 }
 
 main().catch((error) => {

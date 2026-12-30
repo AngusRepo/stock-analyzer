@@ -13,6 +13,7 @@ def read_population(request):
     if not runner.is_file():
         raise RuntimeError('atomic_population_runner_missing')
     from services.atomic_replay_checkpoints import AtomicReplayCheckpoints, AtomicReplayDeadlineExceeded
+    from services.node_pg_proxy import node_pg_proxy_session
     deadline = time.monotonic() + 3600
     bucket = None
     if os.environ.get('GCS_BUCKET_NAME'):
@@ -21,7 +22,9 @@ def read_population(request):
     # Do not retain both a giant stdout string and its parsed population.
     with tempfile.TemporaryDirectory(prefix='atomic-replay-') as directory, \
             AtomicReplayCheckpoints(directory, runner, request, bucket, deadline=deadline, clock=time.monotonic), \
-            tempfile.TemporaryFile(mode='w+b') as output:
+            tempfile.TemporaryFile(mode='w+b') as output, \
+            node_pg_proxy_session(os.environ, domains=('ops',)) as proxy_session:
+        child_env = proxy_session.prepare_child_env({**os.environ, 'ATOMIC_CHECKPOINT_DIR': directory})
         for attempt in range(2):
             output.seek(0)
             output.truncate()
@@ -31,7 +34,7 @@ def read_population(request):
             try:
                 result = subprocess.run([os.environ.get('NODE_BIN', 'node'), '--max-old-space-size=2048', str(runner)],
                     input=json.dumps(request).encode('utf-8'), stdout=output, stderr=subprocess.PIPE,
-                    env={**os.environ, 'ATOMIC_CHECKPOINT_DIR': directory}, timeout=min(1800, remaining), check=False)
+                    env=child_env, timeout=min(1800, remaining), check=False)
                 break
             except subprocess.TimeoutExpired:
                 if attempt:

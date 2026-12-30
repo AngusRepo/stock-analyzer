@@ -301,7 +301,7 @@ class TestP4PaperNgCoverageAndGuardsOffline(unittest.TestCase):
         is present, both paths MUST produce 100% byte-for-byte identical SQL.
         """
         cat_py = load_ng_dual_sql(REPO_ROOT, force_pure_python=True)
-        self.assertEqual(len(cat_py), 262)
+        self.assertEqual(len(cat_py), 264)
         if _find_tsx_bin(REPO_ROOT) is not None:
             cat_tsx = load_ng_dual_sql(REPO_ROOT, force_pure_python=False)
             self.assertEqual(cat_py, cat_tsx)

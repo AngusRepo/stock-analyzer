@@ -70,9 +70,14 @@ class TestP2MarketCoreItemBCoverageOffline(unittest.TestCase):
         self.assertEqual(len(pairs), 138)
         self.assertEqual(len(migrated_keys), 122)
         self.assertEqual(len(exempt_keys), 76)
-        self.assertEqual(len(inv_keys), 198)
+        # 6 of the 198 statements sit in files PR #888 deleted; main's inventory no longer lists them.
+        retired_keys = {
+            k for k, m in disp["non_pg_statements"].items() if m["disposition"] == "retired_deleted_on_main"
+        }
+        self.assertEqual(len(retired_keys), 6)
+        self.assertEqual(len(inv_keys), 192)
         self.assertEqual(migrated_keys & exempt_keys, set(), "Overlap between migrated and non-PG keys!")
-        self.assertEqual(migrated_keys | exempt_keys, inv_keys, "Item B inventory accounting mismatch!")
+        self.assertEqual((migrated_keys | exempt_keys) - retired_keys, inv_keys, "Item B inventory accounting mismatch!")
 
         # Batch breakdown: 68 (955-wait) + 106 (955-tool) + 24 (955-D1only) = 198
         by_batch = disp["summary"]["by_batch"]
@@ -213,8 +218,10 @@ class TestP2MarketCoreItemBCoverageOffline(unittest.TestCase):
             for bad in ("psycopg", "psycopg2", "asyncpg", "services.d1_domain_client", "services.d1_client", "httpx"):
                 self.assertNotIn(bad, imported, f"Forbidden import {bad} in {rel}")
 
-        # 2. D1-only and deleted-on-main files have ZERO PG_SQL symbols (untouched per SPEC)
-        for rel in (*ITEM_B_D1ONLY_FILES, *ITEM_B_DELETED_ON_MAIN_FILES):
+        # 2. D1-only files have ZERO PG_SQL symbols (untouched per SPEC); deleted-on-main files stay deleted
+        for rel in ITEM_B_DELETED_ON_MAIN_FILES:
+            self.assertFalse((REPO_ROOT / rel).exists(), f"{rel} was deleted by PR #888")
+        for rel in ITEM_B_D1ONLY_FILES:
             src = (REPO_ROOT / rel).read_text(encoding="utf-8-sig")
             self.assertNotRegex(src, r"\b[A-Z][A-Z0-9_]*_PG_SQL\b", f"Untouched file {rel} contains PG SQL")
 

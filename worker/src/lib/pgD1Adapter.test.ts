@@ -1378,7 +1378,7 @@ test('CR r1 glue: every generated statement resolves through the adapter default
     for (const entry of payload.static) {
       const values = Array.from({ length: entry.expected_params }, () => null)
       const run = databaseForDataDomain(env, entry.domain).prepare(entry.d1_sql).bind(...values).all()
-      if (/advisory/.test(entry.lock ?? '')) {
+      if (entry.lock && entry.lock.trim().toLowerCase() !== 'single_row') {
         await assert.rejects(run, /pg_lock_required/)
         continue
       }

@@ -223,7 +223,6 @@ _NATIVE_BOOTSTRAP_PG_TABLE_SPECS: tuple[
 ] = (
     ('paper', 'allocation_context_manifests_v1', None, ('snapshot_id',), False, ('snapshot_id', 'signal_date', 'source_run_id', 'snapshot_kind', 'manifest_checksum', 'cold_locator', 'payload_bytes', 'part_count', 'prospective', 'frozen_at', 'created_at')),
     ('paper', 'data_domain_cutover_probe_canary', None, ('probe_id',), False, ('probe_id', 'domain', 'payload', 'updated_at')),
-    ('paper', 'debate_memory', None, ('id',), True, None),
     ('paper', 'decision_logs', None, ('id',), True, None),
     ('paper', 'exit_shadow_log', None, ('id',), True, None),
     ('paper', 'paper_accounts', 'id', ('id',), True, None),
@@ -244,6 +243,7 @@ _NATIVE_BOOTSTRAP_PG_TABLE_SPECS: tuple[
     ('paper', 'paper_kelly_calibration_runs_v1', None, ('run_id',), False, ('run_id', 'artifact_version', 'knowledge_cutoff_date', 'status', 'confidence_semantic', 'sample_count', 'date_count', 'train_dates_json', 'purge_dates_json', 'oos_dates_json', 'source_checksum', 'artifact_checksum', 'gates_json', 'metrics_json', 'created_at')),
     ('paper', 'paper_or_range_v1', 'account_id', ('account_id', 'trade_date', 'symbol'), False, ('account_id', 'trade_date', 'symbol', 'or_high', 'or_low', 'source', 'latched_ms', 'revisions_json', 'subscribed_at')),
     ('paper', 'paper_order_intents', 'account_id', ('intent_key',), False, ('intent_key', 'account_id', 'trade_date', 'symbol', 'side', 'source', 'status', 'order_id', 'error_message', 'created_at', 'updated_at')),
+    ('paper', 'paper_order_sizing_v1', None, ('order_id',), True, None),
     ('paper', 'paper_orders', 'account_id', ('id',), True, None),
     ('paper', 'paper_p5_rearms_v1', 'account_id', ('id',), True, None),
     ('paper', 'paper_positions', 'account_id', ('id',), True, None),

@@ -27,11 +27,7 @@
     "allowlisted_non_domain_count": 33,
     "zero_row_ratchet_failures": [],
     "migrated_missing_lock_failures": [],
-    "write_lock_rule_conflicts": [
-      "learning:write:1f2e3cb5eb71649f (worker/src/lib/expectedReturnServingRegistry.ts::commitExpectedReturnChampion): [\"pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))\", \"pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))\"]",
-      "learning:write:1d035904e78028e4 (worker/src/lib/expectedReturnServingRegistry.ts::commitExpectedReturnChampion): [\"pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))\", \"pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))\"]",
-      "learning:write:8542c1a34a748146 (worker/src/lib/expectedReturnServingRegistry.ts::commitExpectedReturnChampion): [\"pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))\", \"pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))\"]"
-    ],
+    "write_lock_rule_conflicts": [],
     "by_domain": {
       "learning": {
         "total": 1106,

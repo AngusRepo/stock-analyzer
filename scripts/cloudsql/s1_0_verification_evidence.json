@@ -980,7 +980,7 @@
         },
         {
           "file": "worker/src/lib/retentionSourceRelease.ts",
-          "line": 93,
+          "line": 124,
           "verb": "INSERT INTO",
           "expr": "${table}",
           "resolved_learning_tables": [

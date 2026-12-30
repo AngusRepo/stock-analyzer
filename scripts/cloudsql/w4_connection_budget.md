@@ -2,7 +2,7 @@
 
 - **SPEC**: `output/cloudsql-wiring-20261227/SPEC.md §5 & §5.1 (Card #990)` + Card #74 §4 (`sv_owner` + 2 CD logins)
 - **Instance Tier**: `db-custom-2-8192` (2 vCPU / 8192 MiB RAM, Cloud SQL PostgreSQL 16 Enterprise, `asia-east1`)
-- **Inventory Source**: `scripts/cloudsql/all_sql_inventory.json` (`3375` statements, SHA-256 `5ea1b7e9d615b72b...`)
+- **Inventory Source**: `scripts/cloudsql/all_sql_inventory.json` (`3375` statements, SHA-256 `021fc72afa6595f6...`)
 
 ## 1. Cloud SQL `db-custom-2-8192` `max_connections` Formula
 
@@ -72,7 +72,7 @@ All 10 Cloud Run Jobs use `psycopg_pool` capped at `max_size <= 4` per process (
 |---|---|---|---:|---:|---:|---:|
 | `sv_trade` | `core`, `execution`, `learning`, `market`, `ops`, `paper`, `research` | `sv_mirror` | 280 | 220 | 60 | 191 |
 | `sv_worker_bg` | *(none)* | `learning`, `market`, `ops`, `core`, `paper`, `research`, `execution`, `sv_mirror` | 0 | 0 | 0 | 0 |
-| `sv_controller` | `core`, `execution`, `learning`, `market`, `ops`, `paper`, `research`, `sv_mirror` | *(none)* | 315 | 253 | 62 | 243 |
+| `sv_controller` | `core`, `execution`, `learning`, `market`, `ops`, `paper`, `research`, `sv_mirror` | *(none)* | 316 | 253 | 63 | 243 |
 | `sv_readonly` | `core`, `execution`, `learning`, `market`, `ops`, `paper`, `sv_mirror` | `research` | 56 | 0 | 56 | 0 |
 | `sv_gateway` | `execution` | `learning`, `market`, `ops`, `core`, `paper`, `research`, `sv_mirror` | 3 | 3 | 0 | 3 |
 | `sv_m1c_ops` | `core`, `execution`, `learning`, `market`, `ops`, `paper`, `research`, `sv_mirror` | *(none)* | 116 | 51 | 65 | 36 |

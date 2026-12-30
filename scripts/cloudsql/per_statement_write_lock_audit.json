@@ -10429,7 +10429,7 @@
     {
       "statement_id": "learning:write:22e59b1866d087cf",
       "file": "worker/src/lib/datasetSnapshots.ts",
-      "line": 242,
+      "line": 291,
       "function": "upsertDatasetSnapshotManifest",
       "runtime": "worker",
       "domain": "learning",
@@ -10951,7 +10951,7 @@
     {
       "statement_id": "learning:write:9979e63037f13140",
       "file": "worker/src/lib/learningReleasedDateFloor.ts",
-      "line": 70,
+      "line": 72,
       "function": "raiseReleasedDateFloorStatement",
       "runtime": "worker",
       "domain": "learning",
@@ -12239,7 +12239,7 @@
     {
       "statement_id": "learning:write:8cc713cc4e183ac9",
       "file": "worker/src/lib/retentionSourceRelease.ts",
-      "line": 27,
+      "line": 40,
       "function": "metaShadowColdStatsStatement",
       "runtime": "worker",
       "domain": "learning",
@@ -12276,7 +12276,7 @@
       "runs_daily": false,
       "daily_reason": "manifest_not_on_2027_01_11:deferred_post_w3_retention_archive_migration",
       "missing_paths": [
-        "worker/src/lib/retentionSourceRelease.ts:L73:releaseArchivedRows -> metaShadowColdStatsStatement (missing lock)"
+        "worker/src/lib/retentionSourceRelease.ts:L104:releaseArchivedRows -> metaShadowColdStatsStatement (missing lock)"
       ]
     },
     {
@@ -18945,7 +18945,7 @@
     {
       "statement_id": "market:write:3ed7977410a55deb",
       "file": "worker/src/lib/learningReleasedDateFloor.ts",
-      "line": 89,
+      "line": 91,
       "function": "raiseMarketReleasedDateFloorStatement",
       "runtime": "worker",
       "domain": "market",
@@ -21002,7 +21002,7 @@
     {
       "statement_id": "multi_domain:write:ee7ea6e0343c5085",
       "file": "worker/src/lib/auditJsonArchive.ts",
-      "line": 809,
+      "line": 820,
       "function": "scrubArchivedRows",
       "runtime": "worker",
       "domain": "multi_domain",
@@ -21337,7 +21337,7 @@
     {
       "statement_id": "multi_domain:write:4f1e2a0a844f3048",
       "file": "worker/src/lib/datasetSnapshots.ts",
-      "line": 568,
+      "line": 617,
       "function": "buildDatasetRetentionPlan",
       "runtime": "worker",
       "domain": "multi_domain",
@@ -21473,7 +21473,7 @@
     {
       "statement_id": "multi_domain:write:37ecd834b9e17495",
       "file": "worker/src/lib/retentionExactRows.ts",
-      "line": 62,
+      "line": 39,
       "function": "buildExactRetentionDelete",
       "runtime": "worker",
       "domain": "multi_domain",
@@ -21563,7 +21563,7 @@
     {
       "statement_id": "multi_domain:write:7e3f6e3a8141ef7a",
       "file": "worker/src/lib/retentionSourceRelease.ts",
-      "line": 93,
+      "line": 124,
       "function": "releaseArchivedRows",
       "runtime": "worker",
       "domain": "multi_domain",
@@ -23831,7 +23831,7 @@
     {
       "statement_id": "ops:write:b096a3533adc55c8",
       "file": "worker/src/lib/artifactExpiry.ts",
-      "line": 51,
+      "line": 54,
       "function": "sweepExpiredArtifacts",
       "runtime": "worker",
       "domain": "ops",
@@ -23857,7 +23857,7 @@
       ],
       "deferral_categories": [],
       "static_status": "proven",
-      "static_detail": "direct_withDomainTransaction:sweepExpiredArtifacts:L51",
+      "static_detail": "direct_withDomainTransaction:sweepExpiredArtifacts:L54",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
@@ -23870,7 +23870,7 @@
     {
       "statement_id": "ops:write:7e8a07716c78c2c4",
       "file": "worker/src/lib/artifactExpiry.ts",
-      "line": 57,
+      "line": 60,
       "function": "sweepExpiredArtifacts",
       "runtime": "worker",
       "domain": "ops",
@@ -23895,7 +23895,7 @@
       ],
       "deferral_categories": [],
       "static_status": "proven",
-      "static_detail": "direct_withDomainTransaction:sweepExpiredArtifacts:L57",
+      "static_detail": "direct_withDomainTransaction:sweepExpiredArtifacts:L60",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
@@ -23908,7 +23908,7 @@
     {
       "statement_id": "ops:write:0867016c73cc3934",
       "file": "worker/src/lib/artifactExpiry.ts",
-      "line": 74,
+      "line": 77,
       "function": "sweepExpiredArtifacts",
       "runtime": "worker",
       "domain": "ops",
@@ -23934,7 +23934,7 @@
       ],
       "deferral_categories": [],
       "static_status": "proven",
-      "static_detail": "direct_withDomainTransaction:sweepExpiredArtifacts:L74",
+      "static_detail": "direct_withDomainTransaction:sweepExpiredArtifacts:L77",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
@@ -23947,7 +23947,7 @@
     {
       "statement_id": "ops:write:1e1cd8705ef7aacd",
       "file": "worker/src/lib/artifactExpiry.ts",
-      "line": 78,
+      "line": 81,
       "function": "sweepExpiredArtifacts",
       "runtime": "worker",
       "domain": "ops",
@@ -23973,7 +23973,7 @@
       ],
       "deferral_categories": [],
       "static_status": "proven",
-      "static_detail": "direct_withDomainTransaction:sweepExpiredArtifacts:L78",
+      "static_detail": "direct_withDomainTransaction:sweepExpiredArtifacts:L81",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
@@ -23986,7 +23986,7 @@
     {
       "statement_id": "ops:write:cedd9e1888b04ae4",
       "file": "worker/src/lib/artifactExpiry.ts",
-      "line": 95,
+      "line": 98,
       "function": "sweepExpiredArtifacts",
       "runtime": "worker",
       "domain": "ops",
@@ -24022,7 +24022,7 @@
     {
       "statement_id": "ops:write:0b0c0509d3b78d2c",
       "file": "worker/src/lib/artifactLifecycle.ts",
-      "line": 98,
+      "line": 100,
       "function": "retainArtifactHardReference",
       "runtime": "worker",
       "domain": "ops",
@@ -24047,7 +24047,7 @@
       ],
       "deferral_categories": [],
       "static_status": "proven",
-      "static_detail": "direct_withDomainTransaction:retainArtifactHardReference:L98",
+      "static_detail": "direct_withDomainTransaction:retainArtifactHardReference:L100",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
@@ -24060,7 +24060,7 @@
     {
       "statement_id": "ops:write:87bdfa63118bde0b",
       "file": "worker/src/lib/artifactLifecycle.ts",
-      "line": 106,
+      "line": 108,
       "function": "retainArtifactHardReference",
       "runtime": "worker",
       "domain": "ops",
@@ -24086,7 +24086,7 @@
       ],
       "deferral_categories": [],
       "static_status": "proven",
-      "static_detail": "direct_withDomainTransaction:retainArtifactHardReference:L106",
+      "static_detail": "direct_withDomainTransaction:retainArtifactHardReference:L108",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
@@ -24099,7 +24099,7 @@
     {
       "statement_id": "ops:write:ec4ee3825363e906",
       "file": "worker/src/lib/artifactLifecycle.ts",
-      "line": 137,
+      "line": 139,
       "function": "releaseArtifactHardReferencesByOwner",
       "runtime": "worker",
       "domain": "ops",
@@ -24124,7 +24124,7 @@
       ],
       "deferral_categories": [],
       "static_status": "proven",
-      "static_detail": "direct_withDomainTransaction:releaseArtifactHardReferencesByOwner:L137",
+      "static_detail": "direct_withDomainTransaction:releaseArtifactHardReferencesByOwner:L139",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
@@ -24137,7 +24137,7 @@
     {
       "statement_id": "ops:write:766511ea539f6687",
       "file": "worker/src/lib/artifactLifecycle.ts",
-      "line": 144,
+      "line": 146,
       "function": "releaseArtifactHardReferencesByOwner",
       "runtime": "worker",
       "domain": "ops",
@@ -24163,7 +24163,7 @@
       ],
       "deferral_categories": [],
       "static_status": "proven",
-      "static_detail": "direct_withDomainTransaction:releaseArtifactHardReferencesByOwner:L144",
+      "static_detail": "direct_withDomainTransaction:releaseArtifactHardReferencesByOwner:L146",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
@@ -24176,7 +24176,7 @@
     {
       "statement_id": "ops:write:f1db77a0171f388a",
       "file": "worker/src/lib/artifactLifecycle.ts",
-      "line": 245,
+      "line": 253,
       "function": "writeEvidenceArtifact",
       "runtime": "worker",
       "domain": "ops",
@@ -24201,7 +24201,7 @@
       ],
       "deferral_categories": [],
       "static_status": "proven",
-      "static_detail": "direct_withDomainTransaction:writeEvidenceArtifact:L245",
+      "static_detail": "direct_withDomainTransaction:writeEvidenceArtifact:L253",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
@@ -24214,7 +24214,7 @@
     {
       "statement_id": "ops:write:e11bb2294b5c2ba1",
       "file": "worker/src/lib/artifactLifecycle.ts",
-      "line": 322,
+      "line": 330,
       "function": "registerPipelineRun",
       "runtime": "worker",
       "domain": "ops",
@@ -24250,7 +24250,7 @@
     {
       "statement_id": "ops:write:b4f0af9053fa8972",
       "file": "worker/src/lib/artifactLifecycle.ts",
-      "line": 398,
+      "line": 406,
       "function": "promoteCanonicalRun",
       "runtime": "worker",
       "domain": "ops",
@@ -24273,7 +24273,7 @@
       "manifest_flow_ids": [],
       "deferral_categories": [],
       "static_status": "proven",
-      "static_detail": "direct_withDomainTransaction:promoteCanonicalRun:L398",
+      "static_detail": "direct_withDomainTransaction:promoteCanonicalRun:L406",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
@@ -24286,7 +24286,7 @@
     {
       "statement_id": "ops:write:76943b2947c1eca6",
       "file": "worker/src/lib/artifactLifecycle.ts",
-      "line": 405,
+      "line": 413,
       "function": "promoteCanonicalRun",
       "runtime": "worker",
       "domain": "ops",
@@ -24309,7 +24309,7 @@
       "manifest_flow_ids": [],
       "deferral_categories": [],
       "static_status": "proven",
-      "static_detail": "direct_withDomainTransaction:promoteCanonicalRun:L405",
+      "static_detail": "direct_withDomainTransaction:promoteCanonicalRun:L413",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
@@ -24322,7 +24322,7 @@
     {
       "statement_id": "ops:write:b11419d55b66b962",
       "file": "worker/src/lib/artifactLifecycle.ts",
-      "line": 410,
+      "line": 418,
       "function": "promoteCanonicalRun",
       "runtime": "worker",
       "domain": "ops",
@@ -24347,7 +24347,7 @@
       ],
       "deferral_categories": [],
       "static_status": "proven",
-      "static_detail": "direct_withDomainTransaction:promoteCanonicalRun:L410",
+      "static_detail": "direct_withDomainTransaction:promoteCanonicalRun:L418",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
@@ -24360,7 +24360,7 @@
     {
       "statement_id": "ops:write:b3029d4383a247f3",
       "file": "worker/src/lib/artifactLifecycle.ts",
-      "line": 419,
+      "line": 427,
       "function": "promoteCanonicalRun",
       "runtime": "worker",
       "domain": "ops",
@@ -24385,7 +24385,7 @@
       ],
       "deferral_categories": [],
       "static_status": "proven",
-      "static_detail": "direct_withDomainTransaction:promoteCanonicalRun:L419",
+      "static_detail": "direct_withDomainTransaction:promoteCanonicalRun:L427",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
@@ -24398,7 +24398,7 @@
     {
       "statement_id": "ops:write:5708ad0d579bdb54",
       "file": "worker/src/lib/artifactLifecycle.ts",
-      "line": 431,
+      "line": 439,
       "function": "promoteCanonicalRun",
       "runtime": "worker",
       "domain": "ops",
@@ -24424,7 +24424,7 @@
       ],
       "deferral_categories": [],
       "static_status": "proven",
-      "static_detail": "direct_withDomainTransaction:promoteCanonicalRun:L431",
+      "static_detail": "direct_withDomainTransaction:promoteCanonicalRun:L439",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
@@ -24437,7 +24437,7 @@
     {
       "statement_id": "ops:write:7e4be7ce876a7c27",
       "file": "worker/src/lib/artifactLifecycle.ts",
-      "line": 443,
+      "line": 451,
       "function": "promoteCanonicalRun",
       "runtime": "worker",
       "domain": "ops",
@@ -24462,7 +24462,7 @@
       ],
       "deferral_categories": [],
       "static_status": "proven",
-      "static_detail": "direct_withDomainTransaction:promoteCanonicalRun:L443",
+      "static_detail": "direct_withDomainTransaction:promoteCanonicalRun:L451",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
@@ -24475,7 +24475,7 @@
     {
       "statement_id": "ops:write:183bfbeeabca91b9",
       "file": "worker/src/lib/artifactLifecycle.ts",
-      "line": 449,
+      "line": 457,
       "function": "promoteCanonicalRun",
       "runtime": "worker",
       "domain": "ops",
@@ -24501,7 +24501,7 @@
       ],
       "deferral_categories": [],
       "static_status": "proven",
-      "static_detail": "direct_withDomainTransaction:promoteCanonicalRun:L449",
+      "static_detail": "direct_withDomainTransaction:promoteCanonicalRun:L457",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
@@ -24514,7 +24514,7 @@
     {
       "statement_id": "ops:write:70e54f1d3fab2842",
       "file": "worker/src/lib/artifactLifecycle.ts",
-      "line": 496,
+      "line": 521,
       "function": "verifyArtifactObject",
       "runtime": "worker",
       "domain": "ops",
@@ -24550,7 +24550,7 @@
     {
       "statement_id": "ops:write:d931917eb0802b4f",
       "file": "worker/src/lib/artifactLifecycle.ts",
-      "line": 505,
+      "line": 530,
       "function": "verifyArtifactObject",
       "runtime": "worker",
       "domain": "ops",
@@ -24586,7 +24586,7 @@
     {
       "statement_id": "ops:write:7453624563ba56ac",
       "file": "worker/src/lib/artifactLifecycle.ts",
-      "line": 512,
+      "line": 537,
       "function": "verifyArtifactObject",
       "runtime": "worker",
       "domain": "ops",
@@ -24622,7 +24622,7 @@
     {
       "statement_id": "ops:write:573d187cf310d6df",
       "file": "worker/src/lib/artifactLifecycle.ts",
-      "line": 619,
+      "line": 644,
       "function": "runD1EvidenceScrub",
       "runtime": "worker",
       "domain": "ops",
@@ -24658,7 +24658,7 @@
     {
       "statement_id": "ops:write:90e9734ae9cef058",
       "file": "worker/src/lib/artifactLifecycle.ts",
-      "line": 632,
+      "line": 657,
       "function": "runD1EvidenceScrub",
       "runtime": "worker",
       "domain": "ops",
@@ -24697,7 +24697,7 @@
     {
       "statement_id": "ops:write:07878c186e17a55e",
       "file": "worker/src/lib/artifactLifecycle.ts",
-      "line": 635,
+      "line": 660,
       "function": "runD1EvidenceScrub",
       "runtime": "worker",
       "domain": "ops",
@@ -24733,7 +24733,7 @@
     {
       "statement_id": "ops:write:ffa005fad73082e1",
       "file": "worker/src/lib/artifactLifecycle.ts",
-      "line": 660,
+      "line": 685,
       "function": "scrubChunk",
       "runtime": "worker",
       "domain": "ops",
@@ -24769,7 +24769,7 @@
     {
       "statement_id": "ops:write:c2c11f38b36dad3e",
       "file": "worker/src/lib/artifactLifecycle.ts",
-      "line": 1030,
+      "line": 1074,
       "function": "runCleanupDlqReplay",
       "runtime": "worker",
       "domain": "ops",
@@ -24805,7 +24805,7 @@
     {
       "statement_id": "ops:write:176e993de1b7a29a",
       "file": "worker/src/lib/artifactLifecycle.ts",
-      "line": 1037,
+      "line": 1081,
       "function": "runCleanupDlqReplay",
       "runtime": "worker",
       "domain": "ops",
@@ -31344,7 +31344,7 @@
     {
       "statement_id": "ops:write:0982a6eb72badc7e",
       "file": "worker/src/lib/retentionOrphanArchives.ts",
-      "line": 33,
+      "line": 43,
       "function": "retireUnreleasedArchive",
       "runtime": "worker",
       "domain": "ops",
@@ -31380,7 +31380,7 @@
     {
       "statement_id": "ops:write:9b1c5dad7ccb993a",
       "file": "worker/src/lib/retentionReleaseReconciliation.ts",
-      "line": 62,
+      "line": 85,
       "function": "reconcileRetentionReleases",
       "runtime": "worker",
       "domain": "ops",
@@ -31416,7 +31416,7 @@
     {
       "statement_id": "ops:write:351bbe2df5628835",
       "file": "worker/src/lib/retentionReleaseReconciliation.ts",
-      "line": 64,
+      "line": 87,
       "function": "reconcileRetentionReleases",
       "runtime": "worker",
       "domain": "ops",
@@ -31452,7 +31452,7 @@
     {
       "statement_id": "ops:write:e63010bd60998672",
       "file": "worker/src/lib/retentionReleaseReconciliation.ts",
-      "line": 71,
+      "line": 101,
       "function": "reconcileRetentionReleases",
       "runtime": "worker",
       "domain": "ops",
@@ -31488,7 +31488,7 @@
     {
       "statement_id": "ops:write:a14b48512ceee39f",
       "file": "worker/src/lib/retentionRunLedger.ts",
-      "line": 22,
+      "line": 28,
       "function": "beginRetentionRun",
       "runtime": "worker",
       "domain": "ops",
@@ -31524,7 +31524,7 @@
     {
       "statement_id": "ops:write:c87f659b85e3c462",
       "file": "worker/src/lib/retentionRunLedger.ts",
-      "line": 88,
+      "line": 125,
       "function": "checkpointRetentionItem",
       "runtime": "worker",
       "domain": "ops",
@@ -31560,7 +31560,7 @@
     {
       "statement_id": "ops:write:db20dd2e9c73c24f",
       "file": "worker/src/lib/retentionRunLedger.ts",
-      "line": 106,
+      "line": 143,
       "function": "checkpointRetentionItem",
       "runtime": "worker",
       "domain": "ops",
@@ -31598,7 +31598,7 @@
     {
       "statement_id": "ops:write:a2bc80e6c6f4dc3a",
       "file": "worker/src/lib/retentionRunLedger.ts",
-      "line": 153,
+      "line": 204,
       "function": "finishRetentionRun",
       "runtime": "worker",
       "domain": "ops",

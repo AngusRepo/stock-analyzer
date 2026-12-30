@@ -30624,20 +30624,6 @@
       ]
     },
     {
-      "d1_sql": "SELECT * FROM debate_memory NOT INDEXED ORDER BY id LIMIT ?",
-      "d1_sha8": "1a7604bb",
-      "pg_sql": "SELECT * FROM paper.debate_memory ORDER BY id ASC LIMIT $1",
-      "domain": "paper",
-      "direction": "read",
-      "expected_params": 1,
-      "source_files": [
-        "ml-controller/services/native_paper_bootstrap.py"
-      ],
-      "statement_ids": [
-        "paper.native_bootstrap.integer_page_initial.debate_memory"
-      ]
-    },
-    {
       "d1_sql": "SELECT created_at, detail_json FROM paper_execution_events WHERE trade_date = ? AND symbol = ? AND event_type = 'intraday_technical_decision' ORDER BY id DESC LIMIT ?",
       "d1_sha8": "1a7617e4",
       "pg_sql": "SELECT created_at, detail_json FROM paper.paper_execution_events WHERE trade_date = $1 AND symbol = $2 AND event_type = 'intraday_technical_decision' ORDER BY id DESC LIMIT $3",
@@ -31237,6 +31223,20 @@
       ],
       "statement_ids": [
         "paper:read:4758e4846ffc7ba4"
+      ]
+    },
+    {
+      "d1_sql": "SELECT * FROM paper_order_sizing_v1 NOT INDEXED ORDER BY order_id LIMIT ?",
+      "d1_sha8": "32e8aff8",
+      "pg_sql": "SELECT * FROM paper.paper_order_sizing_v1 ORDER BY order_id ASC LIMIT $1",
+      "domain": "paper",
+      "direction": "read",
+      "expected_params": 1,
+      "source_files": [
+        "ml-controller/services/native_paper_bootstrap.py"
+      ],
+      "statement_ids": [
+        "paper.native_bootstrap.integer_page_initial.paper_order_sizing_v1"
       ]
     },
     {
@@ -35509,6 +35509,20 @@
       ]
     },
     {
+      "d1_sql": "SELECT * FROM paper_order_sizing_v1 NOT INDEXED WHERE order_id>? ORDER BY order_id LIMIT ?",
+      "d1_sha8": "d70f6fff",
+      "pg_sql": "SELECT * FROM paper.paper_order_sizing_v1 WHERE order_id > $1 ORDER BY order_id ASC LIMIT $2",
+      "domain": "paper",
+      "direction": "read",
+      "expected_params": 2,
+      "source_files": [
+        "ml-controller/services/native_paper_bootstrap.py"
+      ],
+      "statement_ids": [
+        "paper.native_bootstrap.integer_page_cursor.paper_order_sizing_v1"
+      ]
+    },
+    {
       "d1_sql": "SELECT * FROM paper_accounts",
       "d1_sha8": "d742a7eb",
       "pg_sql": "SELECT * FROM paper.paper_accounts",
@@ -35871,20 +35885,6 @@
       ],
       "statement_ids": [
         "paper:read:4a7a04024f2c4302"
-      ]
-    },
-    {
-      "d1_sql": "SELECT * FROM debate_memory NOT INDEXED WHERE id>? ORDER BY id LIMIT ?",
-      "d1_sha8": "e333d811",
-      "pg_sql": "SELECT * FROM paper.debate_memory WHERE id > $1 ORDER BY id ASC LIMIT $2",
-      "domain": "paper",
-      "direction": "read",
-      "expected_params": 2,
-      "source_files": [
-        "ml-controller/services/native_paper_bootstrap.py"
-      ],
-      "statement_ids": [
-        "paper.native_bootstrap.integer_page_cursor.debate_memory"
       ]
     },
     {

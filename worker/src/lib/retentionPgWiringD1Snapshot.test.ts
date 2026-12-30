@@ -16,7 +16,7 @@ import {
 import { DATA_DOMAINS, databaseForDataDomain } from './dataDomainRegistry'
 import { sha256Text } from './datasetSnapshots'
 import { LearningMirrorRecorder, createLearningMirrorD1 } from './learningMirrorRecorder'
-import { PgD1Adapter, runWithDbRouting } from './pgD1Adapter'
+import { PgD1Adapter, resetDbRoutingScopeMissingCounts, runWithDbRouting } from './pgD1Adapter'
 import { PG_RETENTION_KEY_COLUMN_BY_TABLE } from './retentionExactRows'
 import {
   RETENTION_HOT_WINDOW_DRAIN_CONFIRM_PHRASE,
@@ -383,6 +383,7 @@ test('G6 mutation REDs: D1 delete while PG routed -> retention_d1_owner_retired;
       assert.ok(capturedPgAdapter instanceof PgD1Adapter)
     })
     await kv.put('db:routing:v1:market', JSON.stringify({ mode: 'd1_only', updated_at: '2026-12-27T02:00:00Z' }))
+    resetDbRoutingScopeMissingCounts() // drop the 30s per-isolate routing cache (#988) so the new scope sees the flip
     await runWithDbRouting(env, 'test:g6-pg-inactive', async () => {
       await assert.rejects(
         releaseArchivedRows(capturedPgAdapter!, source, '2026-01-01', rows, artifact),

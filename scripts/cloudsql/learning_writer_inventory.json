@@ -2384,7 +2384,7 @@
     },
     {
       "file": "worker/src/lib/datasetSnapshots.ts",
-      "line": 243,
+      "line": 292,
       "verb": "INSERT OR REPLACE INTO",
       "table": "dataset_snapshots",
       "context": "W1+APST",
@@ -2626,7 +2626,7 @@
     },
     {
       "file": "worker/src/lib/learningReleasedDateFloor.ts",
-      "line": 70,
+      "line": 72,
       "verb": "INSERT INTO",
       "table": "learning_retention_releases_v1",
       "context": "W1+AS",
@@ -3198,7 +3198,7 @@
     },
     {
       "file": "worker/src/lib/retentionSourceRelease.ts",
-      "line": 27,
+      "line": 40,
       "verb": "INSERT INTO",
       "table": "meta_shadow_cold_stats_v1",
       "context": "W1",
@@ -5988,7 +5988,7 @@
     },
     {
       "file": "worker/src/lib/artifactLifecycle.ts",
-      "line": 632,
+      "line": 657,
       "verb": "UPDATE",
       "expr": "${row.target_table}",
       "context": "W1+APST",
@@ -6064,7 +6064,7 @@
     },
     {
       "file": "worker/src/lib/datasetSnapshots.ts",
-      "line": 568,
+      "line": 617,
       "verb": "DELETE FROM",
       "expr": "${spec.table}",
       "context": "W1+APST",
@@ -6255,7 +6255,7 @@
     },
     {
       "file": "worker/src/lib/retentionExactRows.ts",
-      "line": 70,
+      "line": 47,
       "verb": "DELETE FROM",
       "expr": "${table}",
       "context": "W1",
@@ -6291,7 +6291,7 @@
     },
     {
       "file": "worker/src/lib/retentionSourceRelease.ts",
-      "line": 93,
+      "line": 124,
       "verb": "INSERT INTO",
       "expr": "${table}",
       "context": "W1",
@@ -6410,7 +6410,7 @@
     {
       "kind": "static",
       "file": "worker/src/lib/learningReleasedDateFloor.ts",
-      "line": 70,
+      "line": 72,
       "verb": "INSERT INTO",
       "tables": [
         "learning_retention_releases_v1"
@@ -6460,7 +6460,7 @@
     {
       "kind": "static",
       "file": "worker/src/lib/retentionSourceRelease.ts",
-      "line": 27,
+      "line": 40,
       "verb": "INSERT INTO",
       "tables": [
         "meta_shadow_cold_stats_v1"
@@ -6516,7 +6516,7 @@
     {
       "kind": "dynamic",
       "file": "worker/src/lib/retentionExactRows.ts",
-      "line": 70,
+      "line": 47,
       "verb": "DELETE FROM",
       "expr": "${table}",
       "tables": [
@@ -6542,7 +6542,7 @@
     {
       "kind": "dynamic",
       "file": "worker/src/lib/retentionSourceRelease.ts",
-      "line": 93,
+      "line": 124,
       "verb": "INSERT INTO",
       "expr": "${table}",
       "tables": [
@@ -7739,7 +7739,7 @@
       },
       {
         "file": "worker/src/lib/retentionSourceRelease.ts",
-        "line": 93,
+        "line": 124,
         "verb": "INSERT INTO",
         "expr": "${table}",
         "resolved_learning_tables": [

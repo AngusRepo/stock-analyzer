@@ -1848,7 +1848,7 @@
     },
     {
       "file": "worker/src/lib/artifactLifecycle.ts",
-      "line": 632,
+      "line": 657,
       "verb": "UPDATE",
       "expr": "${row.target_table}",
       "context": "W1+APST",
@@ -2004,7 +2004,7 @@
     },
     {
       "file": "worker/src/lib/datasetSnapshots.ts",
-      "line": 568,
+      "line": 617,
       "verb": "DELETE FROM",
       "expr": "${spec.table}",
       "context": "W1+APST",
@@ -2308,7 +2308,7 @@
     },
     {
       "file": "worker/src/lib/retentionExactRows.ts",
-      "line": 70,
+      "line": 47,
       "verb": "DELETE FROM",
       "expr": "${table}",
       "context": "W1",
@@ -2340,7 +2340,7 @@
     },
     {
       "file": "worker/src/lib/retentionSourceRelease.ts",
-      "line": 93,
+      "line": 124,
       "verb": "INSERT INTO",
       "expr": "${table}",
       "context": "W1",
@@ -2366,7 +2366,7 @@
     {
       "kind": "dynamic",
       "file": "worker/src/lib/retentionExactRows.ts",
-      "line": 70,
+      "line": 47,
       "verb": "DELETE FROM",
       "expr": "${table}",
       "tables": [
@@ -2381,7 +2381,7 @@
     {
       "kind": "dynamic",
       "file": "worker/src/lib/retentionSourceRelease.ts",
-      "line": 93,
+      "line": 124,
       "verb": "INSERT INTO",
       "expr": "${table}",
       "tables": [

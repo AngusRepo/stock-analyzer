@@ -66,12 +66,12 @@
         "ml-controller/services/recommendation_service.py:194 (DELETE WHERE prediction_date=? AND stock_id IN ...)",
         "ml-controller/services/learning_write_outbox.py:71,773,780 (outbox idempotent replay DELETE/INSERT predictions by prediction_date)",
         "ml-controller/services/_predictions_schema.py:52,61 -> ml-controller/services/verify_service.py:581,591 (batch UPDATE via UPDATE_VERIFY_SQL and clear_verification_labels UPDATE predictions by id; VERIFICATION_HORIZON_SESSIONS=5, stale_grace_days=10)",
-        "worker/src/routes/other.ts:2657 (manual prediction INSERT)",
+        "worker/src/routes/other.ts:2667 (manual prediction INSERT)",
         "ml-controller/scripts/backfill_predictions_run_contract.py:30 (T1 manual CAS UPDATE WHERE id=? AND forecast_data=?)",
         "ml-controller/scripts/decompact_predictions_run_contract.py:33 (T1 manual CAS UPDATE WHERE id=? AND forecast_data=?)",
         "worker/src/lib/retentionExactRows.ts:47 -> worker/src/lib/retentionArchiveOnly.ts:175 (retention DELETE by prediction_date)",
         "ml-controller/services/recommendation_service.py:5068,5073,5839 (DELETE/INSERT daily predictions)",
-        "worker/src/routes/other.ts:2636 (manual prediction INSERT)"
+        "worker/src/routes/other.ts:2667 (manual prediction INSERT)"
       ],
       "unbounded_mutation_notes": "35 calendar days covers daily generation, VERIFICATION_HORIZON_SESSIONS=5 trading sessions, and stale_grace_days=10 (ml-controller/services/verify_service.py:41,136) including Lunar New Year closures. T1 compaction scripts and retention DELETEs older than 35d must use mark-dirty --window or key_dirty."
     },

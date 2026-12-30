@@ -236,6 +236,7 @@ class TestCard798PrACoverageOffline(unittest.TestCase):
             tmp_root = Path(tmp)
             # Copy minimal files needed by inventory_all_sql + node TS loader
             shutil.copytree(REPO_ROOT / "worker" / "src" / "lib", tmp_root / "worker" / "src" / "lib")
+            shutil.copytree(REPO_ROOT / "worker" / "src" / "generated", tmp_root / "worker" / "src" / "generated")
             shutil.copytree(REPO_ROOT / "worker" / "domain-schemas", tmp_root / "worker" / "domain-schemas")
             (tmp_root / "scripts" / "cloudsql").mkdir(parents=True, exist_ok=True)
             for fname in ("sql_write_locks.json", "d1_commit_outcome_rules.json"):

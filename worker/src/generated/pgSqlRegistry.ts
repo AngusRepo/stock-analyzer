@@ -27625,14 +27625,6 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "direction": "read",
         "expected_params": 2
       },
-      "SELECT * FROM debate_memory NOT INDEXED ORDER BY id LIMIT ?": {
-        "d1_sql": "SELECT * FROM debate_memory NOT INDEXED ORDER BY id LIMIT ?",
-        "d1_sha8": "1a7604bb",
-        "pg_sql": "SELECT * FROM paper.debate_memory ORDER BY id ASC LIMIT $1",
-        "domain": "paper",
-        "direction": "read",
-        "expected_params": 1
-      },
       "SELECT created_at, detail_json FROM paper_execution_events WHERE trade_date = ? AND symbol = ? AND event_type = 'intraday_technical_decision' ORDER BY id DESC LIMIT ?": {
         "d1_sql": "SELECT created_at, detail_json FROM paper_execution_events WHERE trade_date = ? AND symbol = ? AND event_type = 'intraday_technical_decision' ORDER BY id DESC LIMIT ?",
         "d1_sha8": "1a7617e4",
@@ -27980,6 +27972,14 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "d1_sql": "SELECT COUNT(*) AS n FROM paper_positions WHERE account_id = ?",
         "d1_sha8": "328f7e54",
         "pg_sql": "SELECT COUNT(*) AS n FROM paper.paper_positions WHERE account_id = $1",
+        "domain": "paper",
+        "direction": "read",
+        "expected_params": 1
+      },
+      "SELECT * FROM paper_order_sizing_v1 NOT INDEXED ORDER BY order_id LIMIT ?": {
+        "d1_sql": "SELECT * FROM paper_order_sizing_v1 NOT INDEXED ORDER BY order_id LIMIT ?",
+        "d1_sha8": "32e8aff8",
+        "pg_sql": "SELECT * FROM paper.paper_order_sizing_v1 ORDER BY order_id ASC LIMIT $1",
         "domain": "paper",
         "direction": "read",
         "expected_params": 1
@@ -30441,6 +30441,14 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "direction": "read",
         "expected_params": 3
       },
+      "SELECT * FROM paper_order_sizing_v1 NOT INDEXED WHERE order_id>? ORDER BY order_id LIMIT ?": {
+        "d1_sql": "SELECT * FROM paper_order_sizing_v1 NOT INDEXED WHERE order_id>? ORDER BY order_id LIMIT ?",
+        "d1_sha8": "d70f6fff",
+        "pg_sql": "SELECT * FROM paper.paper_order_sizing_v1 WHERE order_id > $1 ORDER BY order_id ASC LIMIT $2",
+        "domain": "paper",
+        "direction": "read",
+        "expected_params": 2
+      },
       "SELECT * FROM paper_accounts": {
         "d1_sql": "SELECT * FROM paper_accounts",
         "d1_sha8": "d742a7eb",
@@ -30648,14 +30656,6 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "domain": "paper",
         "direction": "read",
         "expected_params": 4
-      },
-      "SELECT * FROM debate_memory NOT INDEXED WHERE id>? ORDER BY id LIMIT ?": {
-        "d1_sql": "SELECT * FROM debate_memory NOT INDEXED WHERE id>? ORDER BY id LIMIT ?",
-        "d1_sha8": "e333d811",
-        "pg_sql": "SELECT * FROM paper.debate_memory WHERE id > $1 ORDER BY id ASC LIMIT $2",
-        "domain": "paper",
-        "direction": "read",
-        "expected_params": 2
       },
       "SELECT o.request_id,o.request_json FROM l4_replan_outbox_v1 o JOIN l4_portfolio_plans_v1 p ON p.plan_id=o.source_plan_id WHERE o.status='pending' AND p.signal_date=? ORDER BY o.created_at,o.request_id": {
         "d1_sql": "SELECT o.request_id,o.request_json FROM l4_replan_outbox_v1 o JOIN l4_portfolio_plans_v1 p ON p.plan_id=o.source_plan_id WHERE o.status='pending' AND p.signal_date=? ORDER BY o.created_at,o.request_id",

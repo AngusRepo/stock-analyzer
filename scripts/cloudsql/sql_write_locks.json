@@ -4706,54 +4706,6 @@
       "rationale": "Single-row PK(date, dataset, field, category, source) upsert on market.canonical_regime_context_daily; inspects no other rows."
     },
     {
-      "file": "worker/src/lib/expectedReturnServingRegistry.ts",
-      "sql_contains": "UPDATE model_artifact_registry SET state = 'archived'",
-      "lock": "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
-      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
-      "code_lock_markers": [
-        "SET LOCAL lock_timeout = '5s'",
-        "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
-        "EXPECTED_RETURN_SERVING_LOCK_OWNER_PG_SQL",
-        "EXPECTED_RETURN_SERVING_ROW_LOCK_REGISTRY_PG_SQL",
-        "EXPECTED_RETURN_SERVING_LOCK_ACTIVE8_BUNDLE_PG_SQL",
-        "EXPECTED_RETURN_SERVING_LOCK_ACTIVE8_POINTER_FOR_SHARE_PG_SQL",
-        "EXPECTED_RETURN_SERVING_LOCK_CHAMPION_POINTERS_FOR_SHARE_PG_SQL"
-      ],
-      "rationale": "Cross-batch shared lock on model_artifact_registry demotion: serialized with PR #905 and PR #930 via learning:model_champion_pointer:<model_name> + standalone FOR UPDATE row lock in ascending artifact_id order."
-    },
-    {
-      "file": "worker/src/lib/expectedReturnServingRegistry.ts",
-      "sql_contains": "UPDATE model_artifact_registry SET state = 'production'",
-      "lock": "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
-      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
-      "code_lock_markers": [
-        "SET LOCAL lock_timeout = '5s'",
-        "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
-        "EXPECTED_RETURN_SERVING_LOCK_OWNER_PG_SQL",
-        "EXPECTED_RETURN_SERVING_ROW_LOCK_REGISTRY_PG_SQL",
-        "EXPECTED_RETURN_SERVING_LOCK_ACTIVE8_BUNDLE_PG_SQL",
-        "EXPECTED_RETURN_SERVING_LOCK_ACTIVE8_POINTER_FOR_SHARE_PG_SQL",
-        "EXPECTED_RETURN_SERVING_LOCK_CHAMPION_POINTERS_FOR_SHARE_PG_SQL"
-      ],
-      "rationale": "Cross-batch shared lock on model_artifact_registry promotion: serialized with PR #905 and PR #930 via learning:model_champion_pointer:<model_name> + standalone FOR UPDATE row lock."
-    },
-    {
-      "file": "worker/src/lib/expectedReturnServingRegistry.ts",
-      "sql_contains": "UPDATE model_champion_history SET retired_at = CURRENT_TIMESTAMP",
-      "lock": "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
-      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
-      "code_lock_markers": [
-        "SET LOCAL lock_timeout = '5s'",
-        "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
-        "EXPECTED_RETURN_SERVING_LOCK_OWNER_PG_SQL",
-        "EXPECTED_RETURN_SERVING_ROW_LOCK_HISTORY_PG_SQL",
-        "EXPECTED_RETURN_SERVING_LOCK_ACTIVE8_BUNDLE_PG_SQL",
-        "EXPECTED_RETURN_SERVING_LOCK_ACTIVE8_POINTER_FOR_SHARE_PG_SQL",
-        "EXPECTED_RETURN_SERVING_LOCK_CHAMPION_POINTERS_FOR_SHARE_PG_SQL"
-      ],
-      "rationale": "Cross-batch shared lock retiring open model_champion_history rows: serialized with PR #905 via learning:model_champion_pointer:<model_name> + standalone FOR UPDATE row lock."
-    },
-    {
       "file": "worker/src/lib/retentionSourceRelease.ts",
       "sql_contains": "INSERT INTO meta_shadow_cold_stats_v1",
       "lock": "SELECT pg_advisory_xact_lock(hashtextextended('retention_exact_delete:' || $1::text || ':' || $2::text, 0))",

@@ -1,7 +1,7 @@
 """Card #1022 Option A acceptance lock:
 - Controller POST /warmup is deleted completely (no 410 stub).
 - GET /health remains healthy and public to wake Cloud Run ml-controller.
-- services/warmup_service.py is deleted.
+- the warmup service module is deleted.
 """
 from __future__ import annotations
 
@@ -40,4 +40,4 @@ def test_controller_main_and_services_have_no_modal_warmup_wiring() -> None:
     main_text = (controller_root / "main.py").read_text(encoding="utf-8")
     assert "/warmup" not in main_text
     assert "warmup_service" not in main_text
-    assert not (controller_root / "services" / "warmup_service.py").exists()
+    assert not list((controller_root / "services").glob("warmup*"))

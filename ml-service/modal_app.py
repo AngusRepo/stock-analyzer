@@ -4329,14 +4329,21 @@ def walk_forward_orchestrator(payload: dict) -> dict:
             r33_lineage=({"producer_source_sha": producer_source_sha, "feature_semantic_version": feature_semantic}
                          if _r33_outer_test_fold_evidence(profile_schema) else None),
         )
+        recovery_diagnostics: dict[int, str] = {}
         if fold_by_fold:
             recovery_kwargs.update(
                 challenger_models=challenger_models,
                 challenger_slots=challenger_slots,
                 require_challengers_for_recovery=True,
+                recovery_diagnostics=recovery_diagnostics,
             )
         artifact_recovered = recover_completed_oof_windows(**recovery_kwargs)
         reused_windows.update(artifact_recovered)
+        if fold_by_fold and recovery_diagnostics:
+            print(
+                f"[WF-Orchestrator] Colab fold recovery diagnostics: "
+                f"{json.dumps({f'w{k}': v for k, v in sorted(recovery_diagnostics.items())}, sort_keys=True)}"
+            )
     except Exception as exc:
         return {
             "status": "failed_preflight",
@@ -4635,6 +4642,11 @@ def walk_forward_orchestrator(payload: dict) -> dict:
             # Each fold completes ALL primary models + variant challengers + market challengers
             # (including TabM_MKT9) via its own per-fold GpuGate(1) before the next fold starts.
             # Within a fold, CPU tree models still run concurrently with that fold's GPU models.
+            from app.oof_artifact_recovery import (
+                purge_incomplete_fold_artifacts,
+                write_sealed_fold_completion_record,
+            )
+
             tail_cap_s = None
             _timexer_backlog = None
             if has_market_challengers:
@@ -4644,10 +4656,40 @@ def walk_forward_orchestrator(payload: dict) -> dict:
                     GPU_ARM_ORDER,
                     GPU_CHALLENGER_FUNCTIONS,
                     GpuGate,
+                    MarketConditionerBlockUnavailableError,
+                    conditioner_for_arm,
                     is_tail_cap_exceeded_outcome,
                     resolve_tail_cap_s,
                 )
-                market_state["blocks"] = asyncio.ensure_future(_market_blocks())
+                # Must-Fix 4 (Card #1066): On Colab fold-by-fold mode, fail closed BEFORE fold 1
+                # completes if market conditioner blocks cannot be built for any scheduled arm
+                # (never publish manifest.json or mark oof_cohort_ready=True with missing market models).
+                blocks_result = await _market_blocks()
+                if not isinstance(blocks_result, dict) or blocks_result.get("error"):
+                    err_detail = (
+                        blocks_result.get("error")
+                        if isinstance(blocks_result, dict)
+                        else f"invalid_type:{type(blocks_result).__name__}"
+                    )
+                    raise MarketConditionerBlockUnavailableError(
+                        f"colab_market_conditioner_block_failed:{err_detail}"
+                    )
+                for slot_name in challenger_models:
+                    slot_arm = (
+                        (challenger_slots.get(slot_name) or {})
+                        .get("payload_config", {})
+                        .get("market_conditioner_arm")
+                    )
+                    if not slot_arm:
+                        continue
+                    _cond, arm_reason = conditioner_for_arm(slot_arm, blocks_result)
+                    if arm_reason:
+                        raise MarketConditionerBlockUnavailableError(
+                            f"colab_market_conditioner_block_unavailable:{slot_name}:{slot_arm}:{arm_reason}"
+                        )
+                blocks_fut = asyncio.get_running_loop().create_future()
+                blocks_fut.set_result(blocks_result)
+                market_state["blocks"] = blocks_fut
 
                 async def _timexer_backlog_fn() -> int:
                     return (await train_timexer_universal.get_current_stats.aio()).backlog
@@ -4669,6 +4711,17 @@ def walk_forward_orchestrator(payload: dict) -> dict:
                         exempt=GATE_EXEMPT_GPU_FAMILIES,
                     )
                 try:
+                    purged = purge_incomplete_fold_artifacts(
+                        prep_bucket,
+                        cohort_id=cohort_id,
+                        window_id=wid,
+                        prep_prefix=prep_prefix,
+                        models=models,
+                        challenger_models=challenger_models,
+                        challenger_slots=challenger_slots,
+                    )
+                    if purged:
+                        print(f"[WF-Orchestrator] Purged {len(purged)} stale/corrupt artifact(s) for w{wid} before recompute")
                     print(f"[WF-Orchestrator] Starting window {wid} (fold_by_fold=True)")
                     r = await _run_one(w)
                     print(f"[WF-Orchestrator] Finished window {wid} "
@@ -4689,6 +4742,39 @@ def walk_forward_orchestrator(payload: dict) -> dict:
                             raise ChallengerTailCapExceededError(
                                 f"challenger_tail_cap_exceeded:w{wid}:"
                                 f"{','.join(sorted(timed_out_slots))}:tail_cap_s={tail_cap_s}"
+                            )
+                    # Card #1066 SA Ruling #2: Write the sealed per-fold completion record LAST
+                    # (only after every base model & challenger artifact for this fold is on GCS/outbox).
+                    all_challengers_ready = all(
+                        ((r.get("challenger_metrics") or {}).get(slot) or {}).get("status") == "ready"
+                        for slot in challenger_models
+                    )
+                    if r.get("oof_fold_ready") is True and all_challengers_ready:
+                        try:
+                            sealed = write_sealed_fold_completion_record(
+                                prep_bucket,
+                                fold_result=r,
+                                window=w,
+                                models=models,
+                                challenger_models=challenger_models,
+                                challenger_slots=challenger_slots,
+                                cohort_id=cohort_id,
+                                prep_prefix=prep_prefix,
+                                prep_manifest_checksum=prep_manifest_checksum,
+                                sequence_prefix=sequence_prefix,
+                                sequence_manifest_checksum=sequence_manifest_evidence["artifact_checksum"],
+                                producer_source_sha=producer_source_sha,
+                                feature_semantic_version=feature_semantic,
+                            )
+                            print(
+                                f"[WF-Orchestrator] Sealed fold record w{wid}: "
+                                f"path={sealed['path']} artifacts={sealed['artifact_count']} "
+                                f"sha={sealed['record_checksum'][:12]}"
+                            )
+                        except Exception as seal_exc:  # noqa: BLE001
+                            print(
+                                f"[WF-Orchestrator] w{wid} fold completion record not sealed "
+                                f"({type(seal_exc).__name__}: {seal_exc}); resume will recompute w{wid}"
                             )
                     results.append(r)
                 finally:

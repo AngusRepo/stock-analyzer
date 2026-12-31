@@ -684,6 +684,10 @@ class ChallengerTailCapExceededError(RuntimeError):
     """Fail-closed error raised when a market challenger exceeds `challenger_tail_cap_s` (Card #1066 Item 3)."""
 
 
+class MarketConditionerBlockUnavailableError(RuntimeError):
+    """Fail-closed error raised on Colab fold-by-fold mode when market conditioner blocks fail to build (Card #1066)."""
+
+
 def is_tail_cap_exceeded_outcome(outcome: object) -> bool:
     """Return True iff a market challenger outcome was cancelled due to `tail_cap` expiration."""
     if not isinstance(outcome, dict):

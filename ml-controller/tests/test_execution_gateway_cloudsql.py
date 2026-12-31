@@ -17,7 +17,8 @@ import types
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Iterator
+from types import SimpleNamespace
+from typing import Any, Callable, Iterator
 
 import pytest
 
@@ -1621,110 +1622,241 @@ def test_cr_r2_2_execute_and_atomic_batch_execute_client_socket_deadline_live_pg
 
 
 def test_cr_r2_sa2_broker_event_persistence_failed_not_overwritten_and_recovers_only_after_event_persisted() -> None:
-    """CR r2 SA Ruling #2:
-    Once `_unhealthy_reason == 'broker_event_persistence_failed'`, subsequent reconciliation failure
-    MUST NOT overwrite it with `'broker_reconciliation_failed'`, and plain `reconcile_once()` success
-    MUST NOT clear it; health recovers ONLY after the failed fill event actually persists cleanly.
+    """CR r2 SA Ruling #2 + CR r3 #1/#2/#3/#4/#5:
+    Truly runs BOTH `_event_loop()` AND `_reconcile_loop()` background threads (never copies
+    branch logic into the test!) across all 6 scenarios:
+      1. Persistence failure latches `broker_event_persistence_failed`, populates `/health` fields
+         (`unhealthy_since`, `unhealthy_reason`, `failed_persistence_events_pending`), and is
+         NEVER overwritten by subsequent reconciliation failures.
+      2. CR r3 #1a: After pending events persist cleanly (queue now empty), if the first
+         `update_status()` fails once, subsequent `_reconcile_loop()` iterations STILL recover
+         to `healthy=True` instead of staying stuck forever.
+      3. CR r3 #1b: If `_trade_cache_degraded()` is briefly True right after persistence drains,
+         subsequent `_reconcile_loop()` iterations recover to `healthy=True` once cache clears.
+      4. CR r3 #2: If broker disconnects during `broker_event_persistence_failed`, recovery
+         MUST call `_recover_connection()` (reconnect count increases by 1) before becoming healthy.
+      5. CR r3 #3a: If failed-persistence buffer overflows (drops events), gateway logs critical,
+         counts `failed_persistence_events_dropped`, and NEVER auto-recovers even after DB returns.
+      6. CR r3 #3b: If `_callback_overflow > 0`, gateway NEVER auto-recovers via reconcile loop.
     """
     import threading
+    import time
+    from fastapi.testclient import TestClient
+    import execution_gateway_app
     from services.finlab_execution_gateway import PersistentFinlabExecutionGateway
 
-    recorded_events: list[tuple[str, dict[str, Any], str]] = []
-    db_down = {"flag": True}
+    def _wait_until(pred: Callable[[], bool], timeout: float = 3.0) -> bool:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if pred():
+                return True
+            time.sleep(0.01)
+        return pred()
 
-    class _FlakyRepo:
-        def record_broker_event(self, event_type: str, payload: dict[str, Any], *, source: str) -> None:
-            if db_down["flag"]:
-                raise RuntimeError("pg_down")
-            recorded_events.append((event_type, dict(payload), source))
+    def _build_harness(
+        *,
+        max_failed: int = 100,
+    ) -> tuple[Any, dict[str, Any]]:
+        state: dict[str, Any] = {
+            "db_down": True,
+            "update_status_fail_count": 0,
+            "degraded": False,
+            "connect_count": 0,
+            "reconcile_calls": 0,
+            "recorded_events": [],
+            "freezer_calls": 0,
+        }
 
-        def recoverable_legs(self) -> list[dict[str, Any]]:
-            if db_down["flag"]:
-                raise RuntimeError("pg_down")
-            return []
+        class _FlakyRepo:
+            def record_broker_event(self, event_type: str, payload: dict[str, Any], *, source: str) -> None:
+                if state["db_down"]:
+                    raise RuntimeError("pg_down")
+                state["recorded_events"].append((event_type, dict(payload), source))
 
-    class _FakeApi:
-        stock_account = object()
+            def recoverable_legs(self) -> list[dict[str, Any]]:
+                if state["db_down"]:
+                    raise RuntimeError("pg_down")
+                return []
 
-        def update_status(self, _acct: Any, timeout: int = 2000) -> None:
-            del timeout
+        class _FakeApi:
+            stock_account = object()
 
-        def list_trades(self) -> list[Any]:
-            return []
+            def logout(self) -> None:
+                pass
 
-    class _FakeAccount:
-        api = _FakeApi()
+            def trade_cache_health(self, _acct: Any) -> Any:
+                return SimpleNamespace(state="degraded" if state["degraded"] else "healthy")
 
-        def on_order_update(self, _cb: Any) -> None:
-            pass
+            def update_status(self, _acct: Any, timeout: int = 2000) -> None:
+                del timeout
+                state["reconcile_calls"] += 1
+                if state["update_status_fail_count"] > 0:
+                    state["update_status_fail_count"] -= 1
+                    raise RuntimeError("broker_update_status_transient_failure")
 
-        def on_fill(self, _cb: Any) -> None:
-            pass
+            def list_trades(self) -> list[Any]:
+                return []
 
-        def on_connection(self, _cb: Any) -> None:
-            pass
+        class _FakeAccount:
+            def __init__(self) -> None:
+                self.api = _FakeApi()
 
-        def connect_realtime(self) -> None:
-            pass
+            def on_order_update(self, _cb: Any) -> None:
+                pass
 
-        def disconnect_realtime(self) -> None:
-            pass
+            def on_fill(self, _cb: Any) -> None:
+                pass
 
-    freezer_calls = 0
+            def on_connection(self, _cb: Any) -> None:
+                pass
 
-    def _custom_freezer() -> FlowRoutingContext:
-        nonlocal freezer_calls
-        freezer_calls += 1
-        return FlowRoutingContext(
-            {"execution": DomainRoutingDecision("execution", "d1", "d1_only", release_ref="sa2-test")},
-            flow_id="test:sa2",
+            def connect_realtime(self) -> None:
+                state["connect_count"] += 1
+
+            def disconnect_realtime(self) -> None:
+                pass
+
+        def _custom_freezer() -> routing.FlowRoutingContext:
+            state["freezer_calls"] += 1
+            return routing.FlowRoutingContext(
+                {"execution": routing.DomainRoutingDecision("execution", "d1", "d1_only", release_ref="cr3-test")},
+                flow_id="test:cr3",
+            )
+
+        gw = PersistentFinlabExecutionGateway(
+            _FlakyRepo(),
+            env={
+                "LIVE_EXECUTION_GATEWAY_MODE": "persistent_singleton",
+                "LIVE_EXECUTION_SINGLE_INSTANCE_CONFIRMED": "1",
+                "LIVE_EXECUTION_CONTINUOUS_CPU_CONFIRMED": "1",
+                "LIVE_EXECUTION_RECONCILE_SECONDS": "10",
+            },
+            account_factory=_FakeAccount,
+            routing_freezer=_custom_freezer,
+            reconcile_interval_seconds=0.015,
         )
+        gw._max_failed_persistence_events = max_failed
+        gw.ensure_started()
+        assert state["connect_count"] == 1
+        return gw, state
 
-    gw = PersistentFinlabExecutionGateway(
-        _FlakyRepo(),
-        env={"LIVE_EXECUTION_RECONCILE_SECONDS": "10"},
-        account_factory=_FakeAccount,
-        routing_freezer=_custom_freezer,
-    )
-    gw._account = _FakeAccount()
-    gw._started = True
-    gw._connected = True
-
-    # 1. Start event loop, enqueue a fill while DB is down -> latches `broker_event_persistence_failed`
-    gw._event_thread = threading.Thread(target=gw._event_loop, daemon=True)
-    gw._event_thread.start()
+    # ── Scenario 1 & 2 (CR r3 #1a + #5): persist fails -> reconcile fails (no overwrite) + /health fields ->
+    #    DB recovers, event replays, FIRST update_status fails once -> loop STILL recovers to healthy! ──
+    gw1, st1 = _build_harness()
+    orig_app_gw = execution_gateway_app.gateway
     try:
-        gw._enqueue("DEAL_CALLBACK", {"broker_order_id": "ORD-SA2-1", "filled_shares": 1000}, "shioaji_deal_callback")
-        gw._events.join()
-        assert gw.health()["unhealthy_reason"] == "broker_event_persistence_failed"
-        assert len(gw._failed_persistence_events) == 1
-        assert freezer_calls >= 1  # Suggestion #4: proves background loop used gateway's own routing_freezer!
+        execution_gateway_app.gateway = gw1
+        client = TestClient(execution_gateway_app.app)
 
-        # 2. Reconciliation fails while DB is still down -> MUST NOT overwrite `broker_event_persistence_failed`!
-        try:
-            with flow_routing_scope(_custom_freezer()):
-                gw.repository.recoverable_legs()
-        except Exception:
-            if gw._unhealthy_reason != "broker_event_persistence_failed":
-                gw._unhealthy_reason = "broker_reconciliation_failed"
-        assert gw.health()["unhealthy_reason"] == "broker_event_persistence_failed"
+        gw1._enqueue("DEAL_CALLBACK", {"broker_order_id": "ORD-CR3-1", "filled_shares": 1000}, "shioaji_deal_callback")
+        gw1._events.join()
 
-        # 3. DB recovers, plain `reconcile_once()` succeeds -> MUST STILL NOT clear `broker_event_persistence_failed`!
-        db_down["flag"] = False
-        gw.reconcile_once()
-        assert gw.health()["unhealthy_reason"] == "broker_event_persistence_failed"
-        assert len(recorded_events) == 0
+        # Let _reconcile_loop run several times while DB is down (retry fails -> reconcile must NOT overwrite reason!)
+        assert _wait_until(lambda: st1["freezer_calls"] >= 4)
+        h_down = gw1.health()
+        assert h_down["healthy"] is False
+        assert h_down["unhealthy_reason"] == "broker_event_persistence_failed"
+        assert isinstance(h_down["unhealthy_since"], str) and len(h_down["unhealthy_since"]) >= 19
+        assert h_down["failed_persistence_events_pending"] == 1
+        assert h_down["failed_persistence_events_dropped"] == 0
 
-        # 4. Now replay the failed fill event cleanly -> persisted in DB AND gateway recovers to healthy!
-        assert gw._retry_failed_persistence_events() is True
-        assert any(e[0] == "DEAL_CALLBACK" and e[1].get("broker_order_id") == "ORD-SA2-1" for e in recorded_events)
-        gw.reconcile_once()
-        if not gw._failed_persistence_events:
-            gw._unhealthy_reason = None
-        assert gw.health()["healthy"] is True
+        # Verify FastAPI GET /health exposes unhealthy_since, unhealthy_reason, failed_persistence_events_pending
+        http_health = client.get("/health")
+        assert http_health.status_code == 200
+        hb = http_health.json()
+        assert hb["unhealthy_reason"] == "broker_event_persistence_failed"
+        assert hb["unhealthy_since"] == h_down["unhealthy_since"]
+        assert hb["failed_persistence_events_pending"] == 1
+
+        # DB recovers, BUT first broker update_status fails once right after event replay empties the list!
+        st1["update_status_fail_count"] = 1
+        st1["db_down"] = False
+
+        # Must recover cleanly on subsequent _reconcile_loop iteration (NOT stuck unhealthy forever!)
+        assert _wait_until(lambda: gw1.health()["healthy"] is True, timeout=3.0), f"stuck unhealthy: {gw1.health()}"
+        assert any(e[0] == "DEAL_CALLBACK" and e[1].get("broker_order_id") == "ORD-CR3-1" for e in st1["recorded_events"])
+        h_ok = gw1.health()
+        assert h_ok["unhealthy_reason"] is None
+        assert h_ok["unhealthy_since"] is None
+        assert h_ok["failed_persistence_events_pending"] == 0
     finally:
-        gw._stop.set()
-        gw._event_thread.join(timeout=2.0)
+        execution_gateway_app.gateway = orig_app_gw
+        gw1.close()
+
+    # ── Scenario 3 (CR r3 #1b): trade cache transiently degraded right when event replays -> recovers once clear! ──
+    gw2, st2 = _build_harness()
+    try:
+        st2["degraded"] = True
+        gw2._enqueue("DEAL_CALLBACK", {"broker_order_id": "ORD-CR3-DEG", "filled_shares": 1000}, "shioaji_deal_callback")
+        gw2._events.join()
+        assert gw2.health()["unhealthy_reason"] == "broker_event_persistence_failed"
+
+        # DB recovers while cache is still degraded -> event replays (list empties), stays unhealthy until degraded clears
+        st2["db_down"] = False
+        assert _wait_until(lambda: len(gw2._failed_persistence_events) == 0 and st2["reconcile_calls"] >= 2)
+        assert gw2.health()["healthy"] is False
+        assert gw2.health()["unhealthy_reason"] == "broker_event_persistence_failed"
+
+        # Clear degraded -> subsequent _reconcile_loop iteration recovers to healthy!
+        st2["degraded"] = False
+        assert _wait_until(lambda: gw2.health()["healthy"] is True, timeout=3.0), f"stuck after degraded: {gw2.health()}"
+    finally:
+        gw2.close()
+
+    # ── Scenario 4 (CR r3 #2): broker disconnects DURING broker_event_persistence_failed -> MUST reconnect once! ──
+    gw3, st3 = _build_harness()
+    try:
+        gw3._enqueue("DEAL_CALLBACK", {"broker_order_id": "ORD-CR3-DISC", "filled_shares": 1000}, "shioaji_deal_callback")
+        gw3._events.join()
+        assert gw3.health()["unhealthy_reason"] == "broker_event_persistence_failed"
+
+        # Broker reports disconnected while persistence failure is active -> reason stays persistence_failed, reconnect latched!
+        gw3._on_connection("disconnected", "session lost")
+        assert gw3.health()["unhealthy_reason"] == "broker_event_persistence_failed"
+        assert gw3._connected is False
+        assert gw3._reconnect_required is True
+
+        # DB recovers -> _reconcile_loop replays event AND calls _recover_connection() (connect_count 1 -> 2)!
+        st3["db_down"] = False
+        assert _wait_until(lambda: gw3.health()["healthy"] is True, timeout=3.0), f"failed to recover+reconnect: {gw3.health()}"
+        assert st3["connect_count"] >= 2, f"expected reconnect during recovery, connect_count={st3['connect_count']}"
+        assert gw3._reconnect_required is False
+    finally:
+        gw3.close()
+
+    # ── Scenario 5 (CR r3 #3a): buffer overflows (max=3, 12 fills) -> NEVER auto-recovers! ──
+    gw4, st4 = _build_harness(max_failed=3)
+    try:
+        for idx in range(12):
+            gw4._enqueue("DEAL_CALLBACK", {"broker_order_id": f"ORD-OVF-{idx}", "filled_shares": 1000}, "shioaji_deal_callback")
+        gw4._events.join()
+        h_ovf = gw4.health()
+        assert h_ovf["failed_persistence_events_pending"] == 3
+        assert h_ovf["failed_persistence_events_dropped"] == 9
+        assert h_ovf["healthy"] is False
+
+        # Even after DB recovers and many reconcile cycles run, dropped > 0 MUST keep healthy=False!
+        st4["db_down"] = False
+        prev_calls = st4["freezer_calls"]
+        assert _wait_until(lambda: st4["freezer_calls"] >= prev_calls + 5)
+        assert gw4.health()["healthy"] is False
+        assert gw4.health()["failed_persistence_events_dropped"] == 9
+    finally:
+        gw4.close()
+
+    # ── Scenario 6 (CR r3 #3b): _callback_overflow > 0 -> NEVER auto-recovers! ──
+    gw5, st5 = _build_harness()
+    try:
+        gw5._enqueue("DEAL_CALLBACK", {"broker_order_id": "ORD-CB-OVF", "filled_shares": 1000}, "shioaji_deal_callback")
+        gw5._events.join()
+        gw5._callback_overflow = 1
+        st5["db_down"] = False
+        prev_calls = st5["freezer_calls"]
+        assert _wait_until(lambda: st5["freezer_calls"] >= prev_calls + 5)
+        assert gw5.health()["healthy"] is False
+        assert gw5.health()["callback_queue_overflow"] == 1
+    finally:
+        gw5.close()
 
 
 @pytest.mark.skipif(not LIVE_PG_DSN, reason="CLOUDSQL_TEST_PG_DSN not set")
@@ -1907,4 +2039,46 @@ def test_cr_r2_sa4_timed_out_conn_closed_in_finally_never_returned_to_pool() -> 
         assert created[0].closed is True, "Timed-out connection MUST be closed in finally"
         assert pool.stats()["idle"] == 0, "Timed-out connection MUST NOT be returned to idle pool"
     finally:
+        pool.close_all()
+
+
+@pytest.mark.skipif(not LIVE_PG_DSN, reason="CLOUDSQL_TEST_PG_DSN not set")
+def test_cr_r3_two_idle_conns_both_killed_read_retry_forces_fresh_conn_live_pg16() -> None:
+    """CR r3 test suggestion:
+    When TWO idle connections sit in `PgConnectionPool` and BOTH are killed server-side,
+    a read retry MUST use `force_fresh=True` to open a brand new connection instead of
+    popping the second dead idle connection and failing!
+    """
+    import psycopg  # type: ignore[import-not-found]
+    from services.pg_d1_adapter import _PooledPgTransport
+
+    prev_connect = adapter._DEFAULT_CONNECT_FN
+    pool = adapter.PgConnectionPool(max_size=2, connect_fn=lambda: psycopg.connect(LIVE_PG_DSN))
+    adapter.set_process_pg_pool(pool)
+    try:
+        pids: list[int] = []
+        # Populate TWO idle connections in the pool simultaneously (commit so psycopg returns to IDLE state)
+        with pool.connection(domain="execution") as c1:
+            with pool.connection(domain="execution") as c2:
+                pids.append(int(c1.execute("SELECT pg_backend_pid()").fetchone()[0]))
+                pids.append(int(c2.execute("SELECT pg_backend_pid()").fetchone()[0]))
+                c2.commit()
+            c1.commit()
+        assert len(set(pids)) == 2
+        assert pool.stats()["idle"] == 2
+
+        # Terminate BOTH idle backend sessions server-side
+        with psycopg.connect(LIVE_PG_DSN, autocommit=True) as admin:
+            for pid in pids:
+                admin.execute("SELECT pg_terminate_backend(%s)", (pid,))
+
+        # Single read query MUST hit the first dead conn, retry with force_fresh=True (new pid), and succeed!
+        tr = _PooledPgTransport("execution")
+        rows = tr.query("SELECT pg_backend_pid() AS pid", [])
+        assert len(rows) == 1
+        new_pid = int(rows[0]["pid"])
+        assert new_pid not in pids, f"expected fresh backend pid, got killed pid {new_pid}"
+    finally:
+        adapter.set_process_pg_pool(None)
+        adapter.register_default_pg_connect_fn(prev_connect)
         pool.close_all()

@@ -236,6 +236,10 @@ def health() -> dict[str, Any]:
         # deploy-controller.yml (tools/deploy_gateway.py) reads it back after every gateway deploy.
         "provenance": {"sourceSha": os.environ.get("STOCKVISION_SOURCE_SHA", "")},
         "pg_routing": _gateway_pg_routing_health(),
+        "unhealthy_since": state.get("unhealthy_since"),
+        "unhealthy_reason": state.get("unhealthy_reason"),
+        "failed_persistence_events_pending": state.get("failed_persistence_events_pending", 0),
+        "failed_persistence_events_dropped": state.get("failed_persistence_events_dropped", 0),
         "gateway": state,
     }
 

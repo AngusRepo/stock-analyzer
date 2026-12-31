@@ -653,10 +653,15 @@ export const MODEL_OPS_POLICY_SEAL_REVIEWS_PG_SQL = `SELECT trade_date,
  GROUP BY trade_date
  ORDER BY trade_date ASC`
 
-export const MODEL_OPS_OPB_LEDGER_PLANS_PG_SQL = `SELECT signal_date, activated, created_at,
-       sv_compat.json_extract(payload_json, '$.opb.context_identity') AS context_identity,
-       sv_compat.json_extract(payload_json, '$.opb.schema_version') AS schema_version
-  FROM paper.l4_portfolio_plans_v1
- WHERE account_id = $1 AND signal_date >= $2
- ORDER BY legacy_rowid ASC, plan_id ASC`
+export const MODEL_OPS_OPB_LEDGER_PLANS_PG_SQL = `SELECT p.signal_date, p.activated, p.created_at,
+       CASE WHEN j.opb -> 'context_identity' IS NULL OR jsonb_typeof(j.opb -> 'context_identity') = 'null' THEN NULL
+            ELSE j.opb ->> 'context_identity'
+       END AS context_identity,
+       CASE WHEN j.opb -> 'schema_version' IS NULL OR jsonb_typeof(j.opb -> 'schema_version') = 'null' THEN NULL
+            ELSE j.opb ->> 'schema_version'
+       END AS schema_version
+  FROM paper.l4_portfolio_plans_v1 p
+ CROSS JOIN LATERAL (SELECT p.payload_json::jsonb -> 'opb' AS opb OFFSET 0) j
+ WHERE p.account_id = $1 AND p.signal_date >= $2
+ ORDER BY p.legacy_rowid ASC, p.plan_id ASC`
 

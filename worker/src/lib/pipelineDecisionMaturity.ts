@@ -2188,26 +2188,29 @@ export const PIPELINE_MATURITY_SECTOR_PIT_READINESS_PG_SQL = `WITH session_calen
   SELECT trading_date,
          LAG(trading_date) OVER (ORDER BY trading_date) AS previous_session
     FROM session_calendar
-), sector_sources AS (
-  SELECT signal_date AS source_date, available_at AS source_available_at
+), parsed_generations AS MATERIALIZED (
+  SELECT g.signal_date, g.available_at, g.row_count, g.payload_json::jsonb AS p
     FROM market.sector_flow_pit_generations_v1 g
-   WHERE row_count > 0
-     AND sv_compat.json_extract(payload_json, '$.schema_version') = 'sector-flow-pit-generation-v1'
-     AND sv_compat.json_extract(payload_json, '$.date') = signal_date
-     AND (CASE WHEN jsonb_typeof(g.payload_json::jsonb #> '{rows}') = 'array'
-               THEN jsonb_array_length(g.payload_json::jsonb #> '{rows}')
+   WHERE g.row_count > 0
+     AND length(g.payload_checksum) = 64
+), sector_sources AS (
+  SELECT g.signal_date AS source_date, g.available_at AS source_available_at
+    FROM parsed_generations g
+   WHERE (g.p ->> 'schema_version') = 'sector-flow-pit-generation-v1'
+     AND (g.p ->> 'date') = g.signal_date
+     AND (CASE WHEN jsonb_typeof(g.p -> 'rows') = 'array'
+               THEN jsonb_array_length(g.p -> 'rows')
                ELSE NULL
-          END) = row_count
-     AND length(payload_checksum) = 64
-     AND (CASE jsonb_typeof(g.payload_json::jsonb #> '{snapshot_ids}')
-            WHEN 'object' THEN (SELECT COUNT(*) FROM jsonb_each(g.payload_json::jsonb #> '{snapshot_ids}'))
-            WHEN 'array' THEN jsonb_array_length(g.payload_json::jsonb #> '{snapshot_ids}')::bigint
+          END) = g.row_count
+     AND (CASE jsonb_typeof(g.p -> 'snapshot_ids')
+            WHEN 'object' THEN (SELECT COUNT(*) FROM jsonb_each(g.p -> 'snapshot_ids'))
+            WHEN 'array' THEN jsonb_array_length(g.p -> 'snapshot_ids')::bigint
             ELSE 0::bigint
           END) = 3
      AND (SELECT COUNT(DISTINCT elem ->> 'classification')
             FROM jsonb_array_elements(
-              CASE WHEN jsonb_typeof(g.payload_json::jsonb #> '{rows}') = 'array'
-                   THEN g.payload_json::jsonb #> '{rows}'
+              CASE WHEN jsonb_typeof(g.p -> 'rows') = 'array'
+                   THEN g.p -> 'rows'
                    ELSE '[]'::jsonb
               END
             ) AS r(elem)
@@ -2217,9 +2220,9 @@ export const PIPELINE_MATURITY_SECTOR_PIT_READINESS_PG_SQL = `WITH session_calen
      AND (SELECT COUNT(*)
             FROM market.sector_taxonomy_snapshot_runs_v1 t
            WHERE t.snapshot_id IN (
-             sv_compat.json_extract(g.payload_json, '$.snapshot_ids.industry'),
-             sv_compat.json_extract(g.payload_json, '$.snapshot_ids.industry_theme'),
-             sv_compat.json_extract(g.payload_json, '$.snapshot_ids.subindustry'))
+             g.p #>> '{snapshot_ids,industry}',
+             g.p #>> '{snapshot_ids,industry_theme}',
+             g.p #>> '{snapshot_ids,subindustry}')
              AND t.status = 'ready' AND t.expected_row_count = t.persisted_row_count
              AND sv_compat.sqlite_datetime(t.completed_at) <= sv_compat.sqlite_datetime(g.available_at)) = 3
 ), ready_signals AS (

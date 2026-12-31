@@ -183,49 +183,63 @@ export async function opbReport(env: MonitoringEnv, nowMs: number, days: number)
 }
 
 /** Card #1046 (cloudsql-migration): PG-native SQL equivalents (additive only; D1 execution paths stay untouched). */
-export const OPB_PLANS_PG_SQL = `SELECT plan_id, signal_date, activated, created_at,
-       CASE jsonb_typeof(payload_json::jsonb #> '{opb,enabled}')
-         WHEN 'boolean' THEN CASE WHEN (payload_json::jsonb #>> '{opb,enabled}') = 'true' THEN 1::bigint ELSE 0::bigint END
-         WHEN 'number' THEN (payload_json::jsonb #>> '{opb,enabled}')::bigint
+export const OPB_PLANS_PG_SQL = `SELECT p.plan_id, p.signal_date, p.activated, p.created_at,
+       CASE jsonb_typeof(j.opb -> 'enabled')
+         WHEN 'boolean' THEN CASE WHEN (j.opb ->> 'enabled') = 'true' THEN 1::bigint ELSE 0::bigint END
+         WHEN 'number' THEN (j.opb ->> 'enabled')::bigint
          ELSE NULL
        END AS enabled,
-       sv_compat.json_extract(payload_json, '$.opb.arm_id') AS arm_id,
-       sv_compat.json_extract(payload_json, '$.opb.status') AS status,
-       CASE jsonb_typeof(payload_json::jsonb #> '{opb,arm_inert}')
-         WHEN 'boolean' THEN CASE WHEN (payload_json::jsonb #>> '{opb,arm_inert}') = 'true' THEN 1::bigint ELSE 0::bigint END
-         WHEN 'number' THEN (payload_json::jsonb #>> '{opb,arm_inert}')::bigint
+       CASE WHEN j.opb -> 'arm_id' IS NULL OR jsonb_typeof(j.opb -> 'arm_id') = 'null' THEN NULL
+            ELSE j.opb ->> 'arm_id'
+       END AS arm_id,
+       CASE WHEN j.opb -> 'status' IS NULL OR jsonb_typeof(j.opb -> 'status') = 'null' THEN NULL
+            ELSE j.opb ->> 'status'
+       END AS status,
+       CASE jsonb_typeof(j.opb -> 'arm_inert')
+         WHEN 'boolean' THEN CASE WHEN (j.opb ->> 'arm_inert') = 'true' THEN 1::bigint ELSE 0::bigint END
+         WHEN 'number' THEN (j.opb ->> 'arm_inert')::bigint
          ELSE NULL
        END AS arm_inert,
-       CASE WHEN (payload_json::jsonb #> '{opb,effective_groups}') IS NULL THEN NULL
-            WHEN jsonb_typeof(payload_json::jsonb #> '{opb,effective_groups}') = 'array'
-              THEN jsonb_array_length(payload_json::jsonb #> '{opb,effective_groups}')::bigint
+       CASE WHEN (j.opb -> 'effective_groups') IS NULL THEN NULL
+            WHEN jsonb_typeof(j.opb -> 'effective_groups') = 'array'
+              THEN jsonb_array_length(j.opb -> 'effective_groups')::bigint
             ELSE 0::bigint
        END AS effective_groups,
-       sv_compat.json_extract(payload_json, '$.opb.context_identity') AS context_identity,
-       sv_compat.json_extract(payload_json, '$.opb.schema_version') AS schema_version,
-       (payload_json::jsonb #> '{opb,arm_statistics}')::text AS arm_statistics_json
-  FROM paper.l4_portfolio_plans_v1
- WHERE account_id = $1 AND signal_date >= $2
- ORDER BY legacy_rowid ASC, plan_id ASC`
+       CASE WHEN j.opb -> 'context_identity' IS NULL OR jsonb_typeof(j.opb -> 'context_identity') = 'null' THEN NULL
+            ELSE j.opb ->> 'context_identity'
+       END AS context_identity,
+       CASE WHEN j.opb -> 'schema_version' IS NULL OR jsonb_typeof(j.opb -> 'schema_version') = 'null' THEN NULL
+            ELSE j.opb ->> 'schema_version'
+       END AS schema_version,
+       (j.opb -> 'arm_statistics')::text AS arm_statistics_json
+  FROM paper.l4_portfolio_plans_v1 p
+ CROSS JOIN LATERAL (SELECT p.payload_json::jsonb -> 'opb' AS opb OFFSET 0) j
+ WHERE p.account_id = $1 AND p.signal_date >= $2
+ ORDER BY p.legacy_rowid ASC, p.plan_id ASC`
 
-export const OPB_RECEIPTS_PG_SQL = `SELECT receipt_id, known_date, policy_identity,
-       sv_compat.json_extract(payload_json, '$.arm_id') AS arm_id,
-       CASE jsonb_typeof(payload_json::jsonb #> '{complete}')
-         WHEN 'boolean' THEN CASE WHEN (payload_json::jsonb #>> '{complete}') = 'true' THEN 1::bigint ELSE 0::bigint END
-         WHEN 'number' THEN (payload_json::jsonb #>> '{complete}')::bigint
+export const OPB_RECEIPTS_PG_SQL = `SELECT r.receipt_id, r.known_date, r.policy_identity,
+       CASE WHEN j.p -> 'arm_id' IS NULL OR jsonb_typeof(j.p -> 'arm_id') = 'null' THEN NULL
+            ELSE j.p ->> 'arm_id'
+       END AS arm_id,
+       CASE jsonb_typeof(j.p -> 'complete')
+         WHEN 'boolean' THEN CASE WHEN (j.p ->> 'complete') = 'true' THEN 1::bigint ELSE 0::bigint END
+         WHEN 'number' THEN (j.p ->> 'complete')::bigint
          ELSE NULL
        END AS complete,
-       sv_compat.json_extract(payload_json, '$.reason') AS reason,
-       CASE jsonb_typeof(payload_json::jsonb #> '{reward}')
-         WHEN 'number' THEN (payload_json::jsonb #>> '{reward}')::double precision
+       CASE WHEN j.p -> 'reason' IS NULL OR jsonb_typeof(j.p -> 'reason') = 'null' THEN NULL
+            ELSE j.p ->> 'reason'
+       END AS reason,
+       CASE jsonb_typeof(j.p -> 'reward')
+         WHEN 'number' THEN (j.p ->> 'reward')::double precision
          ELSE NULL
        END AS reward,
-       CASE jsonb_typeof(payload_json::jsonb #> '{arm_inert}')
-         WHEN 'boolean' THEN CASE WHEN (payload_json::jsonb #>> '{arm_inert}') = 'true' THEN 1::bigint ELSE 0::bigint END
-         WHEN 'number' THEN (payload_json::jsonb #>> '{arm_inert}')::bigint
+       CASE jsonb_typeof(j.p -> 'arm_inert')
+         WHEN 'boolean' THEN CASE WHEN (j.p ->> 'arm_inert') = 'true' THEN 1::bigint ELSE 0::bigint END
+         WHEN 'number' THEN (j.p ->> 'arm_inert')::bigint
          ELSE NULL
        END AS arm_inert
-  FROM paper.l4_policy_account_rewards_v1
- WHERE legacy_rowid > (SELECT MAX(legacy_rowid) FROM paper.l4_policy_account_rewards_v1) - $1
- ORDER BY legacy_rowid ASC, receipt_id ASC`
+  FROM paper.l4_policy_account_rewards_v1 r
+ CROSS JOIN LATERAL (SELECT r.payload_json::jsonb AS p OFFSET 0) j
+ WHERE r.legacy_rowid IN (SELECT legacy_rowid FROM paper.l4_policy_account_rewards_v1 ORDER BY legacy_rowid DESC LIMIT $1)
+ ORDER BY r.legacy_rowid ASC, r.receipt_id ASC`
 

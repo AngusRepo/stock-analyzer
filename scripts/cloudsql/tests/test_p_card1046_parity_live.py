@@ -303,9 +303,12 @@ def _seed_identical_fixtures(
     )
 
     # Sector PIT tables (for pipelineDecisionMaturity.ts:874)
-    # Pick sessions[10] (prev) -> sessions[11] (signal) as READY, and sessions[12] (prev) -> sessions[13] (signal) as TOO LATE
+    # Pick sessions[10] (prev) -> sessions[11] (signal) as READY,
+    # sessions[12] (prev) -> sessions[13] (signal) as TOO LATE (available_at > 13:30+08:00),
+    # and sessions[14] (prev) -> sessions[15] (signal) as TAXONOMY COMPLETED AFTER AVAILABLE_AT (CR r1 #4).
     d_prev_ok, d_sig_ok = sessions[10], sessions[11]
     d_prev_late = sessions[12]
+    d_prev_tax_late, d_sig_tax_late = sessions[14], sessions[15]
     insert_both(
         "market",
         "sector_taxonomy_snapshot_runs_v1",
@@ -317,6 +320,10 @@ def _seed_identical_fixtures(
             (d_prev_late, "industry", "snap-ind-2", "d" * 64, 10, 10, "ready", f"{d_prev_late}T10:00:00Z"),
             (d_prev_late, "industry_theme", "snap-thm-2", "e" * 64, 10, 10, "ready", f"{d_prev_late}T10:05:00Z"),
             (d_prev_late, "subindustry", "snap-sub-2", "f" * 64, 10, 10, "ready", f"{d_prev_late}T10:10:00Z"),
+            (d_prev_tax_late, "industry", "snap-ind-3", "7" * 64, 10, 10, "ready", f"{d_prev_tax_late}T10:00:00Z"),
+            (d_prev_tax_late, "industry_theme", "snap-thm-3", "8" * 64, 10, 10, "ready", f"{d_prev_tax_late}T10:05:00Z"),
+            # Completed AFTER generation available_at (d_sig_tax_late T05:00:00Z): MUST exclude this day!
+            (d_prev_tax_late, "subindustry", "snap-sub-3", "9" * 64, 10, 10, "ready", f"{d_sig_tax_late}T05:01:00Z"),
         ],
     )
     gen_ok_payload = json.dumps(
@@ -345,6 +352,19 @@ def _seed_identical_fixtures(
         },
         sort_keys=True,
     )
+    gen_tax_late_payload = json.dumps(
+        {
+            "schema_version": "sector-flow-pit-generation-v1",
+            "date": d_prev_tax_late,
+            "snapshot_ids": {"industry": "snap-ind-3", "industry_theme": "snap-thm-3", "subindustry": "snap-sub-3"},
+            "rows": [
+                {"pit_lineage_version": "sector-flow-pit-v1", "classification": "industry", "name": "semi"},
+                {"pit_lineage_version": "sector-flow-pit-v1", "classification": "industry_theme", "name": "ai"},
+                {"pit_lineage_version": "sector-flow-pit-v1", "classification": "subindustry", "name": "foundry"},
+            ],
+        },
+        sort_keys=True,
+    )
     insert_both(
         "market",
         "sector_flow_pit_generations_v1",
@@ -352,6 +372,7 @@ def _seed_identical_fixtures(
         [
             ("gen-ok-1", d_prev_ok, f"{d_sig_ok}T05:00:00Z", gen_ok_payload, "1" * 64, 3),
             ("gen-late-2", d_prev_late, f"{sessions[13]}T08:00:00Z", gen_late_payload, "2" * 64, 3),
+            ("gen-tax-late-3", d_prev_tax_late, f"{d_sig_tax_late}T05:00:00Z", gen_tax_late_payload, "3" * 64, 3),
         ],
     )
 
@@ -757,8 +778,8 @@ class TestCard1046LivePg16Parity(unittest.TestCase):
         # Mutation 3: naive sv_compat.json_extract on boolean `enabled` returns text instead of int -> fails RED
         p3 = self.by_id["card1046.monitoring_opb.plans"]
         mut3 = re.sub(
-            r"CASE jsonb_typeof\(payload_json::jsonb #> '\{opb,enabled\}'\)[\s\S]*?END AS enabled",
-            "sv_compat.json_extract(payload_json, '$.opb.enabled') AS enabled",
+            r"CASE jsonb_typeof\(j\.opb -> 'enabled'\)[\s\S]*?END AS enabled",
+            "sv_compat.json_extract(p.payload_json, '$.opb.enabled') AS enabled",
             p3.pg_sql,
         )
         self.assertNotEqual(mut3, p3.pg_sql)
@@ -766,6 +787,119 @@ class TestCard1046LivePg16Parity(unittest.TestCase):
         pc3, pr3 = _pg_exec_raw(self.pg_conn, mut3, [1, s[10]])
         rep3 = compare_result_sets("mut_opb_bool_text", sc3, sr3, pc3, pr3, json_columns=("arm_statistics_json",))
         self.assertFalse(rep3.ok, "Returning string instead of int for boolean json_extract must fail RED")
+
+        # Mutation 4 (CR r1 #4): removing t.completed_at <= g.available_at lets gen-tax-late-3 slip through -> fails RED
+        p4 = self.by_id["card1046.pipeline_decision_maturity.sector_pit_readiness"]
+        mut4 = p4.pg_sql.replace(
+            "sv_compat.sqlite_datetime(t.completed_at) <= sv_compat.sqlite_datetime(g.available_at)",
+            "TRUE",
+        )
+        self.assertNotEqual(mut4, p4.pg_sql)
+        sc4, sr4 = _sq_exec_raw(self.sconns["market"], p4.d1_sql, [s[20]])
+        pc4, pr4 = _pg_exec_raw(self.pg_conn, mut4, [s[20]])
+        rep4 = compare_result_sets("mut_sector_pit_completed_at", sc4, sr4, pc4, pr4)
+        self.assertFalse(rep4.ok, "Bypassing t.completed_at <= g.available_at must fail parity RED")
+
+    def test_05b_cr_r1_receipt_sequence_gap_and_same_day_cutover_limit(self) -> None:
+        """CR r1 #1 & #2 live PG16 regression tests:
+        1. OPB_RECEIPTS_PG_SQL returns full N rows even after duplicate ON CONFLICT DO NOTHING inserts consume PG sequence IDs.
+        2. PG_WARM_CUTOVER_PLAN_SQL matches SQLite when 4 plans share one signal_date with distinct l3_identity and LIMIT cuts mid-day.
+        """
+        s = self.sessions
+        # 1. Duplicate receipt writes (ON CONFLICT DO NOTHING) cause PG legacy_rowid gaps
+        rcpt_pair = self.by_id["card1046.monitoring_opb.receipts"]
+        sq_paper = self.sconns["paper"]
+        try:
+            for idx in range(10):
+                rid = f"rcpt-gap-{idx:02d}"
+                kd = s[16 + idx]
+                payload = json.dumps({"arm_id": "arm_a", "complete": True, "reason": "ok", "reward": 0.01, "arm_inert": False})
+                ts = f"{kd} 08:00:00"
+                for _attempt in range(2):
+                    sq_paper.execute(
+                        "INSERT OR IGNORE INTO l4_policy_account_rewards_v1 "
+                        "(receipt_id, known_date, policy_identity, payload_json, created_at) VALUES (?, ?, ?, ?, ?)",
+                        (rid, kd, "pol-gap", payload, ts),
+                    )
+                    with self.pg_conn.cursor() as cur:
+                        cur.execute(
+                            "INSERT INTO paper.l4_policy_account_rewards_v1 "
+                            "(receipt_id, known_date, policy_identity, payload_json, created_at) "
+                            "VALUES (%s, %s, %s, %s, %s) ON CONFLICT (receipt_id) DO NOTHING",
+                            (rid, kd, "pol-gap", payload, ts),
+                        )
+            sq_paper.commit()
+            self.pg_conn.commit()
+
+            sc, sr = _sq_exec_raw(sq_paper, rcpt_pair.d1_sql, [8])
+            pc, pr = _pg_exec_raw(self.pg_conn, rcpt_pair.pg_sql, [8])
+            self.assertEqual(len(sr), 8)
+            self.assertEqual(len(pr), 8, "PG must still return 8 receipts despite ON CONFLICT sequence gaps")
+            rep = compare_result_sets("cr_r1_receipt_gaps", sc, sr, pc, pr)
+            self.assertTrue(rep.ok, rep.to_dict())
+
+            # Mutation RED: old `legacy_rowid > MAX - $1` formula drops rows when sequence has gaps
+            old_buggy = rcpt_pair.pg_sql.replace(
+                "r.legacy_rowid IN (SELECT legacy_rowid FROM paper.l4_policy_account_rewards_v1 ORDER BY legacy_rowid DESC LIMIT $1)",
+                "r.legacy_rowid > (SELECT MAX(legacy_rowid) FROM paper.l4_policy_account_rewards_v1) - $1",
+            )
+            self.assertNotEqual(old_buggy, rcpt_pair.pg_sql)
+            _, pr_old = _pg_exec_raw(self.pg_conn, old_buggy, [8])
+            self.assertLess(len(pr_old), 8, "Old MAX - $1 formula must drop rows under ON CONFLICT gaps")
+
+            # 2. Same signal_date with 4 activated plans (1 old L3 first, then 3 new L3) + scan_days=1 (LIMIT 3)
+            same_day = s[25]
+            l3_old = {"artifact_id": "art-old-cr", "model_set": "active8"}
+            l3_new = {"artifact_id": "art-new-cr", "model_set": "active8"}
+            for pid, l3_obj, created in [
+                ("plan-sameday-1-old", l3_old, f"{same_day} 00:01:00"),
+                ("plan-sameday-2-new", l3_new, f"{same_day} 00:02:00"),
+                ("plan-sameday-3-new", l3_new, f"{same_day} 00:03:00"),
+                ("plan-sameday-4-new", l3_new, f"{same_day} 00:04:00"),
+            ]:
+                pl = json.dumps({"l3_identity": l3_obj, "targets": {"2330": 1.0}}, sort_keys=True)
+                sq_paper.execute(
+                    "INSERT INTO l4_portfolio_plans_v1 "
+                    "(plan_id, account_id, signal_date, policy_identity, activated, allocation_snapshot_id, payload_json, created_at) "
+                    "VALUES (?, 1, ?, 'pol-sd', 1, 'snap-sd', ?, ?)",
+                    (pid, same_day, pl, created),
+                )
+                with self.pg_conn.cursor() as cur:
+                    cur.execute(
+                        "INSERT INTO paper.l4_portfolio_plans_v1 "
+                        "(plan_id, account_id, signal_date, policy_identity, activated, allocation_snapshot_id, payload_json, created_at) "
+                        "VALUES (%s, 1, %s, 'pol-sd', 1, 'snap-sd', %s, %s)",
+                        (pid, same_day, pl, created),
+                    )
+            sq_paper.commit()
+            self.pg_conn.commit()
+
+            from services import l4_opb_cutover_warm_start as warm_mod
+
+            sq_paper_q = _SqliteAdapter(sq_paper)
+            pg_adapter = _TranslatingPgAdapter(self.pg_conn, self.pairs)
+            sq_cut = warm_mod.cutover_plan(sq_paper_q.query, l3_new, through=same_day, scan_days=1)
+            pg_cut = warm_mod.cutover_plan(pg_adapter.query, l3_new, through=same_day, scan_days=1)
+            self.assertEqual(sq_cut, (None, [], False), "Newest 3 plans on same_day are all l3_new so scan_days=1 sees no cutover")
+            self.assertEqual(pg_cut, sq_cut)
+
+            # Mutation RED: flipping legacy_rowid DESC -> ASC picks the oldest plan first and diverges from SQLite
+            cut_pair = self.by_id["card1046.l4_opb_cutover_warm_start.cutover_plan"]
+            mut_asc = cut_pair.pg_sql.replace("legacy_rowid DESC", "legacy_rowid ASC")
+            self.assertNotEqual(mut_asc, cut_pair.pg_sql)
+            sc_c, sr_c = _sq_exec_raw(sq_paper, cut_pair.d1_sql, [same_day, 3])
+            pc_c, pr_c = _pg_exec_raw(self.pg_conn, mut_asc, [same_day, 3])
+            rep_c = compare_result_sets("mut_cutover_asc", sc_c, sr_c, pc_c, pr_c, json_columns=("l3",))
+            self.assertFalse(rep_c.ok, "Flipping legacy_rowid DESC to ASC must fail parity RED")
+        finally:
+            # Clean up temporary rows so subsequent tests see the baseline seed
+            sq_paper.execute("DELETE FROM l4_policy_account_rewards_v1 WHERE receipt_id LIKE 'rcpt-gap-%'")
+            sq_paper.execute("DELETE FROM l4_portfolio_plans_v1 WHERE plan_id LIKE 'plan-sameday-%'")
+            sq_paper.commit()
+            with self.pg_conn.cursor() as cur:
+                cur.execute("DELETE FROM paper.l4_policy_account_rewards_v1 WHERE receipt_id LIKE 'rcpt-gap-%'")
+                cur.execute("DELETE FROM paper.l4_portfolio_plans_v1 WHERE plan_id LIKE 'plan-sameday-%'")
+            self.pg_conn.commit()
 
     def test_06_sha_lockfile_verify(self) -> None:
         entries = {p.statement_id: (p.d1_sql, p.pg_sql) for p in self.pairs}

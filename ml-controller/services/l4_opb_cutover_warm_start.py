@@ -1478,21 +1478,28 @@ PG_WARM_HOLD_STATUS_SESSIONS_SQL = (
 )
 
 PG_WARM_CUTOVER_PLAN_WITH_DIGESTS_SQL = (
-    "SELECT signal_date, plan_id, allocation_snapshot_id, "
-    "sv_compat.json_extract(payload_json, '$.l3_identity') AS l3, "
-    "sv_compat.json_extract(payload_json, '$.opb.decision_inputs_digest') AS decision_inputs_digest "
-    "FROM paper.l4_portfolio_plans_v1 "
-    "WHERE account_id = 1 AND activated = 1 AND signal_date <= $1 "
-    "ORDER BY signal_date DESC, created_at ASC, plan_id ASC "
+    "SELECT p.signal_date, p.plan_id, p.allocation_snapshot_id, "
+    "CASE WHEN j.p -> 'l3_identity' IS NULL OR jsonb_typeof(j.p -> 'l3_identity') = 'null' THEN NULL "
+    "     WHEN jsonb_typeof(j.p -> 'l3_identity') = 'string' THEN j.p ->> 'l3_identity' "
+    "     ELSE (j.p -> 'l3_identity')::text "
+    "END AS l3, "
+    "CASE WHEN j.p #> '{opb,decision_inputs_digest}' IS NULL OR jsonb_typeof(j.p #> '{opb,decision_inputs_digest}') = 'null' THEN NULL "
+    "     ELSE j.p #>> '{opb,decision_inputs_digest}' "
+    "END AS decision_inputs_digest "
+    "FROM paper.l4_portfolio_plans_v1 p "
+    "CROSS JOIN LATERAL (SELECT p.payload_json::jsonb AS p OFFSET 0) j "
+    "WHERE p.account_id = 1 AND p.activated = 1 AND p.signal_date <= $1 "
+    "ORDER BY p.signal_date DESC, p.created_at ASC, p.plan_id ASC "
     "LIMIT $2"
 )
 
 PG_WARM_LOAD_PLAN_TARGET_SYMBOLS_SQL = (
     "SELECT je.key AS symbol "
     "FROM paper.l4_portfolio_plans_v1 p "
+    "CROSS JOIN LATERAL (SELECT p.payload_json::jsonb -> 'targets' AS targets OFFSET 0) j "
     "CROSS JOIN LATERAL jsonb_each("
-    "  CASE WHEN jsonb_typeof(p.payload_json::jsonb #> '{targets}') = 'object' "
-    "       THEN p.payload_json::jsonb #> '{targets}' "
+    "  CASE WHEN jsonb_typeof(j.targets) = 'object' "
+    "       THEN j.targets "
     "       ELSE '{}'::jsonb "
     "  END"
     ") AS je(key, value) "
@@ -1505,7 +1512,7 @@ PG_WARM_CUTOVER_PLAN_SQL = (
     "sv_compat.json_extract(payload_json, '$.l3_identity') AS l3 "
     "FROM paper.l4_portfolio_plans_v1 "
     "WHERE account_id = 1 AND activated = 1 AND signal_date <= $1 "
-    "ORDER BY signal_date DESC, legacy_rowid ASC, plan_id ASC "
+    "ORDER BY signal_date DESC, legacy_rowid DESC, plan_id ASC "
     "LIMIT $2"
 )
 

@@ -4599,6 +4599,18 @@
       "sql_contains": "INSERT INTO canonical_regime_context_daily",
       "lock": "single_row",
       "rationale": "Single-row PK(date, dataset, field, category, source) upsert on market.canonical_regime_context_daily; inspects no other rows."
+    },
+    {
+      "file": "worker/src/routes/adminControlRoutes.ts",
+      "sql_contains": "UPDATE scheduler_execution_tickets_v1",
+      "lock": "single_row",
+      "rationale": "Card #1045: Single-row PK(ticket_id) metadata_json update on ops.scheduler_execution_tickets_v1 in handleSchedulerCallback; inspects no other rows."
+    },
+    {
+      "file": "worker/src/routes/adminWriteRoutes.ts",
+      "sql_contains": "INSERT OR IGNORE INTO artifact_expected_digests_v1",
+      "lock": "single_row",
+      "rationale": "Card #1045: Single-row PK(artifact_path, generation) idempotent INSERT ON CONFLICT DO NOTHING on ops.artifact_expected_digests_v1."
     }
   ]
 }

@@ -1896,3 +1896,45 @@ export function buildAdminWorkerDomainTaskMap(
   }
   return tasks
 }
+
+/** Card #1045 (cloudsql-migration): PG-native SQL equivalents (additive only; D1 execution paths stay untouched). */
+export const ADMIN_TRIGGER_POST_SCREENER_FUNNEL_RUN_PG_SQL = `SELECT sfr.run_id, sfr.final_count, sfr.emerging_count
+  FROM ops.screener_funnel_runs sfr
+ WHERE sfr.run_id = COALESCE(
+   (
+     SELECT h.run_id
+       FROM ops.canonical_run_heads h
+       JOIN ops.pipeline_runs p ON p.run_id = h.run_id AND p.status = 'canonical'
+      WHERE h.logical_run_key = $1
+      ORDER BY h.logical_run_key ASC
+      LIMIT 1
+   ),
+   (
+     SELECT run_id
+       FROM ops.screener_funnel_runs
+      WHERE date = $2 AND status = 'success'
+      ORDER BY created_at DESC, legacy_rowid ASC
+      LIMIT 1
+   )
+ )
+ ORDER BY sfr.run_id ASC
+ LIMIT 1`
+
+export const ADMIN_TRIGGER_STORAGE_REPORT_RUN_ARTIFACTS_PG_SQL = `SELECT retention_class, status, COUNT(*)::bigint AS artifacts,
+       COALESCE(SUM(byte_size), 0)::bigint AS bytes
+  FROM ops.run_artifacts
+ GROUP BY retention_class, status
+ ORDER BY retention_class ASC, status ASC`
+
+export const ADMIN_TRIGGER_STORAGE_REPORT_CAPACITY_70D_PG_SQL = `SELECT domain, binding_name, used_bytes, max_bytes, observed_date, observed_at
+  FROM ops.storage_capacity_daily
+ WHERE observed_date >= substr(sv_compat.sqlite_datetime($1, '-70 days'), 1, 10)
+   AND substr(sv_compat.sqlite_datetime(observed_at, '+8 hours'), 1, 10) = observed_date
+ ORDER BY observed_date ASC, observed_at ASC, domain ASC, binding_name ASC`
+
+export const ADMIN_TRIGGER_STORAGE_REPORT_TRADING_SESSIONS_70D_PG_SQL = `SELECT session_date
+  FROM market.market_trading_sessions
+ WHERE session_date >= substr(sv_compat.sqlite_datetime($1, '-70 days'), 1, 10)
+   AND session_date <= $2
+ ORDER BY session_date ASC`
+

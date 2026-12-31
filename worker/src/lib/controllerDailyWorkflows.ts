@@ -589,3 +589,10 @@ export async function runPaperActivePostmarketPromotion(env: Bindings, runDate?:
     `persisted candidates=${persisted.candidates} metrics=${persisted.dailyMetrics} audits=${persisted.auditEvents}`,
   ].join(' ')
 }
+
+/** Card #1045 (cloudsql-migration): PG-native SQL equivalent (identical to postMarketChain.ts:673). */
+export const VERIFY_REPAIR_CALLBACK_WON_RACE_PG_SQL = `SELECT 1 AS ok
+  FROM ops.pipeline_stage_runs
+ WHERE business_date = $1 AND stage = 'verify_v2'
+   AND canonical_run_id = $2 AND cursor_key = $3 AND status = 'success'`
+

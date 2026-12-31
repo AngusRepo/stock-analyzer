@@ -26,7 +26,7 @@ async function contextIdentity(env: Bindings, date: string): Promise<string> {
   return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',bytes))).map(v=>v.toString(16).padStart(2,'0')).join('')
 }
 
-async function loadHeldSymbols(env: Bindings): Promise<string[]> {
+export async function loadHeldSymbols(env: Pick<Bindings, 'DB'> & Partial<Bindings>): Promise<string[]> {
   const { results } = await paperDomainDatabase(env).prepare('SELECT symbol FROM paper_positions WHERE account_id=? AND shares>0')
     .bind(paperAccountId()).all<{ symbol: string }>()
   return (results ?? []).map(row => row.symbol)

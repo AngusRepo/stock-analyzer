@@ -1078,6 +1078,8 @@ def test_f1_service_job_four_env_parity_guard_and_research_arms_exclusion(monkey
         cadence="monthly",
         model_profile_schema_version=R33_PROFILE,
         end_date="2027-01-03",
+        oof_producer="colab",
+        full_fit_producer="colab",
     )
     _, _, _, _, dispatched = wf._resolve_and_dispatch_oof_lifecycle_sync(
         req_monthly,

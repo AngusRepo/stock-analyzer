@@ -48,6 +48,7 @@ from .keychain import (
     validate_executable_isolation,
     validate_runtime_user_isolation,
     validate_shared_boot_ledger_permissions,
+    verify_private_file_fstat,
 )
 from .redact import redact_sensitive_text
 
@@ -103,6 +104,24 @@ class SessionStopUnverifiedError(RuntimeError):
 
 class RunnerLockProbeError(RuntimeError):
     """Fail-closed error raised when probing C3's exclusive runner lock fails (e.g. EACCES/ELOOP)."""
+
+
+class ConfirmedWorkerNotStartedError(RuntimeError):
+    """Raised when detached worker spawn is positively confirmed to have failed before any OS process started."""
+
+
+@dataclass(frozen=True)
+class PreparedC3Session:
+    """Pre-launch session files written before committing grant consumption (Card #1042 SA Ruling #2 & #3)."""
+
+    session_id: str
+    run_key: str
+    session_dir: Path
+    job_spec_path: Path
+    status_path: Path
+    receipt_path: Path
+    log_path: Path
+    initial_status: dict[str, Any]
 
 
 def cleanup_run_stage_inputs(runs_root: Path, run_key: str) -> bool:
@@ -726,6 +745,7 @@ def default_pid_start_time(pid: int) -> str | None:
         proc = subprocess.run(
             ["ps", "-o", "lstart=", "-p", str(int(pid))],
             capture_output=True,
+            env={**os.environ, "LC_ALL": "C", "TZ": "UTC"},  # caller locale/TZ must not change identity
             text=True,
             check=False,
             timeout=5.0,
@@ -864,6 +884,8 @@ class C3AdapterConfig:
             errors.append("lock_receipt_file_not_found")
         if not str(self.lock_sha256 or "").strip():
             errors.append("lock_sha256_missing")
+        else:
+            errors.extend(self._venv_lock_and_setup_preflight_errors())
         if not str(self.shim_sha256 or "").strip():
             errors.append("shim_sha256_missing")
         if require_producer_source_sha:
@@ -879,25 +901,67 @@ class C3AdapterConfig:
         return errors
 
 
+    def _venv_lock_and_setup_preflight_errors(self) -> list[str]:
+        """Card #1040: Verify pinned lock file exists, matches `lock_sha256`, and venv setup command can be built."""
+        errors: list[str] = []
+        runner_mod = importlib.import_module("scripts.r33_colab.runner.runner")
+        transport_mod = importlib.import_module("scripts.r33_colab.runner.transport")
+        extra_cfg = self.extra_runner_config if isinstance(self.extra_runner_config, Mapping) else {}
+
+        raw_lock_path = extra_cfg.get("venv_lock_path")
+        lock_path = (
+            Path(raw_lock_path)
+            if raw_lock_path is not None and str(raw_lock_path).strip()
+            else runner_mod.resolve_default_venv_lock_path(self.repo_root)
+        )
+        want_sha = str(self.lock_sha256 or "").strip().lower().removeprefix("sha256:")
+        if not lock_path.is_file():
+            errors.append("venv_lock_file_not_found")
+        else:
+            actual_sha = transport_mod.sha256_file(lock_path)
+            if actual_sha != want_sha:
+                errors.append("venv_lock_sha256_mismatch")
+
+        if "venv_setup_command" in extra_cfg and extra_cfg["venv_setup_command"] is not None:
+            setup_cmd = tuple(extra_cfg["venv_setup_command"])
+            if not setup_cmd and not extra_cfg.get("venv_python_path"):
+                errors.append("venv_setup_command_missing")
+        else:
+            remote_root = str(extra_cfg.get("remote_root") or "/content/r33_colab")
+            try:
+                cmd = runner_mod.build_default_venv_setup_command(
+                    remote_root=remote_root,
+                    lock_sha256=self.lock_sha256,
+                )
+                if not cmd:
+                    errors.append("venv_setup_command_missing")
+            except Exception:
+                errors.append("venv_setup_command_invalid")
+        return errors
+
     def _public_api_preflight_errors(self) -> list[str]:
         """Fail closed BEFORE TOTP on settings that would split the ledger or fail in the worker."""
         errors: list[str] = []
         if self.boot_attempts_ledger is None:
             errors.append("public_api_boot_attempts_ledger_required")
         runner_mod = importlib.import_module("scripts.r33_colab.runner.runner")
+        eff_gpu = normalize_gpu_type(self.gpu_type)
         hard_cap = float(runner_mod.HARD_PUBLIC_API_SESSION_CU_CAP)
         cap = (
             float(self.public_api_session_cu_cap)
             if self.public_api_session_cu_cap is not None
-            else float(runner_mod.DEFAULT_PUBLIC_API_SESSION_CU_CAP_BY_GPU[normalize_gpu_type(self.gpu_type)])
+            else float(runner_mod.DEFAULT_PUBLIC_API_SESSION_CU_CAP_BY_GPU[eff_gpu])
         )
         if not 0.0 < cap <= hard_cap:
             errors.append(f"invalid_public_api_session_cu_cap:{cap}:hard_cap={hard_cap}")
-        # The runner stops the VM at the CU cap; a runtime budget it cannot pay for is a config error.
+        # Card #1040: Use actual target GPU CU/h burn rate (not fixed L4 rate) to verify session cap covers max runtime.
         runtime_h = float(self.public_api_max_runtime_s or runner_mod.DEFAULT_PUBLIC_API_MAX_RUNTIME_S) / 3600.0
-        min_cu = runtime_h * float(runner_mod.L4_CU_PER_HOUR)  # L4 is the cheapest allowed GPU
+        gpu_rate = float(runner_mod.resolve_gpu_cu_per_hour(eff_gpu))
+        min_cu = runtime_h * gpu_rate
         if cap < min_cu:
-            errors.append(f"public_api_session_cu_cap_below_runtime:cap={cap}:min_cu={round(min_cu, 2)}")
+            errors.append(
+                f"public_api_session_cu_cap_below_runtime:cap={cap}:min_cu={round(min_cu, 2)}:gpu_type={eff_gpu}"
+            )
         return errors
 
 
@@ -1272,14 +1336,158 @@ class DetachedC3RunnerAdapter:
             raise FileNotFoundError(f"stage_gcs_object_missing:{gcs_path}")
         return json.dumps(doc, sort_keys=True).encode("utf-8")
 
+    def _load_verified_prepared_stage_items(
+        self,
+        *,
+        request: ExternalRequest,
+        inputs_root: Path,
+    ) -> dict[str, tuple[Path, str, str, str]]:
+        """Load SHA-verified prepared stage items from `<runs_root>/<run_key>/prepared_stage_items_manifest.json`."""
+        prepared_manifest_path = Path(self._config.runs_root) / request.run_key / "prepared_stage_items_manifest.json"
+        if not prepared_manifest_path.is_file():
+            return {}
+        try:
+            doc = read_verified_private_json(
+                prepared_manifest_path,
+                expected_mode=0o600,
+                label="prepared_stage_items_manifest",
+            )
+        except Exception:
+            return {}
+        if not isinstance(doc, Mapping):
+            return {}
+        if str(doc.get("cohort_id") or "").strip() != request.cohort_id:
+            return {}
+        if str(doc.get("run_key") or "").strip() != request.run_key:
+            return {}
+        if str(doc.get("request_kind") or "").strip() != request.request_kind:
+            return {}
+        if str(doc.get("request_sha256") or "").strip().lower() != request.request_sha256.lower():
+            return {}
+        if str(doc.get("request_path") or "").strip() != request.request_path:
+            return {}
+
+        rows = doc.get("items")
+        if not isinstance(rows, list):
+            return {}
+
+        from .poller import compute_request_sha256
+
+        verified: dict[str, tuple[Path, str, str, str]] = {}
+        for row in rows:
+            if not isinstance(row, Mapping):
+                continue
+            rel_path = str(row.get("rel_path") or "").strip()
+            gcs_path = str(row.get("gcs_path") or "").strip()
+            expected_sha = str(row.get("sha256") or "").strip().lower()
+            category = str(row.get("category") or "").strip()
+            if not rel_path or not expected_sha:
+                continue
+            dest_path = (inputs_root / rel_path).resolve()
+            if not dest_path.is_relative_to(inputs_root):
+                continue
+            if not dest_path.is_file():
+                continue
+            try:
+                fd = open_verified_private_file_fd(
+                    dest_path,
+                    expected_mode=0o600,
+                    label="prepared_stage_item_file",
+                )
+            except Exception:
+                continue
+            try:
+                hasher = hashlib.sha256()
+                is_request_item = (
+                    rel_path == request.request_path
+                    or rel_path.endswith("/oof_request.json")
+                    or rel_path.endswith("/full_fit_request.json")
+                )
+                raw_chunks: list[bytes] = []
+                with os.fdopen(fd, "rb") as handle:
+                    while True:
+                        chunk = handle.read(_STAGE_STREAM_CHUNK_BYTES)
+                        if not chunk:
+                            break
+                        hasher.update(chunk)
+                        if is_request_item:
+                            raw_chunks.append(chunk)
+                actual_sha = hasher.hexdigest()
+                if actual_sha != expected_sha:
+                    continue
+                if is_request_item:
+                    req_doc = json.loads(b"".join(raw_chunks).decode("utf-8"))
+                    if not isinstance(req_doc, dict):
+                        continue
+                    if compute_request_sha256(req_doc).lower() != request.request_sha256.lower():
+                        continue
+                verified[rel_path] = (dest_path, actual_sha, gcs_path, category)
+            except Exception:
+                continue
+        return verified
+
+    def materialize_stage_manifest(
+        self,
+        *,
+        session_id: str,
+        request: ExternalRequest,
+        max_download_attempts: int = 3,
+        retry_backoff_s: float = 0.05,
+    ) -> Path:
+        """Public wrapper to materialize/verify stage inputs BEFORE consuming authorization grant.
+
+        Card #1042 CR r2 必修 2 / SA Ruling #3:
+        - Writes the pre-grant manifest under `<run_dir>/stage/` — NEVER creates
+          `poller_sessions/<session_id>/` before grant consumption!
+        - Retries transient GCS download failures (e.g. 503) up to `max_download_attempts` times.
+        """
+        runs_root = Path(self._config.runs_root)
+        runs_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        run_dir = runs_root / request.run_key
+        run_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        stage_dir = run_dir / "stage"
+        stage_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        for priv_dir in (runs_root, run_dir, stage_dir):
+            try:
+                if priv_dir.stat().st_uid == os.geteuid():
+                    os.chmod(priv_dir, 0o700)
+            except OSError:
+                pass
+        pre_manifest_path = stage_dir / f"{session_id}.stage_items_manifest.json"
+        return self._materialize_stage_manifest(
+            session_id=session_id,
+            request=request,
+            manifest_path=pre_manifest_path,
+            max_download_attempts=max_download_attempts,
+            retry_backoff_s=retry_backoff_s,
+        )
+
     def _materialize_stage_manifest(
         self,
         *,
         session_id: str,
         request: ExternalRequest,
+        manifest_path: Path | None = None,
+        max_download_attempts: int = 3,
+        retry_backoff_s: float = 0.05,
     ) -> Path:
-        """Stream-download planned GCS inputs to FireCuda, compute SHA-256, and write 0600 manifest (F2/S1)."""
-        planned, stage_errs = plan_stage_objects_for_request(request, self._gcs_store)
+        """Reuse SHA-verified prepared files or stream-download planned GCS inputs, writing 0600 manifest (F2/S1)."""
+        attempts_limit = max(1, int(max_download_attempts))
+        backoff_base = max(0.0, float(retry_backoff_s))
+
+        planned: list[Any] = []
+        stage_errs: list[str] = []
+        for attempt in range(1, attempts_limit + 1):
+            try:
+                planned, stage_errs = plan_stage_objects_for_request(request, self._gcs_store)
+                break
+            except (ValueError, FileNotFoundError):
+                raise
+            except Exception:
+                if attempt >= attempts_limit:
+                    raise
+                if backoff_base > 0:
+                    time.sleep(backoff_base * attempt)
         if stage_errs:
             raise RuntimeError(f"stage_preflight_failed:{','.join(stage_errs)}")
 
@@ -1290,6 +1498,10 @@ class DetachedC3RunnerAdapter:
         except OSError:
             pass
 
+        prepared_by_rel = self._load_verified_prepared_stage_items(
+            request=request,
+            inputs_root=inputs_root,
+        )
         download_to_path_fn = getattr(self._gcs_store, "download_to_path", None)
         staged_by_gcs: dict[str, tuple[Path, str]] = {}
         manifest_items: list[dict[str, Any]] = []
@@ -1299,58 +1511,102 @@ class DetachedC3RunnerAdapter:
                 raise ValueError(f"stage_path_traversal_rejected:{obj.rel_path}")
             dest_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
 
-            fd, tmp_name = tempfile.mkstemp(
-                prefix=".r33_stage_",
-                suffix=".tmp",
-                dir=str(dest_path.parent),
-            )
-            tmp_path = Path(tmp_name)
-            try:
-                os.fchmod(fd, 0o600)
-                if obj.gcs_path in staged_by_gcs:
-                    src_path, digest = staged_by_gcs[obj.gcs_path]
-                    src_fd = open_verified_private_file_fd(
-                        src_path,
-                        expected_mode=0o600,
-                        label="stage_item_file",
-                    )
-                    with os.fdopen(fd, "wb") as dst_handle, os.fdopen(src_fd, "rb") as src_handle:
-                        while True:
-                            chunk = src_handle.read(_STAGE_STREAM_CHUNK_BYTES)
-                            if not chunk:
-                                break
-                            dst_handle.write(chunk)
-                        dst_handle.flush()
-                        os.fsync(dst_handle.fileno())
-                elif callable(download_to_path_fn):
-                    os.close(fd)
-                    ok = bool(download_to_path_fn(obj.gcs_path, tmp_path))
-                    if not ok:
-                        raise FileNotFoundError(f"stage_gcs_object_missing:{obj.gcs_path}")
-                    os.chmod(tmp_path, 0o600)
-                    hasher = hashlib.sha256()
-                    with tmp_path.open("rb") as read_handle:
-                        while True:
-                            chunk = read_handle.read(_STAGE_STREAM_CHUNK_BYTES)
-                            if not chunk:
-                                break
-                            hasher.update(chunk)
-                        os.fsync(read_handle.fileno())
-                    digest = hasher.hexdigest()
-                else:
-                    raw_bytes = self._read_gcs_object_bytes(obj.gcs_path)
-                    digest = hashlib.sha256(raw_bytes).hexdigest()
-                    with os.fdopen(fd, "wb") as handle:
-                        handle.write(raw_bytes)
-                        handle.flush()
-                        os.fsync(handle.fileno())
-                    del raw_bytes
-                os.replace(tmp_path, dest_path)
-                os.chmod(dest_path, 0o600)
-            except Exception:
-                if tmp_path.exists():
-                    tmp_path.unlink(missing_ok=True)
-                raise
+            prep_entry = prepared_by_rel.get(obj.rel_path)
+            if (
+                prep_entry is not None
+                and prep_entry[0] == dest_path
+                and (not prep_entry[2] or prep_entry[2] == obj.gcs_path)
+                and (not prep_entry[3] or prep_entry[3] == obj.category)
+            ):
+                digest = prep_entry[1]
+                staged_by_gcs.setdefault(obj.gcs_path, (dest_path, digest))
+                manifest_items.append(
+                    {
+                        "rel_path": obj.rel_path,
+                        "local_path": str(dest_path),
+                        "sha256": digest,
+                        "category": obj.category,
+                        "cohort_id": request.cohort_id,
+                    }
+                )
+                continue
+
+            digest = ""
+            for attempt in range(1, attempts_limit + 1):
+                fd, tmp_name = tempfile.mkstemp(
+                    prefix=".r33_stage_",
+                    suffix=".tmp",
+                    dir=str(dest_path.parent),
+                )
+                tmp_path = Path(tmp_name)
+                fd_closed = False
+                try:
+                    os.fchmod(fd, 0o600)
+                    if obj.gcs_path in staged_by_gcs:
+                        src_path, digest = staged_by_gcs[obj.gcs_path]
+                        src_fd = open_verified_private_file_fd(
+                            src_path,
+                            expected_mode=0o600,
+                            label="stage_item_file",
+                        )
+                        fd_closed = True
+                        with os.fdopen(fd, "wb") as dst_handle, os.fdopen(src_fd, "rb") as src_handle:
+                            while True:
+                                chunk = src_handle.read(_STAGE_STREAM_CHUNK_BYTES)
+                                if not chunk:
+                                    break
+                                dst_handle.write(chunk)
+                            dst_handle.flush()
+                            os.fsync(dst_handle.fileno())
+                    elif callable(download_to_path_fn):
+                        os.close(fd)
+                        fd_closed = True
+                        ok = bool(download_to_path_fn(obj.gcs_path, tmp_path))
+                        if not ok:
+                            raise FileNotFoundError(f"stage_gcs_object_missing:{obj.gcs_path}")
+                        os.chmod(tmp_path, 0o600)
+                        hasher = hashlib.sha256()
+                        with tmp_path.open("rb") as read_handle:
+                            while True:
+                                chunk = read_handle.read(_STAGE_STREAM_CHUNK_BYTES)
+                                if not chunk:
+                                    break
+                                hasher.update(chunk)
+                            os.fsync(read_handle.fileno())
+                        digest = hasher.hexdigest()
+                    else:
+                        raw_bytes = self._read_gcs_object_bytes(obj.gcs_path)
+                        digest = hashlib.sha256(raw_bytes).hexdigest()
+                        fd_closed = True
+                        with os.fdopen(fd, "wb") as handle:
+                            handle.write(raw_bytes)
+                            handle.flush()
+                            os.fsync(handle.fileno())
+                        del raw_bytes
+                    os.replace(tmp_path, dest_path)
+                    os.chmod(dest_path, 0o600)
+                    break
+                except (ValueError, FileNotFoundError):
+                    if not fd_closed:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
+                    if tmp_path.exists():
+                        tmp_path.unlink(missing_ok=True)
+                    raise
+                except Exception:
+                    if not fd_closed:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
+                    if tmp_path.exists():
+                        tmp_path.unlink(missing_ok=True)
+                    if attempt >= attempts_limit:
+                        raise
+                    if backoff_base > 0:
+                        time.sleep(backoff_base * attempt)
 
             staged_by_gcs.setdefault(obj.gcs_path, (dest_path, digest))
             manifest_items.append(
@@ -1363,9 +1619,13 @@ class DetachedC3RunnerAdapter:
                 }
             )
 
-        manifest_path = self._session_dir(request.run_key, session_id) / "stage_items_manifest.json"
+        target_manifest_path = (
+            Path(manifest_path)
+            if manifest_path is not None
+            else (self._session_dir(request.run_key, session_id) / "stage_items_manifest.json")
+        )
         atomic_write_json_0600(
-            manifest_path,
+            target_manifest_path,
             {
                 "schema_version": STAGE_MANIFEST_SCHEMA_VERSION,
                 "cohort_id": request.cohort_id,
@@ -1377,7 +1637,7 @@ class DetachedC3RunnerAdapter:
                 "items": manifest_items,
             },
         )
-        return manifest_path
+        return target_manifest_path
 
     def _spawn_worker_process(self, *, job_spec_path: Path, log_path: Path) -> Any:
         cmd = [
@@ -1645,13 +1905,14 @@ class DetachedC3RunnerAdapter:
             "created_at": _utc_now_iso(self._now_fn),
         }
 
-    def start_session(
+    def prepare_session(
         self,
         request: ExternalRequest,
         grant: AuthorizationGrant,
-    ) -> RunnerSessionResult:
-        from .poller import RunnerSessionResult
-
+        *,
+        stage_manifest_path: Path | None = None,
+    ) -> PreparedC3Session:
+        """Write all fallible session files (job_spec, initial `starting` status with session_id, receipt) BEFORE spawn."""
         session_id = build_c3_session_name(request, grant)
         runs_root = Path(self._config.runs_root)
         runs_root.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -1666,13 +1927,25 @@ class DetachedC3RunnerAdapter:
             except OSError:
                 pass
 
-        stage_manifest_path = self._materialize_stage_manifest(
-            session_id=session_id,
-            request=request,
-        )
+        if stage_manifest_path is not None:
+            resolved_manifest = Path(stage_manifest_path)
+            if not resolved_manifest.is_file():
+                raise FileNotFoundError(f"prematerialized_stage_manifest_missing:{resolved_manifest}")
+            verify_private_file_fstat(
+                resolved_manifest,
+                expected_mode=0o600,
+                label="prematerialized_stage_manifest",
+            )
+            stage_manifest_path = resolved_manifest
+        else:
+            stage_manifest_path = self._materialize_stage_manifest(
+                session_id=session_id,
+                request=request,
+            )
 
         job_spec_path = self._job_spec_path(request.run_key, session_id)
         status_path = self._status_path(request.run_key, session_id)
+        receipt_path = self._receipt_path(request.run_key, session_id)
         log_path = self._worker_log_path(request.run_key, session_id)
 
         job_spec = self._build_job_spec(
@@ -1693,8 +1966,9 @@ class DetachedC3RunnerAdapter:
             "run_key": request.run_key,
             "cohort_id": request.cohort_id,
             "request_kind": request.request_kind,
-            "status": "running",
+            "status": "starting",
             "c3_status": "starting",
+            "possibly_started": True,
             "pid": None,
             "pid_started_at": None,
             "worker_heartbeat_at": now_iso,
@@ -1706,7 +1980,7 @@ class DetachedC3RunnerAdapter:
         }
         atomic_write_json_0600(status_path, initial_status)
         atomic_write_json_0600(
-            self._receipt_path(request.run_key, session_id),
+            receipt_path,
             {
                 "schema_version": ADAPTER_RECEIPT_SCHEMA_VERSION,
                 "boot_backend": job_spec["boot_backend"],
@@ -1717,43 +1991,124 @@ class DetachedC3RunnerAdapter:
                 "cohort_id": request.cohort_id,
                 "request_kind": request.request_kind,
                 "request_sha256": request.request_sha256,
-                "status": "running",
+                "status": "starting",
                 "c3_status": "starting",
+                "possibly_started": True,
                 "updated_at": now_iso,
             },
         )
+        return PreparedC3Session(
+            session_id=session_id,
+            run_key=request.run_key,
+            session_dir=session_dir,
+            job_spec_path=job_spec_path,
+            status_path=status_path,
+            receipt_path=receipt_path,
+            log_path=log_path,
+            initial_status=initial_status,
+        )
+
+    def spawn_prepared_session(
+        self,
+        prepared: PreparedC3Session,
+        *,
+        on_pid_obtained: Callable[[int | None, str | None], None] | None = None,
+    ) -> RunnerSessionResult:
+        """Spawn detached worker for a prepared session, recording PID immediately upon obtaining it."""
+        from .poller import RunnerSessionResult
 
         try:
-            proc = self._spawn_worker_process(job_spec_path=job_spec_path, log_path=log_path)
-        except Exception as exc:
+            proc = self._spawn_worker_process(
+                job_spec_path=prepared.job_spec_path,
+                log_path=prepared.log_path,
+            )
+        except (OSError, ValueError, ConfirmedWorkerNotStartedError) as exc:
             safe_err = redact_sensitive_text(str(exc), bucket_names=self._bucket_names)
-            failed_status = dict(initial_status)
+            failed_status = dict(prepared.initial_status)
             failed_status["status"] = "failed"
             failed_status["c3_status"] = "spawn_failed"
+            failed_status["possibly_started"] = False
             failed_status["detail"] = f"detached_worker_spawn_failed:{type(exc).__name__}:{safe_err}"
             failed_status["updated_at"] = _utc_now_iso(self._now_fn)
-            atomic_write_json_0600(status_path, failed_status)
-            raise RuntimeError(failed_status["detail"]) from None
+            try:
+                atomic_write_json_0600(prepared.status_path, failed_status)
+            except OSError:
+                pass
+            raise ConfirmedWorkerNotStartedError(failed_status["detail"]) from None
+        except Exception as exc:
+            if getattr(exc, "confirmed_not_started", False) is True:
+                safe_err = redact_sensitive_text(str(exc), bucket_names=self._bucket_names)
+                failed_status = dict(prepared.initial_status)
+                failed_status["status"] = "failed"
+                failed_status["c3_status"] = "spawn_failed"
+                failed_status["possibly_started"] = False
+                failed_status["detail"] = f"detached_worker_spawn_failed:{type(exc).__name__}:{safe_err}"
+                failed_status["updated_at"] = _utc_now_iso(self._now_fn)
+                try:
+                    atomic_write_json_0600(prepared.status_path, failed_status)
+                except OSError:
+                    pass
+                raise ConfirmedWorkerNotStartedError(failed_status["detail"]) from None
+            # Uncertain spawn outcome: NEVER overwrite status.json to `failed`!
+            raise
 
+        # Record child PID IMMEDIATELY upon obtaining it, BEFORE any other file writes (SA Ruling #3).
         pid = getattr(proc, "pid", None)
         pid_int = int(pid) if pid is not None else None
+        if callable(on_pid_obtained):
+            on_pid_obtained(pid_int, None)
         pid_started_at = self._pid_start_time(pid_int) if pid_int is not None else None
+        if callable(on_pid_obtained):
+            on_pid_obtained(pid_int, pid_started_at)
+
+        # Best-effort lightweight pidfile so supervise/status can find PID even if status.json write fails.
+        if pid_int is not None and pid_int > 0:
+            pidfile_path = prepared.status_path.with_name("worker.pid")
+            try:
+                atomic_write_json_0600(
+                    pidfile_path,
+                    {
+                        "session_id": prepared.session_id,
+                        "pid": pid_int,
+                        "pid_started_at": pid_started_at,
+                        "updated_at": _utc_now_iso(self._now_fn),
+                    },
+                )
+            except OSError:
+                pass
+
         started_iso = _utc_now_iso(self._now_fn)
-        started_status = dict(initial_status)
+        started_status = dict(prepared.initial_status)
+        started_status["status"] = "running"
+        started_status["c3_status"] = "running"
+        started_status["possibly_started"] = True
         started_status["pid"] = pid_int
         started_status["pid_started_at"] = pid_started_at
         started_status["worker_heartbeat_at"] = started_iso
-        started_status["c3_status"] = "running"
         started_status["detail"] = "detached_c3_worker_started"
         started_status["updated_at"] = started_iso
-        atomic_write_json_0600(status_path, started_status)
+        atomic_write_json_0600(prepared.status_path, started_status)
 
         return RunnerSessionResult(
-            session_id=session_id,
+            session_id=prepared.session_id,
             status="running",
             detail="detached_c3_worker_started",
             cu_used=None,
         )
+
+    def start_session(
+        self,
+        request: ExternalRequest,
+        grant: AuthorizationGrant,
+        *,
+        stage_manifest_path: Path | None = None,
+    ) -> RunnerSessionResult:
+        prepared = self.prepare_session(
+            request,
+            grant,
+            stage_manifest_path=stage_manifest_path,
+        )
+        return self.spawn_prepared_session(prepared)
 
     def _read_status_file(self, status_path: Path) -> dict[str, Any] | None:
         try:
@@ -1768,7 +2123,27 @@ class DetachedC3RunnerAdapter:
             raise
         except Exception:
             return None
-        return data if isinstance(data, dict) else None
+        if not isinstance(data, dict):
+            return None
+        if data.get("pid") is None:
+            pidfile_path = status_path.with_name("worker.pid")
+            if pidfile_path.is_file():
+                try:
+                    pdoc = read_verified_private_json(
+                        pidfile_path,
+                        expected_mode=0o600,
+                        label="adapter_worker_pidfile",
+                    )
+                    if isinstance(pdoc, Mapping):
+                        wpid = pdoc.get("pid")
+                        if isinstance(wpid, int) and not isinstance(wpid, bool) and wpid > 0:
+                            data = dict(data)
+                            data["pid"] = wpid
+                            if pdoc.get("pid_started_at") and not data.get("pid_started_at"):
+                                data["pid_started_at"] = pdoc.get("pid_started_at")
+                except Exception:
+                    pass
+        return data
 
     def _try_spawn_reconnect_worker(
         self,

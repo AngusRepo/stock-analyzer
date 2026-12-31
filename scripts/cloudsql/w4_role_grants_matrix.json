@@ -97,9 +97,9 @@
     "paper_isolation_evidence": "All 20 packaged Python files in Dockerfile.execution-gateway inspected; only broker_execution_repository.py executes SQL (3 tables in execution schema). finlab_execution_adapter.py explicitly documents never writing paper-trade lifecycle rows; shadow/live services validate HMAC-signed packets without querying paper DB.",
     "paper_tables_accessed": []
   },
-  "inventory_sha256": "29c11d65b12992331ff0424a9fa0402976f7ad4d68775765fb53d19b4a1baaa6",
+  "inventory_sha256": "cfb130c8d816d716cf312a9ccb581ed4a682f0ee74f5a9ce69f0c08bdb7ebe6d",
   "inventory_source": "scripts/cloudsql/all_sql_inventory.json",
-  "inventory_statement_count": 3374,
+  "inventory_statement_count": 3376,
   "roles": {
     "sv_controller": {
       "allowed_schemas": [
@@ -951,7 +951,7 @@
             "sequence_columns": [
               "id"
             ],
-            "source_file_count": 1
+            "source_file_count": 2
           },
           "model_lifecycle_events": {
             "object_type": "table",
@@ -4866,7 +4866,7 @@
       "status": "active",
       "summary": {
         "identity_sequences": 243,
-        "mapped_inventory_statements": 1515,
+        "mapped_inventory_statements": 1516,
         "read_only_objects": 45,
         "schema_count": 8,
         "total_objects": 297,
@@ -6417,6 +6417,14 @@
             "sequence_columns": [],
             "source_file_count": 1
           },
+          "model_health_daily": {
+            "object_type": "table",
+            "privileges": [
+              "SELECT"
+            ],
+            "sequence_columns": [],
+            "source_file_count": 1
+          },
           "predictions": {
             "object_type": "table",
             "privileges": [
@@ -6786,10 +6794,10 @@
       "status": "active",
       "summary": {
         "identity_sequences": 0,
-        "mapped_inventory_statements": 74,
-        "read_only_objects": 56,
+        "mapped_inventory_statements": 75,
+        "read_only_objects": 57,
         "schema_count": 7,
-        "total_objects": 56,
+        "total_objects": 57,
         "write_tables": 0
       },
       "sv_compat_execute": true

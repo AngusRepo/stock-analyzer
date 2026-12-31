@@ -20,6 +20,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -198,11 +199,15 @@ def test_default_boot_backend_is_cli_and_default_gpu_type_is_a100_with_exact_leg
     fake_colab.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
     os.chmod(fake_colab, 0o700)
 
+    lock_file = tmp_path / "scripts" / "r33_colab" / "env" / "lock" / "modal_lock.txt"
+    lock_file.parent.mkdir(parents=True, exist_ok=True)
+    lock_file.write_text("# test lock\nnumpy==1.26.4\n", encoding="utf-8")
+    lock_sha = hashlib.sha256(lock_file.read_bytes()).hexdigest()
     cfg = C3AdapterConfig(
         runs_root=tmp_path / "runs",
         repo_root=tmp_path,
         lock_receipt_path=lock_receipt,
-        lock_sha256="a" * 64,
+        lock_sha256=lock_sha,
         shim_sha256="b" * 64,
         producer_source_sha="c" * 40,
         colab_bin=str(fake_colab),
@@ -252,7 +257,7 @@ def test_boot_backend_and_gpu_type_written_to_card_record_heartbeat_status_and_r
     )
     assert "**Boot Backend**: `public_api`" in body
     assert "**GPU 機型**: `A100`" in body
-    assert "45 分鐘" in body and "8 次" in body and "gpu_unavailable" in body
+    assert "40–50 分鐘" in body and "10 次" in body and "gpu_unavailable" in body
     assert "86400s" in body and "24h" in body
     assert CANARY_QUOTA_PROJECT not in body
 
@@ -453,8 +458,9 @@ def test_gpu_unavailable_after_8x45m_reported_without_falling_back_to_l4(tmp_pat
     assert captured_cfg["gpu_type"] == "A100"
     assert captured_cfg["public_api_max_runtime_s"] == 24 * 3600
     assert captured_cfg["boot_attempts_ledger"] == shared_ledger
-    assert captured_cfg["l4_wait_poll_interval_s"] == 45 * 60.0
-    assert captured_cfg["l4_wait_max_seconds"] == 8 * 45 * 60.0
+    assert captured_cfg["l4_wait_poll_interval_s"] == 40 * 60.0
+    assert captured_cfg["gpu_wait_max_attempts"] == 10
+    assert captured_cfg["l4_wait_max_seconds"] == 10 * 40 * 60.0
     assert captured_transport["obj"].use_public_api is True
     assert CANARY_QUOTA_PROJECT in captured_transport["obj"].extra_secrets_to_redact
 

@@ -418,6 +418,20 @@ def execute_job_spec(
         raw_max_rt = spec.get("public_api_max_runtime_s")
         max_runtime_s = int(raw_max_rt) if raw_max_rt is not None else None
         status_path = Path(spec["status_path"])
+        # SA Ruling #3: Worker immediately writes back its own PID to worker.pid upon startup
+        # so parent/supervise/status can discover the live worker even if parent was interrupted right after spawn.
+        try:
+            atomic_write_json_0600(
+                status_path.with_name("worker.pid"),
+                {
+                    "session_id": session_id,
+                    "pid": pid,
+                    "pid_started_at": pid_started_at,
+                    "updated_at": _utc_now_iso(),
+                },
+            )
+        except OSError:
+            pass
         receipt_path = (
             Path(spec["receipt_path"])
             if spec.get("receipt_path")
@@ -571,6 +585,10 @@ def execute_job_spec(
             candidate_cfg["public_api_watchdog_secrets_config_path"] = Path(str(secrets_config_raw))
         gpu_wait_interval_s = float(spec.get("gpu_wait_poll_interval_s") or DEFAULT_GPU_WAIT_POLL_INTERVAL_S)
         gpu_wait_max_attempts = max(1, int(spec.get("gpu_wait_max_attempts") or DEFAULT_GPU_WAIT_MAX_ATTEMPTS))
+        if "gpu_wait_max_attempts" not in extra_cfg:
+            candidate_cfg["gpu_wait_max_attempts"] = gpu_wait_max_attempts
+        if "gpu_wait_poll_interval_s" not in extra_cfg:
+            candidate_cfg["gpu_wait_poll_interval_s"] = gpu_wait_interval_s
         if "l4_wait_poll_interval_s" not in extra_cfg:
             candidate_cfg["l4_wait_poll_interval_s"] = gpu_wait_interval_s
         if "l4_wait_max_seconds" not in extra_cfg:
@@ -597,17 +615,37 @@ def execute_job_spec(
         config = _build_filtered_runner_config(runner_config_cls, candidate_cfg)
 
         # F1: Exact C3 contract — GcsHeartbeatWriter(bucket, *, now_fn=None, extra_secrets=()).
+        # Card #1042 E1: Allow shadow runs to disable or prefix-isolate worker GCS heartbeats.
         heartbeat_writer = None
-        if bucket_name and heartbeat_writer_cls is not None:
+        disable_gcs_heartbeat = bool(extra_cfg.get("disable_gcs_heartbeat", False))
+        heartbeat_prefix_raw = extra_cfg.get("heartbeat_prefix")
+        heartbeat_prefix = (
+            str(heartbeat_prefix_raw).strip().strip("/")
+            if heartbeat_prefix_raw is not None and str(heartbeat_prefix_raw).strip()
+            else None
+        )
+        if not disable_gcs_heartbeat and bucket_name and heartbeat_writer_cls is not None:
             if gcs_bucket_loader is not None:
                 gcs_bucket = gcs_bucket_loader(bucket_name)
             else:
                 from google.cloud import storage  # type: ignore[import-not-found]
 
                 gcs_bucket = storage.Client().bucket(bucket_name)
+            hb_kwargs: dict[str, Any] = {"extra_secrets": tuple(extra_redact)}
+            if heartbeat_prefix:
+                hb_sig = inspect.signature(heartbeat_writer_cls)
+                accepts_var_kw = any(
+                    param.kind == inspect.Parameter.VAR_KEYWORD
+                    for param in hb_sig.parameters.values()
+                )
+                if "path_prefix" not in hb_sig.parameters and not accepts_var_kw:
+                    raise RuntimeError(
+                        "shadow_heartbeat_path_prefix_unsupported:refusing_formal_heartbeat_fallback"
+                    )
+                hb_kwargs["path_prefix"] = heartbeat_prefix
             heartbeat_writer = heartbeat_writer_cls(
                 gcs_bucket,
-                extra_secrets=tuple(extra_redact),
+                **hb_kwargs,
             )
 
         # F1: Exact C3 contract — ColabTransport(colab_bin=..., extra_secrets_to_redact=...).

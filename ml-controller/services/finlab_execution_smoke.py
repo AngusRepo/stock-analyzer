@@ -8,13 +8,17 @@ For preview smoke it uses ``generate_orders`` + ``execute_orders`` with
 
 from __future__ import annotations
 
+import logging
 import os
-import traceback
 from pathlib import Path
 from typing import Any, Callable
 
+from services.broker_execution_contract import format_safe_exception_summary
+
 
 SCHEMA_VERSION = "finlab-execution-smoke-v1"
+SMOKE_FAILED_ERROR_CODE = "finlab_execution_smoke_failed"
+logger = logging.getLogger(__name__)
 REQUIRED_ENV = [
     "SHIOAJI_API_KEY",
     "SHIOAJI_CERT_PERSON_ID",
@@ -110,21 +114,17 @@ def _logout_account(account: Any) -> None:
 
 
 def _error_payload(
-    exc: BaseException,
     env_status: dict[str, Any],
     steps: list[dict[str, Any]],
-    values: dict[str, str],
 ) -> dict[str, Any]:
     return {
         "schema_version": SCHEMA_VERSION,
         "allowed_use": "read_only_smoke",
         "status": "error",
+        "error_code": SMOKE_FAILED_ERROR_CODE,
         "can_submit_real_order": False,
         "env_status": env_status,
         "steps": steps,
-        "error_type": exc.__class__.__name__,
-        "error": sanitize_finlab_execution_error(str(exc), values),
-        "trace_tail": sanitize_finlab_execution_error(traceback.format_exc(limit=2), values),
     }
 
 
@@ -163,6 +163,7 @@ def run_finlab_execution_smoke(
         }
 
     account: Any | None = None
+    smoke_diag: str | None = None
     try:
         if account_factory is None or order_executor_factory is None:
             loaded_account_factory, loaded_order_executor_factory = _load_finlab_factories()
@@ -229,8 +230,16 @@ def run_finlab_execution_smoke(
             "preview": preview,
         }
     except Exception as exc:
-        steps.append({"name": "smoke_exception", "status": "error", "error_type": exc.__class__.__name__})
-        return _error_payload(exc, env_status, steps, values)
+        smoke_diag = format_safe_exception_summary(exc)
     finally:
         if account is not None:
             _logout_account(account)
+
+    assert smoke_diag is not None
+    logger.error(
+        "[finlab-execution-smoke] smoke failed error_code=%s %s",
+        SMOKE_FAILED_ERROR_CODE,
+        smoke_diag,
+    )
+    steps.append({"name": "smoke_exception", "status": "error", "error_code": SMOKE_FAILED_ERROR_CODE})
+    return _error_payload(env_status, steps)

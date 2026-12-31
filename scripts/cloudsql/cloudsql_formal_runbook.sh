@@ -80,7 +80,7 @@ readonly MAINT_HOUR_UTC="4"
 readonly DENY_TIME="00:00:00"
 readonly SSL_MODE="ENCRYPTED_ONLY"
 readonly CONNECTOR_ENFORCEMENT="REQUIRED"
-readonly DB_FLAGS="log_min_duration_statement=1000,timezone=UTC"
+readonly DB_FLAGS="log_min_duration_statement=1000,timezone=UTC,log_error_verbosity=terse"
 DB_NAME="${CLOUDSQL_FORMAL_DB:-stockvision}"
 ADMIN_USER="${CLOUDSQL_FORMAL_ADMIN_USER:-postgres}"
 ADMIN_PASS_SECRET="${CLOUDSQL_FORMAL_ADMIN_PASS_SECRET:-stockvision-pg-formal-admin-pass}"
@@ -548,9 +548,41 @@ def _verify_roles(cur) -> list[str]:
             errs.append(f"{rname}: rolcreaterole=True")
         if int(conn_lim) != exp_lim:
             errs.append(f"{rname}: rolconnlimit={conn_lim} != {exp_lim}")
-        if set(rolcfg or []) != exp_cfg:
-            errs.append(f"{rname}: rolconfig={sorted(rolcfg or [])} != {sorted(exp_cfg)}")
+        actual_cfg = set(rolcfg or [])
+        allowed_cfgs = [exp_cfg]
+        if rname == "sv_controller":
+            # Stage 1 grants_stage1.sql:167 adds search_path=learning, sv_mirror to sv_controller.
+            allowed_cfgs.append(exp_cfg | {"search_path=learning, sv_mirror"})
+        if actual_cfg not in allowed_cfgs:
+            errs.append(f"{rname}: rolconfig={sorted(actual_cfg)} != {sorted(exp_cfg)}")
     return errs
+
+def _verify_controller_login_limits(cur) -> tuple[list[str], int]:
+    """Card #1053: verify CONNECTION LIMIT 20 on all LOGIN members of sv_controller (zero account names printed)."""
+    import os as _os
+
+    errs = []
+    cur.execute(
+        """
+        SELECT r.rolconnlimit
+          FROM pg_roles r
+         WHERE r.rolcanlogin = true
+           AND r.rolsuper = false
+           AND r.rolcreaterole = false
+           AND r.rolcreatedb = false
+           AND pg_has_role(r.oid, \x27sv_controller\x27, \x27MEMBER\x27)
+         ORDER BY r.oid
+        """
+    )
+    rows = cur.fetchall()
+    exp_limit = EXPECTED_ROLES["sv_controller"][0]
+    require_logins = _os.environ.get("REQUIRE_CONTROLLER_LOGINS", "0") == "1"
+    if require_logins and len(rows) == 0:
+        errs.append("controller_login_members=0 (expected >=1 LOGIN member of sv_controller)")
+    for idx, (conn_lim,) in enumerate(rows, 1):
+        if int(conn_lim) != exp_limit:
+            errs.append(f"controller_login_#{idx}: rolconnlimit={conn_lim} != {exp_limit}")
+    return errs, len(rows)
 
 try:
     if mode == "create-db":
@@ -608,6 +640,10 @@ try:
                 errors.extend(role_errs)
                 if not role_errs:
                     print("roles_readback=PASS (4/4 NOLOGIN, rolconnlimit & rolconfig exact)")
+                login_errs, login_count = _verify_controller_login_limits(dcur)
+                errors.extend(login_errs)
+                if not login_errs:
+                    print(f"controller_login_connlimit_readback=PASS (checked={login_count}, limit=20)")
 
     if errors:
         for e in errors:
@@ -949,6 +985,8 @@ if flags.get("log_min_duration_statement") != "1000":
     errors.append(f"flag log_min_duration_statement={flags.get('log_min_duration_statement')!r} != '1000'")
 if str(flags.get("timezone", "")).upper() != "UTC":
     errors.append(f"flag timezone={flags.get('timezone')!r} != 'UTC'")
+if str(flags.get("log_error_verbosity", "")).lower() != "terse":
+    errors.append(f"flag log_error_verbosity={flags.get('log_error_verbosity')!r} != 'terse'")
 
 # Redacted summary (zero IPs, zero project IDs)
 print(
@@ -958,7 +996,8 @@ print(
     f"retained_backups={retained_backups} pitr_days={pitr} backup_loc={bkp_loc} "
     f"maint=SAT@{maint.get('hour')}UTC deny_periods={len(denies)} deny_covered={deny_covered} "
     f"ssl={ip_cfg.get('sslMode')} authorizedNetworks={'[]' if len(auth_nets) == 0 else f'count={len(auth_nets)}'} "
-    f"connectorEnforcement={conn_enf or 'UNSET'} insights={insights.get('queryInsightsEnabled')}"
+    f"connectorEnforcement={conn_enf or 'UNSET'} insights={insights.get('queryInsightsEnabled')} "
+    f"log_error_verbosity={flags.get('log_error_verbosity') or 'UNSET'}"
 )
 if errors:
     for err in errors:

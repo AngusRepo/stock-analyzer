@@ -1529,7 +1529,33 @@ def test_lifecycle_propagates_producer_env_overrides_and_direct_r33_kwargs(monke
     monkeypatch.setattr(walk_forward_retrain, "_get_bucket", lambda: FakeBucket())
     monkeypatch.setattr(cloud_run_jobs_client, "CloudRunJobsClient", FakeJobClient)
 
-    # 1) Modal default omits external producer env vars (100% unchanged)
+    # 1) Card #1040: monthly cadence omitting producers is blocked (never silently defaults to modal);
+    # non-monthly cadence omitting producers still omits external producer env vars,
+    # and explicit monthly modal propagates "modal" so Cloud Run Job knows it was explicit.
+    with pytest.raises(wf.HTTPException) as exc_missing:
+        asyncio.run(wf.run_walk_forward_oof_lifecycle(wf.OofLifecycleRequest(
+            cadence="monthly",
+            model_profile_schema_version=R33_PROFILE,
+            end_date="2026-12-04",
+            dry_run=False,
+            promote=False,
+            dispatch_full_fit=True,
+        )))
+    assert exc_missing.value.status_code == 422
+    assert "monthly_oof_lifecycle_requires_explicit_producers" in str(exc_missing.value.detail)
+
+    res_weekly = asyncio.run(wf.run_walk_forward_oof_lifecycle(wf.OofLifecycleRequest(
+        cadence="weekly",
+        model_profile_schema_version=R33_PROFILE,
+        end_date="2026-12-04",
+        dry_run=False,
+        promote=False,
+        dispatch_full_fit=True,
+    )))
+    assert res_weekly["status"] == "spawned"
+    assert "OOF_MATERIALIZE_OOF_PRODUCER" not in captured_env[-1]
+    assert "OOF_MATERIALIZE_FULL_FIT_PRODUCER" not in captured_env[-1]
+
     res_modal = asyncio.run(wf.run_walk_forward_oof_lifecycle(wf.OofLifecycleRequest(
         cadence="monthly",
         model_profile_schema_version=R33_PROFILE,
@@ -1537,10 +1563,12 @@ def test_lifecycle_propagates_producer_env_overrides_and_direct_r33_kwargs(monke
         dry_run=False,
         promote=False,
         dispatch_full_fit=True,
+        oof_producer="modal",
+        full_fit_producer="modal",
     )))
     assert res_modal["status"] == "spawned"
-    assert "OOF_MATERIALIZE_OOF_PRODUCER" not in captured_env[-1]
-    assert "OOF_MATERIALIZE_FULL_FIT_PRODUCER" not in captured_env[-1]
+    assert captured_env[-1]["OOF_MATERIALIZE_OOF_PRODUCER"] == "modal"
+    assert captured_env[-1]["OOF_MATERIALIZE_FULL_FIT_PRODUCER"] == "modal"
 
     # 2) Colab mode propagates both producer env overrides
     res_colab = asyncio.run(wf.run_walk_forward_oof_lifecycle(wf.OofLifecycleRequest(

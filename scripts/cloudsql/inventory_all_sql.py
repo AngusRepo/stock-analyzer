@@ -693,6 +693,10 @@ _TS_FUNC_RE = re.compile(
 
 
 _TS_NON_FUNC_NAMES = frozenset({"if", "for", "while", "switch", "catch", "return", "new"})
+# Linear-time `.join('...')` / `.join("...")` matcher (disjoint `[^'\\]` vs `\\.` prevents ReDoS).
+_TS_JOIN_SEP_RE = re.compile(
+    r"\s*\.join\(\s*(?:'([^'\\]*(?:\\.[^'\\]*)*)'|\"([^\"\\]*(?:\\.[^\"\\]*)*)\")\s*\)"
+)
 
 
 def _ts_func_name(m: re.Match[str]) -> str | None:
@@ -979,9 +983,10 @@ def _extract_ts_sql_literals_uncached(txt: str, rel_path: str) -> list[tuple[str
         if len(parts) < 2:
             return None
         # Check for `.join(' ')` / `.join('\n')` OR `query(DB, [ ... ])` array-of-SQL-lines helper!
-        m_join = re.match(r"\s*\.join\(\s*(['\"])((?:\\.|[^'\"])*)\1\s*\)", txt[k : k + 32])
+        m_join = _TS_JOIN_SEP_RE.match(txt[k : k + 32])
         if m_join:
-            sep = "\n" if m_join.group(2) == "\\n" else m_join.group(2)
+            raw_sep = m_join.group(1) if m_join.group(1) is not None else m_join.group(2)
+            sep = "\n" if raw_sep == "\\n" else raw_sep
             joined = sep.join(parts)
             if not _looks_like_sql(joined):
                 return None

@@ -1576,6 +1576,7 @@ function health6(q) {
 const SEAL = '/v1/policy/seal'
 const LEDGER = '/v1/opb/ledger'
 const SERVING = '/v1/models/serving'
+const ROLLING_IC = '/v1/models/rolling-ic?days=60'
 const SIGNAL_BUCKETS = '/v1/models/signal-buckets'
 const GUARD = '/v1/serving-guard'
 const D1_OVERLOADED = '/v1/d1/overloaded'
@@ -1833,9 +1834,11 @@ function model6(q) {
   byTitle('證據累積（距 20 日門檻）').gridPos = gp(12, 22, 12, 4)
   const roster = rosterSelection6(q, 26)
   const bucketY = Math.max(...roster.map((panel) => panel.gridPos.y + panel.gridPos.h))
+  const buckets = signalBuckets6(q, bucketY)
+  const rollingIcY = Math.max(...buckets.map((panel) => panel.gridPos.y + panel.gridPos.h))
   const out = [ledger, seal, guard, sealDays, byTitle('OPB'), byTitle('模型'), armDays, serving, opbBars,
     byTitle('模型名冊'), byTitle('訓練與研究 Job（每天）'), byTitle('KV 設定漂移（7 天）'), byTitle('證據累積（距 20 日門檻）'),
-    ...roster, ...signalBuckets6(q, bucketY)]
+    ...roster, ...buckets, rollingIc6(q, rollingIcY)]
   assertNoUnplacedModelPanels(panels, out)
   return out
 }
@@ -2030,6 +2033,75 @@ function signalBuckets6(q, y) {
     },
   }
   return [counts, perf]
+}
+
+/** Board #219 (OBS-IC): per-model 20-day rolling Spearman IC timeseries (0 reference line, version switch markers,
+ * gaps kept disconnected via spanNulls:false, 「標籤累積中」 when fewer than 10 valid dates exist). */
+function rollingIc6(q, y) {
+  // Single Infinity query combining per-model rolling IC series and champion version-switch markers.
+  // Empty / <10 valid days emits one typed NO_ROWS sentinel row (same pattern as health6 耗時倍數, build.mjs:1545):
+  // Infinity turns an empty [] result into a fieldless frame that Grafana timeseries reports as "Data does not have a
+  // time field" instead of noValue; DROP_NO_ROWS removes the sentinel leaving a typed 0-row frame, so
+  // partitionByValues yields 0 frames and Grafana displays noValue (「標籤累積中」) centred.
+  const target = q(ROLLING_IC, {
+    root: `($has := $count(rows[rolling_ic_20d != null]) > 0;
+      $series := $has ? rows.{ 'time': ${DAY_TIME('date')}, 'model': model_name, 'ic': rolling_ic_20d } : [];
+      $switches := ($has and $count(version_switches) > 0) ? version_switches.{ 'time': ${DAY_TIME('date')}, 'model': '換版日', 'ic': 0 } : [];
+      $out := $append($series, $switches);
+      $count($out) > 0 ? $out : { 'time': ${DAY_TIME('today')}, 'model': '${NO_ROWS}', 'ic': null })`,
+    columns: [T('time', 'time'), S('model', 'model'), N('ic', 'ic')],
+    refId: 'A',
+  })
+  return {
+    type: 'timeseries',
+    title: '各模型 20 日滾動 IC',
+    description: '現役名冊各模型的 20 日滾動 Spearman IC（最近 20 個有值預測日的平均，不滿 10 個有值日不畫線）。'
+      + '虛線為 0 參考線；空值不連線；灰白點為換版日。這裡只看趨勢有沒有變差，月訓選模與品質評估仍在 App 模型池頁。',
+    gridPos: gp(0, y, 24, 9),
+    datasource: target.datasource,
+    targets: [target],
+    transformations: [
+      DROP_NO_ROWS('model'),
+      { id: 'partitionByValues', options: { fields: ['model'], keepFields: false, naming: { asLabels: true } } },
+    ],
+    options: {
+      legend: { showLegend: true, displayMode: 'table', placement: 'right', calcs: ['lastNotNull', 'mean'] },
+      tooltip: { mode: 'multi', sort: 'desc' },
+    },
+    fieldConfig: {
+      defaults: {
+        displayName: '${__field.labels.model}',
+        unit: 'none',
+        decimals: 3,
+        noValue: '標籤累積中',
+        color: { mode: 'palette-classic' },
+        thresholds: th([C.line, null], [C.line, 0]),
+        custom: {
+          drawStyle: 'line',
+          lineInterpolation: 'linear',
+          lineWidth: 2,
+          fillOpacity: 0,
+          showPoints: 'auto',
+          pointSize: 4,
+          spanNulls: false,
+          thresholdsStyle: { mode: 'dashed' },
+        },
+      },
+      overrides: [
+        {
+          matcher: { id: 'byName', options: '換版日' },
+          properties: [
+            { id: 'color', value: { mode: 'fixed', fixedColor: COOL.other } },
+            { id: 'custom.drawStyle', value: 'points' },
+            { id: 'custom.pointSize', value: 8 },
+            { id: 'custom.showPoints', value: 'always' },
+            { id: 'custom.lineWidth', value: 0 },
+            { id: 'custom.fillOpacity', value: 0 },
+          ],
+        },
+      ],
+    },
+  }
 }
 
 const V5 = { 'sv-today': today5, 'sv-health': health5, 'sv-resources': resources5, 'sv-model': model5 }

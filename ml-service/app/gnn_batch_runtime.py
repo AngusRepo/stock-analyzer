@@ -18,6 +18,12 @@ import numpy as np
 
 from .artifact_contract import ArtifactValidationError, verify_artifact_bytes
 from .gnn_graph_contract import GNN_GRAPH_SEMANTIC_VERSION, build_feature_sector_edge_index
+from .gnn_seed_ensemble import (
+    DEFAULT_GNN_N_SEEDS,
+    GNNSeedEnsembleError,
+    load_gnn_models_from_checkpoint_payload,
+    predict_gnn_models_scores,
+)
 from . import torch_safe_load
 
 logger = logging.getLogger(__name__)
@@ -45,6 +51,15 @@ class GraphSAGEArtifact:
     metadata: dict
     source_path: str
     version: str
+    models: tuple[Any, ...] = ()
+    seed_ensemble_report: dict[str, Any] | None = None
+
+    def resolved_models(self) -> tuple[Any, ...]:
+        if self.models:
+            return tuple(self.models)
+        if self.model is not None:
+            return (self.model,)
+        raise GNNSeedEnsembleError("gnn_artifact_has_no_models")
 
 
 def clear_graphsage_artifact_cache() -> None:
@@ -126,6 +141,40 @@ def _build_graphsage_ranker(config: dict):
     return GraphSAGERankModel()
 
 
+def load_graphsage_artifact_from_payload(
+    payload: dict[str, Any],
+    *,
+    metadata: dict[str, Any] | None = None,
+    source_path: str = "",
+    version: str = "",
+    expected_n_seeds: int = DEFAULT_GNN_N_SEEDS,
+) -> GraphSAGEArtifact:
+    """Canonical GraphSAGE checkpoint loader shared by serving and rehearsal worker.
+
+    Validates 3-seed artifacts strictly (exact count, seed metadata match, pairwise
+    distinct weights -> raises GNNSeedEnsembleError on any violation) while keeping
+    legacy single-seed checkpoints readable for rollback.
+    """
+    if not isinstance(payload, dict):
+        raise GNNSeedEnsembleError("GNN GraphSAGE artifact payload must be a dict")
+    embedded_meta = payload.get("metadata") if isinstance(payload.get("metadata"), dict) else {}
+    effective_meta = {**dict(embedded_meta), **dict(metadata or {})}
+    models, ensemble_report = load_gnn_models_from_checkpoint_payload(
+        payload,
+        metadata=metadata,
+        build_model=_build_graphsage_ranker,
+        expected_n_seeds=expected_n_seeds,
+    )
+    return GraphSAGEArtifact(
+        model=models[0],
+        models=models,
+        metadata=effective_meta,
+        source_path=source_path or str(effective_meta.get("artifact_path") or ""),
+        version=version or str(effective_meta.get("version") or ""),
+        seed_ensemble_report=ensemble_report,
+    )
+
+
 def load_graphsage_artifact(pool: dict | None = None) -> GraphSAGEArtifact:
     """Load the active GraphSAGE torch artifact from model_pool.json."""
 
@@ -199,28 +248,8 @@ def load_graphsage_artifact(pool: dict | None = None) -> GraphSAGEArtifact:
     }
     buf.seek(0)
     payload = torch_safe_load.load_torch_checkpoint_safe(buf, map_location="cpu")
-    if not isinstance(payload, dict):
-        raise RuntimeError("GNN GraphSAGE artifact payload must be a dict")
-
-    architecture = payload.get("architecture")
-    if not isinstance(architecture, dict):
-        architecture = metadata.get("architecture") if isinstance(metadata.get("architecture"), dict) else {}
-    if str(architecture.get("type") or metadata.get("model_type") or "").lower() not in {
-        "graphsage",
-        "graphsage_ranker",
-        "cross_stock_graphsage",
-    }:
-        raise RuntimeError("GNN artifact is not declared as GraphSAGE")
-
-    state_dict = payload.get("state_dict")
-    if not isinstance(state_dict, dict):
-        raise RuntimeError("GNN GraphSAGE artifact missing state_dict")
-
-    model = _build_graphsage_ranker(architecture)
-    model.load_state_dict(state_dict)
-    model.eval()
-    artifact = GraphSAGEArtifact(
-        model=model,
+    artifact = load_graphsage_artifact_from_payload(
+        payload,
         metadata=metadata,
         source_path=artifact_path,
         version=version,
@@ -724,9 +753,13 @@ def predict_graphsage_scores(
     )
     x = torch.tensor(standardized, dtype=torch.float32)
     edge_index = torch.tensor(edge_index_np, dtype=torch.long)
-    with torch.no_grad():
-        scores = artifact.model(x, edge_index).detach().cpu().numpy().reshape(-1)
+    models = artifact.resolved_models()
+    scores, _per_seed = predict_gnn_models_scores(models, x, edge_index, apply_sigmoid=False)
     scores = np.clip(scores, 0.0, 1.0)
+    ensemble_report = artifact.seed_ensemble_report or {
+        "mode": "multi_seed" if len(models) > 1 else "legacy_single_seed",
+        "n_seeds": len(models),
+    }
     return scores, {
         **graph_report,
         "artifact_path": artifact.source_path,
@@ -734,4 +767,6 @@ def predict_graphsage_scores(
         "runtime": "graphsage_batch_context",
         "edge_source": "same_date_feature_cosine_plus_sector",
         "graph_semantic_version": GNN_GRAPH_SEMANTIC_VERSION,
+        "n_seeds": len(models),
+        "seed_ensemble_mode": ensemble_report.get("mode"),
     }

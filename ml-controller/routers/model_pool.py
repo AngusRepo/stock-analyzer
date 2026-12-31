@@ -44,6 +44,7 @@ from services.model_ic_tracker import IC_TARGET_SEMANTIC_VERSION
 from services.model_pool_registry_view import list_workbench_artifacts
 from services.model_serving_resolver import load_d1_champion_pool
 from services.model_upgrade_research_track import build_research_benchmark_manifest
+from services.row_image_sql import mark_row_image_sql
 
 LEARNING_D1_CLIENT = client_for_domain(D1DataDomain.LEARNING)
 logger = logging.getLogger(__name__)
@@ -245,6 +246,116 @@ class ComputeWeeklyICRequest(BaseModel):
     min_dates: int = 10
     append_history: bool = True
     run_date: str | None = None
+    persist_daily_ic: bool = False
+
+
+# Card #219 (OBS-IC): idempotent daily per-model IC upsert into existing `model_health_daily`
+# (UNIQUE(date, model_name)). Wrapped with `mark_row_image_sql` so Cloud SQL dual-write captures
+# exact D1 `RETURNING` rows (including the authoritative autoincrement `id` and `created_at`, and
+# zero rows when `IS DISTINCT FROM` skips unchanged values), avoiding SQLite `last_insert_rowid()`
+# PK collisions on PG16 during ON CONFLICT DO UPDATE.
+_MODEL_HEALTH_DAILY_UPSERT_SQL = mark_row_image_sql(
+    (
+        "INSERT INTO model_health_daily (date, model_name, ic_mean) VALUES (?, ?, ?) "
+        "ON CONFLICT(date, model_name) DO UPDATE SET ic_mean = excluded.ic_mean "
+        "WHERE model_health_daily.ic_mean IS DISTINCT FROM excluded.ic_mean"
+    ),
+    op="insert",
+    table="model_health_daily",
+    pk=("id",),
+    columns=(
+        "date",
+        "model_name",
+        "accuracy_30d",
+        "accuracy_90d",
+        "profit_factor",
+        "expectancy",
+        "lifecycle_status",
+        "lifecycle_weight",
+        "ic_mean",
+        "drift_detected",
+        "created_at",
+    ),
+)
+
+
+# The Worker aborts the whole route after 160 s (postMarketChain runTask 180 s - 20 s reserve) and a failed
+# model-ic-rolling fails the post-verify chain, so this best-effort write is bounded: one attempt per batch with a short
+# timeout (the client's default budget waits ~155 s on an overloaded D1), and none started once the route has run
+# _DAILY_IC_PERSIST_START_BY_S. A missed night is refilled by the next one (35-day window).
+_DAILY_IC_PERSIST_TIMEOUT_S = 10.0
+_DAILY_IC_PERSIST_START_BY_S = 90.0
+
+
+def _persist_daily_ic_rows(per_model_ic: dict, started_at: float) -> dict:
+    """Persist per-(prediction_date, model_name) daily IC values via LEARNING_D1_CLIENT.
+
+    Never raises: a D1 error is logged as warning and returned as status='failed' so
+    /model_pool/compute_weekly_ic still returns HTTP 200 with all existing fields intact.
+    """
+    from services.model_ic_tracker import extract_daily_ic_rows
+
+    try:
+        rows, ambiguous = extract_daily_ic_rows(per_model_ic)
+        if ambiguous:
+            logger.warning(
+                "weekly IC daily_ic ambiguous_version count=%d sample=%s",
+                len(ambiguous),
+                ambiguous[:5],
+            )
+        if not rows:
+            return {
+                "status": "ok",
+                "rows": 0,
+                "error": None,
+                "ambiguous_version": len(ambiguous),
+            }
+        elapsed = time.monotonic() - started_at
+        if elapsed >= _DAILY_IC_PERSIST_START_BY_S:
+            logger.warning("weekly IC daily_ic persist not started: route elapsed_s=%.1f", elapsed)
+            return {
+                "status": "failed",
+                "rows": 0,
+                "error": "route_time_budget",
+                "ambiguous_version": len(ambiguous),
+            }
+        statements = [
+            (_MODEL_HEALTH_DAILY_UPSERT_SQL, [iso_date, model_name, ic_mean])
+            for iso_date, model_name, ic_mean in rows
+        ]
+        res = LEARNING_D1_CLIENT.batch_execute(
+            statements, timeout=_DAILY_IC_PERSIST_TIMEOUT_S, max_attempts=1)
+        changes = int(res.get("changes_total") or 0)
+        error_count = int(res.get("error_count") or 0)
+        if error_count > 0 or bool(res.get("partial_failure")):
+            err_msg = str(res.get("first_error") or f"batch_execute error_count={error_count}")[:200]
+            logger.warning(
+                "weekly IC daily_ic persist partial/error changes=%d error_count=%d error=%s",
+                changes,
+                error_count,
+                err_msg,
+            )
+            return {
+                "status": "failed",
+                "rows": changes,
+                "error": err_msg,
+                "ambiguous_version": len(ambiguous),
+            }
+        return {
+            "status": "ok",
+            "rows": changes,
+            "error": None,
+            "ambiguous_version": len(ambiguous),
+        }
+    except Exception as exc:  # noqa: BLE001 - persist failure must never fail /compute_weekly_ic
+        err_msg = f"{type(exc).__name__}: {str(exc)[:180]}"
+        logger.warning("weekly IC daily_ic persist failed: %s", err_msg)
+        return {
+            "status": "failed",
+            "rows": 0,
+            "error": err_msg,
+            "ambiguous_version": 0,
+        }
 
 
 def _load_registry_version_rows(pairs, *, timeout: float | None = None,
@@ -475,7 +586,12 @@ async def compute_weekly_ic(req: ComputeWeeklyICRequest):
             })
             if name in champion_identity_binding:
                 contract["champion_identity_binding"] = champion_identity_binding[name]
-    return {
+    daily_ic_persist: dict | None = None
+    if req.persist_daily_ic:
+        stage_started = time.time()
+        daily_ic_persist = await run_in_threadpool(lambda: _persist_daily_ic_rows(per_model_ic, budget_t0))
+        stage_s["daily_ic_persist"] = round(time.time() - stage_started, 1)
+    response = {
         "status": "ok",
         "source_of_truth": "model_artifact_registry/model_champion_pointers",
         "run_date": req.run_date,
@@ -491,6 +607,9 @@ async def compute_weekly_ic(req: ComputeWeeklyICRequest):
         "stage_s": stage_s,
         "elapsed_s": round(time.time() - t0, 1),
     }
+    if daily_ic_persist is not None:
+        response["daily_ic_persist"] = daily_ic_persist
+    return response
 
 
 # ---------------------------------------------------------------------------
@@ -1318,4 +1437,11 @@ MODEL_POOL_ACTIVE8_POINTER_ARTIFACT_ID_PG_SQL = """
 SELECT artifact_id
   FROM learning.active8_ensemble_pointer_v1
  WHERE singleton_id = 1
+""".strip()
+
+MODEL_POOL_DAILY_IC_UPSERT_PG_SQL = """
+INSERT INTO learning.model_health_daily AS t (date, model_name, ic_mean)
+VALUES ($1, $2, $3)
+ON CONFLICT (date, model_name) DO UPDATE SET ic_mean = EXCLUDED.ic_mean
+ WHERE t.ic_mean IS DISTINCT FROM EXCLUDED.ic_mean
 """.strip()

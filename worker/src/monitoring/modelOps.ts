@@ -6,6 +6,8 @@
  *   (dispatched by the latest activated plan's $.opb.schema_version: l4_opb_arm_replay_v1 for v2, l4_opb_arm_replay_v2 for v3).
  * - /v1/models/serving: per published model and trading day, whether the day's predictions were served, and which
  *   champion version served them (model_champion_history).
+ * - /v1/models/rolling-ic: per active model daily cross-sectional IC (model_health_daily) with 20-day rolling mean
+ *   (null below 10 valid days) and champion version switch dates.
  * - /v1/serving-guard: the T+5 serving-forward guard of the Fusion artifact (expected_return_forward_guard_state):
  *   degraded / recovery streaks against the 3-date thresholds of expected_return_serving_forward_guard.py. */
 import { publishedAlphaModelOrderProjected } from '../lib/alphaModelRoster'
@@ -224,17 +226,11 @@ const championWindowSql = (models: number) => `SELECT model_name, version, effec
 
 type Champion = { model_name: string; version: string; effective_at: string }
 
-export async function modelServingReport(env: MonitoringEnv, nowMs: number) {
-  const today = twDate(nowMs)
-  const since = addDays(today, -(SERVING_DAYS - 1))
-  const db = env.LEARNING_DB
+/** Loads model_champion_history for `models` covering `[since, ∞)` via indexed seeks and returns `versionOn(model, date)`. */
+async function loadChampionVersionLookup(db: D1Database, models: readonly string[], since: string) {
   // Window start as the UTC instant of `since` 00:00 TW, in model_champion_history's ISO shape.
   const sinceUtc = new Date(Date.parse(`${since}T00:00:00Z`) - TW_OFFSET_MS).toISOString().slice(0, 19)
-  const [models, days, prevTrading] = await Promise.all([
-    publishedAlphaModelOrderProjected(db), tradingDaysBetween(env, since, today), previousTradingDay(env, today)])
-  const pairs = days.flatMap((date) => models.map((model) => ({ date, model })))
-  const [served, before, inWindow] = await Promise.all([
-    pairs.length ? db.batch<{ served: number }>(pairs.map(({ date, model }) => db.prepare(SERVED_SQL).bind(date, model))) : [],
+  const [before, inWindow] = await Promise.all([
     models.length ? db.batch<Champion>(models.map((model) => db.prepare(CHAMPION_BEFORE_SQL).bind(model, sinceUtc))) : [],
     models.length ? db.prepare(championWindowSql(models.length)).bind(...models, sinceUtc).all<Champion>() : null,
   ])
@@ -245,6 +241,20 @@ export async function modelServingReport(env: MonitoringEnv, nowMs: number) {
     const end = Date.parse(`${addDays(date, 1)}T00:00:00Z`) - TW_OFFSET_MS
     return history.filter((row) => row.model_name === model && utcMs(row.effective_at) < end).at(-1)?.version ?? null
   }
+  return { history, versionOn }
+}
+
+export async function modelServingReport(env: MonitoringEnv, nowMs: number) {
+  const today = twDate(nowMs)
+  const since = addDays(today, -(SERVING_DAYS - 1))
+  const db = env.LEARNING_DB
+  const [models, days, prevTrading] = await Promise.all([
+    publishedAlphaModelOrderProjected(db), tradingDaysBetween(env, since, today), previousTradingDay(env, today)])
+  const pairs = days.flatMap((date) => models.map((model) => ({ date, model })))
+  const [served, { versionOn }] = await Promise.all([
+    pairs.length ? db.batch<{ served: number }>(pairs.map(({ date, model }) => db.prepare(SERVED_SQL).bind(date, model))) : [],
+    loadChampionVersionLookup(db, models, since),
+  ])
   // The last date whose predictions are due: the previous trading day once today trades and it is past 09:00, else the
   // trading day before that (a weekend or holiday waits for the next trading morning).
   const lastDue = (await isTradingDay(env, today)) && twMinutes(nowMs) >= PIPELINE_DONE_MINUTES
@@ -269,6 +279,137 @@ export async function modelServingReport(env: MonitoringEnv, nowMs: number) {
       missing_cells: rows.filter((row) => row.state === 'missing').length,
       latest_missing_models: latestDone ? rows.filter((row) => row.date === latestDone && row.state === 'missing').map((row) => row.model_name) : [],
     },
+    rows,
+  }
+}
+
+/* ---- /v1/models/rolling-ic (board#219 OBS-IC) ---- */
+
+export const ROLLING_IC_DEFAULT_DAYS = 60
+export const ROLLING_IC_MAX_DAYS = 90
+export const ROLLING_IC_WINDOW = 20
+export const ROLLING_IC_MIN_DAYS = 10
+// Uses idx_model_health_date (date DESC); sort in JS so SQLite needs 0 SCAN and 0 temp B-tree.
+export const ROLLING_IC_SQL = 'SELECT date, model_name, ic_mean FROM model_health_daily WHERE date >= ?'
+export const ROLLING_IC_PG_SQL = 'SELECT date, model_name, ic_mean FROM learning.model_health_daily WHERE date >= $1'
+
+type ModelHealthDailyRow = { date: string; model_name: string; ic_mean: number | null }
+
+export async function modelRollingIcReport(env: MonitoringEnv, nowMs: number, days = ROLLING_IC_DEFAULT_DAYS) {
+  const today = twDate(nowMs)
+  const since = addDays(today, -(days - 1))
+  const db = env.LEARNING_DB
+  const [models, healthRes, tradingDays] = await Promise.all([
+    publishedAlphaModelOrderProjected(db),
+    db.prepare(ROLLING_IC_SQL).bind(since).all<ModelHealthDailyRow>(),
+    tradingDaysBetween(env, since, today),
+  ])
+  const { versionOn } = await loadChampionVersionLookup(db, models, since)
+
+  const activeOrder = new Map(models.map((name, idx) => [name, idx]))
+  const byModelDate = new Map<string, Map<string, number | null>>()
+  const dateSet = new Set<string>(tradingDays)
+  for (const row of healthRes.results ?? []) {
+    if (!activeOrder.has(row.model_name)) continue
+    dateSet.add(row.date)
+    let modelDates = byModelDate.get(row.model_name)
+    if (!modelDates) {
+      modelDates = new Map<string, number | null>()
+      byModelDate.set(row.model_name, modelDates)
+    }
+    const raw = row.ic_mean
+    modelDates.set(row.date, raw != null && Number.isFinite(Number(raw)) ? Number(raw) : null)
+  }
+  const allDates = [...dateSet].sort()
+
+  const rows: Array<{
+    date: string
+    model_name: string
+    daily_ic: number | null
+    rolling_ic_20d: number | null
+    valid_days: number
+  }> = []
+  let modelsWithRollingIc = 0
+
+  for (const model of models) {
+    const modelDates = byModelDate.get(model)
+    const windowValues: number[] = []
+    let hasRolling = false
+    for (const date of allDates) {
+      // Emit an explicit null row on trading days where this model has no daily IC so Grafana spanNulls:false breaks the line.
+      const dailyIc = modelDates?.get(date) ?? null
+      if (dailyIc !== null) {
+        windowValues.push(dailyIc)
+        if (windowValues.length > ROLLING_IC_WINDOW) windowValues.shift()
+      }
+      const validDays = windowValues.length
+      const rollingIc = dailyIc !== null && validDays >= ROLLING_IC_MIN_DAYS
+        ? Math.round((windowValues.reduce((sum, v) => sum + v, 0) / validDays) * 1e6) / 1e6
+        : null
+      if (rollingIc !== null) hasRolling = true
+      rows.push({
+        date,
+        model_name: model,
+        daily_ic: dailyIc,
+        rolling_ic_20d: rollingIc,
+        valid_days: validDays,
+      })
+    }
+    if (hasRolling) modelsWithRollingIc += 1
+  }
+
+  rows.sort((a, b) => a.date.localeCompare(b.date) || (activeOrder.get(a.model_name) ?? 0) - (activeOrder.get(b.model_name) ?? 0))
+  let latestDataDate: string | null = null
+  for (let i = rows.length - 1; i >= 0; i -= 1) {
+    if (rows[i].daily_ic !== null) {
+      latestDataDate = rows[i].date
+      break
+    }
+  }
+
+  const versionSwitches: Array<{
+    date: string
+    models: string[]
+    versions: Record<string, { from: string; to: string }>
+  }> = []
+  for (let i = 0; i < tradingDays.length; i += 1) {
+    const date = tradingDays[i]
+    const prevDate = i > 0 ? tradingDays[i - 1] : addDays(since, -1)
+    const switchedModels: string[] = []
+    const versions: Record<string, { from: string; to: string }> = {}
+    for (const model of models) {
+      const current = versionOn(model, date)
+      const previous = versionOn(model, prevDate)
+      if (current && previous && current !== previous) {
+        switchedModels.push(model)
+        versions[model] = { from: previous, to: current }
+      }
+    }
+    if (switchedModels.length > 0) {
+      versionSwitches.push({ date, models: switchedModels, versions })
+    }
+  }
+
+  return {
+    today,
+    since,
+    days,
+    window_days: ROLLING_IC_WINDOW,
+    min_days: ROLLING_IC_MIN_DAYS,
+    models,
+    definitions: {
+      daily_ic: 'per-model cross-sectional Spearman rank IC on each prediction_date (model_health_daily.ic_mean); null on trading days without a value',
+      rolling_ic_20d: 'mean of the trailing 20 valid daily IC dates per model; null when fewer than 10 valid dates exist or on missing trading days',
+      version_switches: 'trading days on which an active model champion version changed (model_champion_history)',
+    },
+    summary: {
+      model_count: models.length,
+      models_with_rolling_ic: modelsWithRollingIc,
+      row_count: rows.length,
+      latest_date: latestDataDate,
+      switch_count: versionSwitches.length,
+    },
+    version_switches: versionSwitches,
     rows,
   }
 }

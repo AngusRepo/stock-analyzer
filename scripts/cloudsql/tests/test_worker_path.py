@@ -727,6 +727,8 @@ class _FakePgCursor:
             self._next_row = (1,)
         elif s == "SET ROLE sv_controller":
             self._conn.current_role = "sv_controller"
+        elif "set_config(" in s and params and len(params) == 3:
+            self._next_row = (params[0], params[1], params[2])
         elif s == "SELECT current_user, 1":
             self._next_row = (self._conn.current_role, 1)
         elif s == "SELECT 1":

@@ -67,8 +67,11 @@ def _sha(raw):
 
 def _split(model):
     if model in ("LightGBM", "ExtraTrees", "TabM", "GNN"):
-        return {"window_id": 0, "train_range": ["2026-04-01", "2026-07-07"], "test_range": ["2026-07-08", "2026-07-22"],
+        base = {"window_id": 0, "train_range": ["2026-04-01", "2026-07-07"], "test_range": ["2026-07-08", "2026-07-22"],
                 "method": "walk_forward_explicit_label_purged", "train_label_known_max": "2026-07-07"}
+        if model == "GNN":
+            base["n_seeds"] = 3
+        return base
     split = {"method": "outer_train_fixed_dense_test_purged_rank_ic", "train_start": "2026-04-01",
              "train_end": "2026-07-07", "test_start": "2026-07-08", "test_end": "2026-07-22",
              "purge_horizon": 5, "refit_inside_test": False}
@@ -168,6 +171,8 @@ def test_missing_timexer_artifact_reruns_the_window(monkeypatch):
     ("TimeXer", {"training_label_known_max": "2026-07-08"}),  # not strictly before test_start
     ("LightGBM", {"train_label_known_max": None}),
     ("GNN", {"method": "date_ratio_split"}),
+    ("GNN", {"n_seeds": None}),
+    ("GNN", {"n_seeds": 1}),
 ])
 def test_attestation_gap_in_any_family_reruns_the_whole_window(monkeypatch, model, patch):
     split = {k: v for k, v in {**_split(model), **patch}.items() if v is not None}

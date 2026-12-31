@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import threading
-import traceback
 from datetime import datetime, timezone
 from typing import Any, Callable, Mapping
 
 from services.broker_execution_contract import (
     NON_RETRYABLE_LEG_STATES,
+    format_safe_exception_summary,
     limit_price,
     order_legs,
     parse_time,
@@ -23,29 +24,13 @@ from services.finlab_sinopac_l5_market_data import l5_market_data_env_status
 
 
 SCHEMA_VERSION = "finlab-live-submit-service-v2"
-SENSITIVE_ENV_KEYS = [
-    "SHIOAJI_API_KEY",
-    "SHIOAJI_SECRET_KEY",
-    "SHIOAJI_API_SECRET",
-    "SHIOAJI_CERT_PERSON_ID",
-    "SHIOAJI_CERT_PASSWORD",
-    "SHIOAJI_ACCOUNT_ID",
-    "LIVE_EXECUTION_HMAC_SECRET",
-]
+SUBMIT_OUTCOME_UNKNOWN_ERROR_CODE = "broker_submit_outcome_unknown"
+logger = logging.getLogger(__name__)
 _SUBMIT_LOCK = threading.RLock()
 
 
 def _truthy(value: str | None) -> bool:
     return str(value or "").strip().lower() in {"1", "true", "yes", "enabled", "on"}
-
-
-def _sanitize(text: str, env: Mapping[str, str]) -> str:
-    sanitized = text
-    for key in SENSITIVE_ENV_KEYS:
-        value = env.get(key)
-        if value and len(value) >= 3:
-            sanitized = sanitized.replace(value, "***")
-    return sanitized
 
 
 def _blocked(
@@ -125,6 +110,8 @@ def run_finlab_live_submit(
         return _blocked(packet, intent_error, env_status=env_status)
 
     repo = repository or D1BrokerExecutionRepository()
+    control_plane_error_type: str | None = None
+    control_plane_diag: str | None = None
     try:
         existing = repo.find_intent(str(packet.get("idempotency_key") or ""))
         trade_date = str(packet.get("trade_date") or packet_intent.get("tradeDate") or "")
@@ -134,7 +121,14 @@ def run_finlab_live_submit(
             daily_count = max(0, daily_count - 1)
         risk_config = (risk_loader or _default_risk_loader)()
     except Exception as exc:
-        return _blocked(packet, f"execution_control_plane_unavailable:{exc.__class__.__name__}", env_status=env_status)
+        control_plane_error_type = exc.__class__.__name__
+        control_plane_diag = format_safe_exception_summary(exc)
+    if control_plane_error_type is not None:
+        logger.warning(
+            "[live-submit] pre-submit failure stage=control_plane %s",
+            control_plane_diag,
+        )
+        return _blocked(packet, f"execution_control_plane_unavailable:{control_plane_error_type}", env_status=env_status)
 
     packet_errors = validate_execution_packet(
         packet,
@@ -155,6 +149,8 @@ def run_finlab_live_submit(
     exchange = str(broker_truth.get("exchange") or "")
     submitted: list[dict[str, Any]] = []
 
+    pre_submit_error_type: str | None = None
+    pre_submit_diag: str | None = None
     try:
         hub_revalidation = (
             snapshot_revalidator(packet)
@@ -175,13 +171,29 @@ def run_finlab_live_submit(
         if broker_errors:
             return _blocked(packet, broker_errors, env_status=env_status)
     except Exception as exc:
-        return _blocked(packet, f"pre_submit_revalidation_failed:{exc.__class__.__name__}", env_status=env_status)
+        pre_submit_error_type = exc.__class__.__name__
+        pre_submit_diag = format_safe_exception_summary(exc)
+    if pre_submit_error_type is not None:
+        logger.warning(
+            "[live-submit] pre-submit failure stage=revalidation %s",
+            pre_submit_diag,
+        )
+        return _blocked(packet, f"pre_submit_revalidation_failed:{pre_submit_error_type}", env_status=env_status)
 
     with _SUBMIT_LOCK:
+        reservation_error_type: str | None = None
+        reservation_diag: str | None = None
         try:
             reservation = repo.reserve_intent(packet)
         except Exception as exc:
-            return _blocked(packet, f"execution_reservation_failed:{exc.__class__.__name__}", env_status=env_status)
+            reservation_error_type = exc.__class__.__name__
+            reservation_diag = format_safe_exception_summary(exc)
+        if reservation_error_type is not None:
+            logger.warning(
+                "[live-submit] pre-submit failure stage=reservation %s",
+                reservation_diag,
+            )
+            return _blocked(packet, f"execution_reservation_failed:{reservation_error_type}", env_status=env_status)
         if reservation.get("status") == "conflict":
             return _blocked(packet, "execution_idempotency_conflict", env_status=env_status)
 
@@ -220,6 +232,7 @@ def run_finlab_live_submit(
                 leg_errors = ["execution_packet_expired_before_leg"]
             else:
                 leg_packet = {**packet, "intent": {**packet_intent, "orderLegs": [leg]}}
+                leg_reval_diag: str | None = None
                 try:
                     leg_check = (
                         snapshot_revalidator(leg_packet)
@@ -229,6 +242,14 @@ def run_finlab_live_submit(
                     leg_errors = list(leg_check.get("errors") or [])
                 except Exception as exc:
                     leg_errors = [f"leg_market_data_revalidation_failed:{exc.__class__.__name__}"]
+                    leg_reval_diag = format_safe_exception_summary(exc)
+                if leg_reval_diag is not None:
+                    logger.warning(
+                        "[live-submit] pre-submit failure stage=leg_revalidation intent_id=%s leg_key=%s %s",
+                        intent_id,
+                        leg_key,
+                        leg_reval_diag,
+                    )
             if leg_errors:
                 reason = ",".join(sorted(set(leg_errors)))
                 repo.mark_submit_rejected(
@@ -251,6 +272,8 @@ def run_finlab_live_submit(
                 }
             quantity = int(leg.get("finlabQuantity") or leg.get("finlab_quantity") or 0)
             odd_lot = bool(leg.get("oddLot") if "oddLot" in leg else leg.get("odd_lot"))
+            rejected_reason: str | None = None
+            unknown_diag: str | None = None
             try:
                 order_id = execution_gateway.submit_leg(
                     symbol=symbol,
@@ -283,9 +306,14 @@ def run_finlab_live_submit(
                     }
                 )
             except BrokerOrderRejected as exc:
+                rejected_reason = str(exc)
+            except Exception as exc:
+                unknown_diag = format_safe_exception_summary(exc)
+
+            if rejected_reason is not None:
                 repo.mark_submit_rejected(
                     str(claimed.get("leg_id") or ""),
-                    str(exc),
+                    rejected_reason,
                     {"intent_id": intent_id, "leg_key": leg_key},
                 )
                 return {
@@ -301,17 +329,25 @@ def run_finlab_live_submit(
                     "live_submit_enabled": True,
                     "env_status": env_status,
                 }
-            except Exception as exc:
-                error = _sanitize(f"{exc.__class__.__name__}:{exc}", values)
+
+            if unknown_diag is not None:
+                logger.error(
+                    "[live-submit] broker submit outcome unknown intent_id=%s leg_key=%s error_code=%s %s",
+                    intent_id,
+                    leg_key,
+                    SUBMIT_OUTCOME_UNKNOWN_ERROR_CODE,
+                    unknown_diag,
+                )
                 repo.mark_submit_unknown(
                     str(claimed.get("leg_id") or ""),
-                    error,
+                    SUBMIT_OUTCOME_UNKNOWN_ERROR_CODE,
                     {"intent_id": intent_id, "leg_key": leg_key},
                 )
                 return {
                     "schema_version": SCHEMA_VERSION,
                     "status": "unknown",
                     "reason": "broker_submit_outcome_unknown_reconciliation_required",
+                    "error_code": SUBMIT_OUTCOME_UNKNOWN_ERROR_CODE,
                     "symbol": symbol,
                     "side": side,
                     "intent_id": intent_id,
@@ -320,9 +356,6 @@ def run_finlab_live_submit(
                     "can_submit_real_order": True,
                     "live_submit_enabled": True,
                     "env_status": env_status,
-                    "error_type": exc.__class__.__name__,
-                    "error": error,
-                    "trace_tail": _sanitize(traceback.format_exc(limit=2), values),
                 }
 
         return {

@@ -209,6 +209,7 @@ export async function runModelIcRollingRefresh(env: Bindings, runDate?: string, 
       min_samples: 50,
       min_dates: 10,
       append_history: false,
+      persist_daily_ic: true,
       run_date: runDate || undefined,
     },
     timeoutMs: modelIcFetchTimeoutMs(budget.deadlineAt),
@@ -391,9 +392,16 @@ export function summarizeRollingIc(icData: any, runDate?: string, maturity: Roll
       .map(([version, track]: [string, any]) =>
         `${summaryToken(name)}@${summaryToken(version)}=${fixed(track.ic, 4)}(${count(track.n_dates)}d)`)
   }) : []
+  const persist = icData?.daily_ic_persist
+  const dailyIcSuffix = persist && typeof persist === 'object'
+    ? (persist.status === 'ok' && Number.isSafeInteger(persist.rows)
+      ? ` daily_ic=${persist.rows}`
+      : persist.status === 'skipped' ? '' : ' daily_ic=not_saved')
+    : ''
   const head = `rolling_ic owner=D1Registry run_date=${/^\d{4}-\d{2}-\d{2}$/.test(runDate ?? '') ? runDate : 'latest'}`
     + ` n_rows=${count(icData?.n_rows_total)} computed=${computed.length}/${serving.length}${attention} ic_state=${state}`
     + (notServing ? ` not_serving=${notServing}` : '')
+    + dailyIcSuffix
   const summary = `${head} root_causes=${causeSummary} | ${computedSummary}`
     + (prior.length ? ` | prior_version_ic ${cappedList(prior, PRIOR_VERSION_IC_MAX, ' ')}` : '')
     + (uncomputed.length ? ` | uncomputed ${cappedList(uncomputed, MODEL_LIST_MAX, ' ')}` : '')

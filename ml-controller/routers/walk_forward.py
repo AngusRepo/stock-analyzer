@@ -2534,6 +2534,29 @@ async def materialize_walk_forward_oof(req: OofMaterializeRequest):
         from services.l4_oof_lifecycle import materialize_native_base
         from services.walk_forward_retrain import _get_bucket
         native_bucket = await asyncio.to_thread(_get_bucket)
+        if str(req.lifecycle_cadence or "").strip().lower() == "monthly":
+            try:
+                native_dispatch = (
+                    await asyncio.to_thread(load_cohort_dispatch, native_bucket, req.cohort_id)
+                    if native_bucket is not None
+                    else None
+                )
+                _n_oof, _n_ff, _n_p_oof, _n_p_ff = resolve_persisted_producers(
+                    native_dispatch,
+                    req_oof_producer="modal",
+                    req_full_fit_producer=req_ff_producer,
+                    oof_producer_explicit=False,
+                    full_fit_producer_explicit="full_fit_producer" in req.model_fields_set,
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            _require_explicit_or_persisted_monthly_producers(
+                cadence=req.lifecycle_cadence,
+                oof_producer_explicit=True,
+                full_fit_producer_explicit="full_fit_producer" in req.model_fields_set,
+                persisted_oof_producer=None,
+                persisted_full_fit_producer=_n_p_ff,
+            )
         return await materialize_native_base(manifest_path=req.manifest_path or f'walk_forward/oof_cohorts/{req.cohort_id}/manifest.json',
             cohort_id=req.cohort_id,as_of=req.knowledge_cutoff_date,cadence=req.lifecycle_cadence,dry_run=req.dry_run,
             dispatch_full_fit=req.dispatch_full_fit,poll_only=req.full_fit_poll_only,bucket=native_bucket,client=LEARNING_D1_CLIENT,model_family=refresh_family(native_config))
@@ -2587,6 +2610,13 @@ async def materialize_walk_forward_oof(req: OofMaterializeRequest):
         )
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    _require_explicit_or_persisted_monthly_producers(
+        cadence=req.lifecycle_cadence,
+        oof_producer_explicit=True,
+        full_fit_producer_explicit="full_fit_producer" in req.model_fields_set,
+        persisted_oof_producer=None,
+        persisted_full_fit_producer=_mat_p_ff,
+    )
     if effective_full_fit_producer != "modal" and str(req.lifecycle_cadence or "").strip().lower() != "monthly":
         raise HTTPException(
             status_code=422,
@@ -3304,6 +3334,34 @@ class OofLifecycleRequest(BaseModel):
     full_fit_producer: Literal["modal", "colab"] = "modal"
     # Card #996 §4: GPU the Colab full-fit must run on. Persisted in dispatch.json for continuations.
     full_fit_gpu_type: Literal["A100", "L4"] | None = None
+
+
+def _require_explicit_or_persisted_monthly_producers(
+    *,
+    cadence: str,
+    oof_producer_explicit: bool,
+    full_fit_producer_explicit: bool,
+    persisted_oof_producer: str | None,
+    persisted_full_fit_producer: str | None,
+) -> None:
+    """Card #1040: Fail closed when `cadence == 'monthly'` omits `oof_producer`/`full_fit_producer`
+    and has no persisted values in `dispatch.json` (never silently defaults to `'modal'`)."""
+    if str(cadence or "").strip().lower() != "monthly":
+        return
+    missing: list[str] = []
+    if not oof_producer_explicit and persisted_oof_producer is None:
+        missing.append("oof_producer")
+    if not full_fit_producer_explicit and persisted_full_fit_producer is None:
+        missing.append("full_fit_producer")
+    if missing:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"monthly_oof_lifecycle_requires_explicit_producers:missing={','.join(missing)}"
+                ":monthly cadence must specify oof_producer and full_fit_producer explicitly "
+                "(or continue a batch with persisted dispatch.json values; never defaults to modal)"
+            ),
+        )
 
 
 # KD-03: normal load is ~6 indexed D1 reads per window (seconds); this only caps a hung D1.
@@ -4817,6 +4875,13 @@ async def run_walk_forward_oof_lifecycle(req: OofLifecycleRequest):
                         "training_dispatched": False,
                         "promotion_attempted": False,
                     }
+                _require_explicit_or_persisted_monthly_producers(
+                    cadence=cadence,
+                    oof_producer_explicit=oof_producer_explicit,
+                    full_fit_producer_explicit=full_fit_producer_explicit,
+                    persisted_oof_producer=persisted_oof_producer,
+                    persisted_full_fit_producer=persisted_full_fit_producer,
+                )
                 plan = WalkForwardRequest(
                     model_profile_schema_version=req.model_profile_schema_version,
                     models=list(r33_active_models) if r33_active_models is not None else None,
@@ -4963,6 +5028,13 @@ async def run_walk_forward_oof_lifecycle(req: OofLifecycleRequest):
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         _reconcile_dispatch_producers(selected_dispatch)
+    _require_explicit_or_persisted_monthly_producers(
+        cadence=cadence,
+        oof_producer_explicit=oof_producer_explicit,
+        full_fit_producer_explicit=full_fit_producer_explicit,
+        persisted_oof_producer=persisted_oof_producer,
+        persisted_full_fit_producer=persisted_full_fit_producer,
+    )
     try:
         validate_external_producer_scope(
             oof_producer=oof_producer,
@@ -5285,6 +5357,13 @@ def _resolve_and_dispatch_oof_lifecycle_sync(
                 )
             except ValueError as exc:
                 raise HTTPException(status_code=409, detail=str(exc)) from exc
+        _require_explicit_or_persisted_monthly_producers(
+            cadence=cadence,
+            oof_producer_explicit="oof_producer" in req.model_fields_set,
+            full_fit_producer_explicit="full_fit_producer" in req.model_fields_set,
+            persisted_oof_producer=pre_p_oof,
+            persisted_full_fit_producer=pre_p_ff,
+        )
         if "oof_producer" in req.model_fields_set or pre_p_oof is not None or pre_oof != "modal":
             env_overrides["OOF_MATERIALIZE_OOF_PRODUCER"] = pre_oof
         if "full_fit_producer" in req.model_fields_set or pre_p_ff is not None or pre_ff != "modal":

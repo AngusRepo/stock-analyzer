@@ -2085,6 +2085,39 @@ def artifact_promotion_blockers(row: dict[str, Any], *, champion_version: str | 
         if reason:
             add("master_artifact_contract_invalid", "MASTER 28ch x T20 contract is unattested",
                 f"Register the metadata the MASTER trainer wrote ({reason}); never relabel another artifact.")
+    if contract_required and model_name == "GNN":
+        from services.active8_release_model_profiles import (
+            GNN_ARTIFACT_SCHEMA_V1,
+            R33_PROFILE,
+            SUPPORTED_MODEL_PROFILE_SCHEMAS,
+            gnn_metadata_blocker,
+            is_legacy_r33_gnn_attestation,
+        )
+        gnn_attestation = _nested_dict(metadata.get("model_training_config_attestation"))
+        gnn_attestation_schema = gnn_attestation.get("model_profile_schema_version")
+        pre_r33_schemas = set(SUPPORTED_MODEL_PROFILE_SCHEMAS) - {R33_PROFILE}
+        has_seed_fields = (
+            metadata.get("n_seeds") is not None
+            or metadata.get("seeds") is not None
+            or metadata.get("seed_ensemble") is not None
+        )
+        is_legacy_single_seed_gnn = (
+            metadata.get("artifact_schema") in (None, "", GNN_ARTIFACT_SCHEMA_V1)
+            and not has_seed_fields
+            and (
+                str(row.get("candidate_type") or "") != "oof_full_fit_release"
+                or gnn_attestation_schema in pre_r33_schemas
+                or (release_config_attested and is_legacy_r33_gnn_attestation(gnn_attestation))
+            )
+        )
+        if not is_legacy_single_seed_gnn:
+            reason = gnn_metadata_blocker(metadata)
+            if reason:
+                add(
+                    "gnn_artifact_contract_invalid",
+                    "GNN 3-seed ensemble contract is unattested",
+                    f"Register the 3-seed metadata the GNN trainer wrote ({reason}); never relabel another artifact.",
+                )
     if contract_required and model_name == "TimeXer":
         from services.timexer_contract import metadata_contract
         try:

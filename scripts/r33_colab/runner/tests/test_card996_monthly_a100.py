@@ -441,7 +441,7 @@ def test_cu_rate_table_by_gpu_type_and_150_cap_preserved() -> None:
 
     assert compute_wall_cu(3600.0, gpu_type="A100") == pytest.approx(11.77)
     assert compute_wall_cu(3600.0, gpu_type="L4") == pytest.approx(2.73)
-    assert resolve_stage_cu_cap("monthly_oof") == pytest.approx(150.0)
+    assert resolve_stage_cu_cap("monthly_oof") == pytest.approx(600.0)
 
     # DualCuMeter uses A100 rate (11.77 CU/h) vs L4 rate (2.73 CU/h) against 150 CU cap
     snap0 = ColabUsageSnapshot(remaining_cu=2500.0, active_assignments=1)
@@ -462,8 +462,8 @@ def test_cu_rate_table_by_gpu_type_and_150_cap_preserved() -> None:
 
 
 def test_a100_wait_45m_x8_emits_gpu_unavailable_and_legacy_compat() -> None:
-    assert GPU_WAIT_POLL_INTERVAL_S == 45 * 60
-    assert GPU_WAIT_MAX_ATTEMPTS == 8
+    assert GPU_WAIT_POLL_INTERVAL_S == 40 * 60
+    assert GPU_WAIT_MAX_ATTEMPTS == 10
     assert STAGE_WAITING_GPU_CAPACITY == "waiting_gpu_capacity"
     assert STATUS_GPU_UNAVAILABLE == "gpu_unavailable"
 
@@ -507,9 +507,10 @@ def test_a100_capacity_wait_45m_x8_terminates_gpu_unavailable(tmp_path: Path) ->
     assert res.status == "gpu_unavailable"
     assert res.gpu_type == "A100"
     assert res.actual_gpu_type is None
-    assert len(transport.new_calls) == 8
+    assert len(transport.new_calls) == 10
     assert all(c["gpu_type"] == "A100" for c in transport.new_calls)  # NEVER falls back to L4!
-    assert clock.sleeps == [2700.0] * 7
+    assert len(clock.sleeps) == 9
+    assert all(2400.0 <= s <= 3000.0 for s in clock.sleeps)
     assert grant.consumed is False
     assert any(a.code == "gpu_unavailable" for a in res.alerts)
     assert any(h.get("stage") == "waiting_gpu_capacity" for h in heartbeats)

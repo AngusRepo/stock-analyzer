@@ -62,6 +62,10 @@ def r33_attestation_failure(artifact_metadata: dict[str, Any], *, model_name: st
     if model_name in SEQUENCE_MODELS and (split.get("nf_require_complete_horizon") is not True
                                           or not isinstance(split.get("evaluation_row_accounting"), dict)):
         return "nf_require_complete_horizon"
+    if model_name == "GNN":
+        n_seeds = split.get("n_seeds")
+        if isinstance(n_seeds, bool) or n_seeds != 3:
+            return "gnn_n_seeds"
     return None
 
 

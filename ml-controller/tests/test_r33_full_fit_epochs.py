@@ -311,9 +311,14 @@ def test_resolve_rejects_alias_sha_mode_missing_metadata_and_propagates_transpor
 
 
 def test_non_nn_roster_contract_checksum_and_payload_hashes_are_byte_identical():
-    # Exact pre-change baseline SHA-256 captured on HEAD 16ad8bb7a before #892 edits.
-    EXPECTED_CONTRACT_CHECKSUM = "ad64cf1deb280e81dfd3bea1693f90b3b9aa0fcb62b9982f08c62709daec794f"
-    EXPECTED_CONTRACT_BYTES_SHA = "a564318d9541ee3c8aa5351a93da27286efe6ab82569b35c9a55421577c9a080"
+    # Pre-#1050 baseline hashes (16ad8bb7a, before GNN n_seeds=3 was added by Card #1050).
+    PRE_1050_CONTRACT_CHECKSUM = "ad64cf1deb280e81dfd3bea1693f90b3b9aa0fcb62b9982f08c62709daec794f"
+    PRE_1050_CONTRACT_BYTES_SHA = "a564318d9541ee3c8aa5351a93da27286efe6ab82569b35c9a55421577c9a080"
+    PRE_1050_GNN_PAYLOAD_HASH = "4f0fb7765e2423b4cafb29d44a2704108e6354be1704a79aa4db3cbefd200a7d"
+    # Post-#1050 hashes: ONLY contract checksum/bytes and GNN payload hash change (n_seeds=3);
+    # ALL other 19 model payload hashes remain byte-identical!
+    EXPECTED_CONTRACT_CHECKSUM = "f63ea77d6553ca5c4af1cd7941199da538b4a20bb1a3f30b6f6792fb0bbfd78d"
+    EXPECTED_CONTRACT_BYTES_SHA = "1ba3c7f09705573494e35111679cf89db3f071a84fcd7a527af2095376746b98"
     EXPECTED_PAYLOAD_HASHES = {
         "ALSTM": "7aa5e4cd5fbcf6c0a7b7bee602e9a471004dce64ec18baeab81ed31a34841455",
         "ExtraTrees": "1be60ac0b008c14784746c92bdee9fe134c3e43b827123a0820a2bc65f8e9cda",
@@ -323,7 +328,7 @@ def test_non_nn_roster_contract_checksum_and_payload_hashes_are_byte_identical()
         "ExtraTrees_MKT18": "f7c409bee3b58d64a27402288775303fec98ab40b2b2c9d0f885adbe2e4e1642",
         "ExtraTrees_MKT18O": "078a923cbde5a490e3dbf57d1a1f1c275ef1904be830736244caa2b2962256b0",
         "ExtraTrees_MKT9": "898562f6e244d5e04d9d312b7b923ce6712308706e96aea3be88216bf6b96799",
-        "GNN": "4f0fb7765e2423b4cafb29d44a2704108e6354be1704a79aa4db3cbefd200a7d",
+        "GNN": "0755eabb4cad2f447a12192a2dd03a3d526e063e848e39a6feabc5c4165f81b4",
         "LightGBM": "1be60ac0b008c14784746c92bdee9fe134c3e43b827123a0820a2bc65f8e9cda",
         "LightGBM_CHIPFUND": "26459ddb064556b465f4db9a7ede53ae9481717864791759dcc8d2e0b1b041ca",
         "LightGBM_H20": "c1a417c7b3c504c32f5b6a5706c8dfe72cb109f546cc9417c1b416d3920ee2a2",
@@ -364,6 +369,21 @@ def test_non_nn_roster_contract_checksum_and_payload_hashes_are_byte_identical()
             json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
         ).hexdigest()
         assert actual_hash == EXPECTED_PAYLOAD_HASHES[model], f"payload drift for {model}"
+
+    # Card #1050 proof: stripping ONLY GNN n_seeds reproduces the exact pre-#1050 contract & GNN hashes!
+    stripped_contract = copy.deepcopy(contract)
+    assert stripped_contract["model_profiles"]["GNN"]["payload_config"].pop("n_seeds") == 3
+    assert stripped_contract["model_profiles"]["GNN"]["required_effective_config"].pop("n_seeds") == 3
+    stripped_contract = _resign(stripped_contract)
+    assert stripped_contract["contract_checksum"] == PRE_1050_CONTRACT_CHECKSUM
+    stripped_bytes_sha = hashlib.sha256(
+        json.dumps(stripped_contract, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+    assert stripped_bytes_sha == PRE_1050_CONTRACT_BYTES_SHA
+    gnn_payload_stripped = {k: v for k, v in release_model_payload_from_contract(contract, "GNN").items() if k != "n_seeds"}
+    assert hashlib.sha256(
+        json.dumps(gnn_payload_stripped, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest() == PRE_1050_GNN_PAYLOAD_HASH
 
     if len(non_nn_roster) > len(baseline_non_nn_roster):
         full_non_nn_contract = build_release_training_contract(

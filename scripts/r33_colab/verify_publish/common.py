@@ -82,6 +82,9 @@ class ExecutionMetadata:
     cu_after: float | None = None
     producer_runtime: str | None = None
     gpu_type: str | None = None
+    authorization_source: str | None = None
+    equivalence_source: str | None = None
+    equivalence_table_sha256: str | None = None
 
     def resolved_cu_delta(self) -> float:
         if self.cu_delta is not None:
@@ -852,6 +855,9 @@ def build_execution_receipt(
     terminal_payload_checksum: str | None = None,
     producer_source_sha: str | None = None,
     gpu_type: str | None = None,
+    authorization_source: str | None = None,
+    equivalence_source: str | None = None,
+    equivalence_table_sha256: str | None = None,
     verification_summary: Mapping[str, Any] | None = None,
     bucket_name_to_redact: str | None = None,
 ) -> dict[str, Any]:
@@ -907,6 +913,29 @@ def build_execution_receipt(
     eff_gpu_type = gpu_type if gpu_type is not None else execution_meta.gpu_type
     if eff_gpu_type is not None:
         receipt["gpu_type"] = validate_receipt_gpu_type(eff_gpu_type, field_name="gpu_type")
+    eff_auth_source = (
+        authorization_source
+        if authorization_source is not None
+        else execution_meta.authorization_source
+    )
+    if eff_auth_source is not None and str(eff_auth_source).strip():
+        receipt["authorization_source"] = str(eff_auth_source).strip()
+    eff_equiv_source = (
+        equivalence_source
+        if equivalence_source is not None
+        else execution_meta.equivalence_source
+    )
+    if eff_equiv_source is not None and str(eff_equiv_source).strip():
+        receipt["equivalence_source"] = str(eff_equiv_source).strip()
+    eff_equiv_sha = (
+        equivalence_table_sha256
+        if equivalence_table_sha256 is not None
+        else execution_meta.equivalence_table_sha256
+    )
+    if eff_equiv_sha is not None and str(eff_equiv_sha).strip():
+        receipt["equivalence_table_sha256"] = normalize_sha256(
+            eff_equiv_sha, field_name="equivalence_table_sha256"
+        )
     if verification_summary:
         receipt["verification_summary"] = dict(verification_summary)
 

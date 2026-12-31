@@ -1246,7 +1246,17 @@ def test_exact_r33_continuation_seals_the_dispatched_cohort(monkeypatch):
     path = f"walk_forward/oof_cohorts/{cohort}/manifest.json"
     manifest = {"status": "ready", "cohort_id": cohort, "model_profile_schema_version": R33_PROFILE,
                 "prep_gcs_prefix": "universal/canonical_adjusted_v6/p", "start_date": start, "end_date": days[-1]}
-    bucket = Bucket({path: json.dumps(manifest).encode()})
+    dispatch_path = f"walk_forward/oof_cohorts/{cohort}/dispatch.json"
+    dispatch_doc = {
+        "cohort_id": cohort,
+        "status": "external_requested",
+        "oof_producer": "colab",
+        "full_fit_producer": "colab",
+    }
+    bucket = Bucket({
+        path: json.dumps(manifest).encode(),
+        dispatch_path: json.dumps(dispatch_doc).encode(),
+    })
     monkeypatch.setenv("OOF_MATERIALIZE_JOB_EXECUTION", "1")
     monkeypatch.setattr(walk_forward_retrain, "_get_bucket", lambda: bucket)
     monkeypatch.setattr(trading_config_loader, "load_merged_trading_config_with_contract", lambda: _trading_config())

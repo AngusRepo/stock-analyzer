@@ -401,7 +401,8 @@ def _gnn_run(monkeypatch, payload, data):
     graphs.real = real_graphs
     monkeypatch.setattr(gnn, "_build_graph_snapshots", graphs)
 
-    def save(*, model, metadata, folder, **kw):
+    def save(*, models_by_seed, metadata, folder, **kw):
+        assert len(models_by_seed) == 3
         saved.update(folder=folder, metadata=metadata)
         return {"artifact_path": folder + "/m.pt", "metadata_path": folder + "/m.json", "checksum": "x",
                 "metadata": metadata}

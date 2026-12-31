@@ -148,7 +148,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--public-api-session-cu-cap",
         type=float,
         default=None,
-        help="Single-session CU cap for public_api mode (default: A100 150 / L4 15; hard cap: 150 CU).",
+        help="Single-session CU cap for public_api mode (default: A100 360 / L4 15; hard cap: 360 CU).",
+    )
+    parser.add_argument(
+        "--gpu-wait-max-attempts",
+        type=int,
+        default=None,
+        help="Max capacity retry attempts per run before reporting gpu_unavailable (default: 10).",
     )
     parser.add_argument(
         "--public-api-sessions-store-path",
@@ -231,6 +237,8 @@ def runner_config_from_args(args: argparse.Namespace) -> RunnerConfig:
         extra_cfg["public_api_max_runtime_s"] = int(args.public_api_max_runtime_s)
     if getattr(args, "public_api_session_cu_cap", None) is not None:
         extra_cfg["public_api_session_cu_cap"] = float(args.public_api_session_cu_cap)
+    if getattr(args, "gpu_wait_max_attempts", None) is not None:
+        extra_cfg["gpu_wait_max_attempts"] = int(args.gpu_wait_max_attempts)
     if getattr(args, "public_api_sessions_store_path", None) is not None:
         extra_cfg["public_api_sessions_store_path"] = Path(args.public_api_sessions_store_path)
     if getattr(args, "public_api_base", None) is not None:

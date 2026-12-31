@@ -1594,12 +1594,12 @@ const MORE_FORMATTERS: Record<string, Formatter> = {
   },
 
   'model-ic-rolling': (p) => {
-    // Current shape (controllerDailyWorkflows.summarizeRollingIc): head with computed=C/S and ic_state, then
-    // ` | <computed list>` and optional ` | prior_version_ic ...` / ` | uncomputed ...` sections. The
-    // pre-11/26 shape (`n_rows=N | <list>`) still renders for old rows.
-    const m = /^rolling_ic owner=D1Registry run_date=(\S+) n_rows=(\d+|na)(?: computed=(\d+)\/(\d+)(?: attention=\S+)?(?: ic_state=(\w+))?(?: not_serving=(\d+))? root_causes=\S+)? \| (.*?)(?: \| (?:prior_version_ic|uncomputed) .*)?$/.exec(p.raw)
+    // Current shape (controllerDailyWorkflows.summarizeRollingIc): head with computed=C/S and ic_state, optional
+    // daily_ic=<n|not_saved>, then ` | <computed list>` and optional ` | prior_version_ic ...` / ` | uncomputed ...`
+    // sections. The pre-11/26 shape (`n_rows=N | <list>`) still renders for old rows.
+    const m = /^rolling_ic owner=D1Registry run_date=(\S+) n_rows=(\d+|na)(?: computed=(\d+)\/(\d+)(?: attention=\S+)?(?: ic_state=(\w+))?(?: not_serving=(\d+))?(?: daily_ic=(\d+|not_saved))? root_causes=\S+)? \| (.*?)(?: \| (?:prior_version_ic|uncomputed) .*)?$/.exec(p.raw)
     if (!m) return undefined
-    const values = m[7].trim() === 'none' ? [] : m[7].trim().split(/\s+/).map((x) => /:(-?[\d.]+|na)\((\d+|na)\)$/.exec(x))
+    const values = m[8].trim() === 'none' ? [] : m[8].trim().split(/\s+/).map((x) => /:(-?[\d.]+|na)\((\d+|na)\)$/.exec(x))
     if (values.some((x) => !x)) return undefined
     const ics = values.map((x) => Number(x![1])).filter(Number.isFinite)
     const causeZh: Record<string, string> = {
@@ -1616,6 +1616,7 @@ const MORE_FORMATTERS: Record<string, Formatter> = {
       return `${x[1]} ${causeZh[x[2]] ?? '其他原因'}${parts.length ? ` ${parts.join(' ')}` : ''}${suffix}`
     })
     const stateZh = m[5] === 'maturing' ? '等新版本標籤成熟' : m[5] === 'degraded' ? '⚠️ 異常' : undefined
+    const dailyIcZh = m[7] === 'not_saved' ? '每日 IC 未寫入' : m[7] !== undefined ? `每日 IC 寫入 ${n(m[7])} 列` : undefined
     return join(
       `滾動 IC 更新（${m[1] === 'latest' ? '最新' : m[1]}）`,
       m[2] !== 'na' && `${n(m[2])} 筆樣本`,
@@ -1624,6 +1625,7 @@ const MORE_FORMATTERS: Record<string, Formatter> = {
         : '沒有模型達計算門檻',
       stateZh && `狀態：${stateZh}${pending.length ? `（${pending.join('、')}）` : ''}`,
       m[6] && `${m[6]} 個名稱不在 serving roster`,
+      dailyIcZh,
     )
   },
 

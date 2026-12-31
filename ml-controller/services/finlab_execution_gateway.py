@@ -15,6 +15,7 @@ import time
 from datetime import datetime, timezone
 from typing import Any, Callable, Mapping
 
+from services.broker_execution_contract import format_safe_exception_summary
 from services.broker_execution_repository import BrokerExecutionRepository
 from services.pg_native_routing import (
     DomainRoutingConfigError,
@@ -215,6 +216,7 @@ class PersistentFinlabExecutionGateway:
                 event_type, payload, source = self._events.get(timeout=0.5)
             except queue.Empty:
                 continue
+            event_diag: str | None = None
             try:
                 try:
                     # F2 + F5 (Card #953 CR r2/r3): Background thread freezes execution routing
@@ -249,15 +251,23 @@ class PersistentFinlabExecutionGateway:
                     self.repository.record_broker_event(event_type, payload, source=source)
                 if self._unhealthy_reason == TRANSIENT_ROUTING_UNAVAILABLE_REASON:
                     self._unhealthy_reason = None
-            except Exception:
+            except Exception as exc:
                 self._unhealthy_reason = "broker_event_persistence_failed"
-                logger.exception("[ExecutionGateway] callback persistence failed")
+                event_diag = format_safe_exception_summary(exc)
             finally:
                 self._events.task_done()
+            if event_diag is not None:
+                logger.error(
+                    "[ExecutionGateway] callback persistence failed event_type=%s source=%s %s",
+                    event_type,
+                    source,
+                    event_diag,
+                )
 
     def _reconcile_loop(self) -> None:
         interval = max(10.0, float(self.env.get("LIVE_EXECUTION_RECONCILE_SECONDS") or 30))
         while not self._stop.wait(interval):
+            reconcile_diag: str | None = None
             try:
                 try:
                     # F2 + F5 (Card #953 CR r2/r3): Retry transient KV reads during reconcile;
@@ -282,9 +292,14 @@ class PersistentFinlabExecutionGateway:
                     ):
                         # Callback-first. Poll only ambiguous SUBMITTING/UNKNOWN outcomes.
                         self.reconcile_once()
-            except Exception:
+            except Exception as exc:
                 self._unhealthy_reason = "broker_reconciliation_failed"
-                logger.exception("[ExecutionGateway] reconciliation failed")
+                reconcile_diag = format_safe_exception_summary(exc)
+            if reconcile_diag is not None:
+                logger.error(
+                    "[ExecutionGateway] reconciliation failed %s",
+                    reconcile_diag,
+                )
 
     def _connect_account(self) -> Any:
         account = self._load_account_factory()()
@@ -298,14 +313,20 @@ class PersistentFinlabExecutionGateway:
         with self._lock:
             previous = self._account
             if previous is not None:
+                disconnect_diag: str | None = None
                 try:
                     previous.disconnect_realtime()
-                except Exception:
-                    logger.warning("[ExecutionGateway] disconnect during recovery failed", exc_info=True)
+                except Exception as exc:
+                    disconnect_diag = format_safe_exception_summary(exc)
+                if disconnect_diag is not None:
+                    logger.warning("[ExecutionGateway] disconnect during recovery failed %s", disconnect_diag)
+                logout_diag: str | None = None
                 try:
                     previous.api.logout()
-                except Exception:
-                    logger.warning("[ExecutionGateway] logout during recovery failed", exc_info=True)
+                except Exception as exc:
+                    logout_diag = format_safe_exception_summary(exc)
+                if logout_diag is not None:
+                    logger.warning("[ExecutionGateway] logout during recovery failed %s", logout_diag)
             self._account = self._connect_account()
             self._connected = True
             self._unhealthy_reason = None
@@ -500,14 +521,20 @@ class PersistentFinlabExecutionGateway:
         self._stop.set()
         with self._lock:
             if self._account is not None:
+                disconnect_diag: str | None = None
                 try:
                     self._account.disconnect_realtime()
-                except Exception:
-                    logger.exception("[ExecutionGateway] disconnect realtime failed")
+                except Exception as exc:
+                    disconnect_diag = format_safe_exception_summary(exc)
+                if disconnect_diag is not None:
+                    logger.error("[ExecutionGateway] disconnect realtime failed %s", disconnect_diag)
+                logout_diag: str | None = None
                 try:
                     self._account.api.logout()
-                except Exception:
-                    logger.exception("[ExecutionGateway] logout failed")
+                except Exception as exc:
+                    logout_diag = format_safe_exception_summary(exc)
+                if logout_diag is not None:
+                    logger.error("[ExecutionGateway] logout failed %s", logout_diag)
             self._account = None
             self._started = False
             self._connected = False

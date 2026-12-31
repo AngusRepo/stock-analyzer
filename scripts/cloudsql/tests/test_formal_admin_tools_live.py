@@ -744,7 +744,8 @@ class TestFormalAdminToolsLivePG16(unittest.TestCase):
                 ["grant-logins", "--execute", "--controller-login", ctrl_sa, "--pipeline-login", pipe_sa],
                 nonsuper_dsn,
             )
-            self.assertEqual(rc_gl, 0, f"stdout={out_gl}\nstderr={err_gl}")
+            # Admin lacks ADMIN OPTION on the SA logins: GRANT kept, limit refused (exit 6).
+            self.assertEqual(rc_gl, afs.EXIT_PLATFORM_DISALLOWED, f"stdout={out_gl}\nstderr={err_gl}")
 
             rc_rb1, out_rb1, err_rb1 = _run_afs(
                 ["readback", "--controller-login", ctrl_sa, "--pipeline-login", pipe_sa],
@@ -912,7 +913,8 @@ class TestFormalAdminToolsLivePG16(unittest.TestCase):
                 ["grant-logins", "--execute", "--controller-login", ctrl_sa, "--pipeline-login", pipe_sa],
                 admin_r3_dsn,
             )
-            self.assertEqual(rc_gl, 0, f"stdout={out_gl}\nstderr={err_gl}")
+            # Admin lacks ADMIN OPTION on the SA logins: GRANT kept, limit refused (exit 6).
+            self.assertEqual(rc_gl, afs.EXIT_PLATFORM_DISALLOWED, f"stdout={out_gl}\nstderr={err_gl}")
 
             # ----------------------------------------------------------------
             # 1. REPRO: Old `REVOKE ... GRANTED BY CURRENT_USER` FAILS on multi-grantor!

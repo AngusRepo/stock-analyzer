@@ -427,7 +427,7 @@ class TestHeartbeatWatchdog:
 class TestDualCuMeterAndRunJsonFreeze:
     def test_dual_cu_meter_takes_max_of_wall_and_usage_delta(self) -> None:
         assert compute_wall_cu(3600.0) == pytest.approx(L4_CU_PER_HOUR, abs=1e-6)
-        assert resolve_stage_cu_cap("monthly_oof") == 150.0
+        assert resolve_stage_cu_cap("monthly_oof") == 600.0
         assert resolve_stage_cu_cap("smoke") == 15.0
 
         meter = DualCuMeter(
@@ -508,10 +508,10 @@ class TestDualCuMeterAndRunJsonFreeze:
         with pytest.raises(ValueError, match="stage_cu_cap_override_exceeds_spec_cap"):
             resolve_stage_cu_cap("rerun_reserve", override_cap=98.0)
         with pytest.raises(ValueError, match="stage_cu_cap_override_exceeds_spec_cap"):
-            resolve_stage_cu_cap("monthly_oof", override_cap=151.0)
+            resolve_stage_cu_cap("monthly_oof", override_cap=601.0)
 
         runs_root = tmp_path / "runs"
-        # Seed a prior monthly run in 2027-01 that burned 120 CU.
+        # Seed a prior monthly run in 2027-01 that burned 700 CU.
         prior_run = runs_root / "r33-202701-prior"
         prior_run.mkdir(parents=True)
         (prior_run / "run.json").write_text(
@@ -519,30 +519,30 @@ class TestDualCuMeterAndRunJsonFreeze:
             encoding="utf-8",
         )
         (prior_run / "session_state.json").write_text(
-            json.dumps({"run_key": "r33-202701-prior", "cumulative_cu": 120.0}),
+            json.dumps({"run_key": "r33-202701-prior", "cumulative_cu": 700.0}),
             encoding="utf-8",
         )
 
-        # 120 + 150 = 270 > 250 monthly cap -> MUST fail closed.
+        # 700 + 600 = 1300 > 1200 monthly cap -> MUST fail closed.
         with pytest.raises(MonthlyCuBudgetExceededError, match="monthly_cu_budget_exceeded"):
             check_monthly_cu_budget(
                 runs_root,
                 stage="monthly_oof",
-                stage_cu_cap=150.0,
+                stage_cu_cap=600.0,
                 year_month="2027-01",
                 current_run_key="r33-202701-rerun",
             )
 
-        # 120 + 50 = 170 <= 250 monthly cap -> allowed.
+        # 700 + 200 = 900 <= 1200 monthly cap -> allowed.
         ok = check_monthly_cu_budget(
             runs_root,
             stage="monthly_full_fit",
-            stage_cu_cap=50.0,
+            stage_cu_cap=200.0,
             year_month="2027-01",
             current_run_key="r33-202701-ff",
         )
         assert ok["total_cap_cu"] == MONTHLY_TOTAL_CU_CAP
-        assert ok["projected_total_cu"] == pytest.approx(170.0)
+        assert ok["projected_total_cu"] == pytest.approx(900.0)
 
         # Different month (2027-02) is isolated -> allowed.
         ok_next_month = check_monthly_cu_budget(

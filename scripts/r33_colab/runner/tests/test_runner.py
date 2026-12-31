@@ -21,6 +21,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import inspect
 import json
+import math
 import os
 from pathlib import Path
 import subprocess
@@ -96,12 +97,20 @@ class FakeClock:
         return datetime.fromtimestamp(self.epoch, tz=timezone.utc)
 
     def advance(self, seconds: float) -> None:
-        self.mono += seconds
-        self.epoch += seconds
+        sec = float(seconds)
+        nxt_mono = self.mono + sec
+        if sec > 0.0 and nxt_mono <= self.mono:
+            nxt_mono = math.nextafter(self.mono, math.inf)
+        self.mono = nxt_mono
+        nxt_epoch = self.epoch + sec
+        if sec > 0.0 and nxt_epoch <= self.epoch:
+            nxt_epoch = math.nextafter(self.epoch, math.inf)
+        self.epoch = nxt_epoch
 
     def sleep(self, seconds: float) -> None:
-        self.sleeps.append(seconds)
-        self.advance(seconds)
+        sec = float(seconds)
+        self.sleeps.append(sec)
+        self.advance(sec)
 
 
 class FakeBlob:
@@ -226,6 +235,9 @@ class FakeColabTransport(ColabTransport):
         return self.usage_seq[idx]
 
     def upload_file(self, session_name: str, local_path: Path, remote_path: str) -> None:
+        self._assert_no_bulk_upload_while_job_running(
+            session_name, op="upload_file", remote_path=remote_path
+        )
         self.uploaded_files[remote_path] = Path(local_path).read_bytes()
 
     def exec_script(self, session_name: str, script_path: Path, *, timeout: float) -> tuple[int | None, bool, str, str]:
@@ -250,6 +262,15 @@ class FakeColabTransport(ColabTransport):
                     self.active_sessions.remove(session_name)
                 raise item
             local_path.write_text(json.dumps(item), encoding="utf-8")
+            return local_path
+        if remote_path.endswith("/work/setup_venv_status.json"):
+            if remote_path in self.remote_files:
+                local_path.write_bytes(self.remote_files[remote_path])
+                return local_path
+            local_path.write_text(
+                json.dumps({"state": "completed", "rc": 0, "ok": True, "pid": 9001}),
+                encoding="utf-8",
+            )
             return local_path
         if remote_path.endswith("/work/execution_receipt.json"):
             if isinstance(self.execution_receipt, Exception):
@@ -286,6 +307,9 @@ def _make_mini_git_repo(
         f'dependency_image = modal.Image.from_id("{image_id}").env({{"PYTHONHASHSEED": "42"}})\n',
         encoding="utf-8",
     )
+    lock_dir = repo / "scripts" / "r33_colab" / "env" / "lock"
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    (lock_dir / "modal_lock.txt").write_text("# card1040 test lock\nnumpy==1.26.4\n", encoding="utf-8")
     if include_old_shim:
         old_shim = repo / "scripts" / "r33_colab" / "shim"
         old_shim.mkdir(parents=True, exist_ok=True)
@@ -351,7 +375,13 @@ def _make_config_and_inputs(
     lock_receipt = tmp_path / "modal_lock.receipt.json"
     lock_receipt.write_text(json.dumps({"image_id": lock_image_id}), encoding="utf-8")
 
-    lock_sha = sha256_file(venv_lock_path) if venv_lock_path is not None else "a" * 64
+    default_repo_lock = repo / "scripts" / "r33_colab" / "env" / "lock" / "modal_lock.txt"
+    if venv_lock_path is not None:
+        lock_sha = sha256_file(venv_lock_path)
+    elif default_repo_lock.is_file():
+        lock_sha = sha256_file(default_repo_lock)
+    else:
+        lock_sha = "a" * 64
 
     prep_file = tmp_path / "inputs" / "batch_0.npz"
     prep_file.parent.mkdir(parents=True, exist_ok=True)
@@ -688,8 +718,8 @@ class TestCodeTarShimTarAndPinnedVenvF2:
             r1.run(auth_grant=_make_grant(cfg, "g-rcpt-1"), stage_items=stage_items, session_name="sv-rcpt-1")
         assert [s for s, _ in t_mismatch.stop_calls] == ["sv-rcpt-1"]
 
-        # Case 2: VM receipt missing -> fail closed + stop VM (after 30-min global cooldown).
-        clock.advance(1800.0)
+        # Case 2: VM receipt missing -> fail closed + stop VM (after 40-min global cooldown).
+        clock.advance(2400.0)
         t_missing = FakeColabTransport(
             status_seq=[{"state": "completed", "completed_tasks": ["done"], "outbox_files": []}],
             execution_receipt=TransportError("remote_file_missing:execution_receipt.json"),
@@ -1020,8 +1050,8 @@ class TestD5SingleSessionAuthD9L4RetryAndS1OrphanGuard:
         with pytest.raises(AuthGrantMismatchError):
             runner2.run(auth_grant=bad_grant, stage_items=stage_items, session_name="sv-r33-2")
 
-        # 5. Brand-new AuthGrant succeeds cleanly (after 30-min global cooldown).
-        clock.advance(1800.0)
+        # 5. Brand-new AuthGrant succeeds cleanly (after 40-min global cooldown).
+        clock.advance(2400.0)
         res = runner2.run(auth_grant=_make_grant(cfg, "grant-fresh-2"), stage_items=stage_items, session_name="sv-r33-2")
         assert res.status == "completed"
         assert len(transport_ok.new_calls) == 1
@@ -1046,18 +1076,18 @@ class TestD5SingleSessionAuthD9L4RetryAndS1OrphanGuard:
         runner = R33ColabRunner(
             cfg, transport, sleep_fn=clock.sleep, monotonic_fn=clock.monotonic, now_fn=clock.now_utc
         )
-        # Card #996 §1.5: 45 min interval × max 8 attempts -> `gpu_unavailable` (整份回 Modal).
+        # Card #1040: 40–50 min interval × max 10 attempts -> `gpu_unavailable` (notify Wei, no auto Modal).
         res1 = runner.run(auth_grant=grant, stage_items=stage_items, session_name="sv-r33-l4")
         assert res1.status == "gpu_unavailable"
         assert res1.session_name is None
-        assert len(transport.new_calls) == 8  # Capped at 8 attempts (Wei 12/26 AQ + Card #996 §1.5)!
+        assert len(transport.new_calls) == 10
         assert all(c["gpu_type"] == "L4" for c in transport.new_calls)
-        assert all(s == 2700.0 for s in clock.sleeps)
-        assert len(clock.sleeps) == 7
+        assert all(2400.0 <= s <= 3000.0 for s in clock.sleeps)
+        assert len(clock.sleeps) == 9
         assert grant.consumed is False
         assert any(a.code == "gpu_unavailable" for a in res1.alerts)
 
-        # 2. Crossing Taipei midnight (20:30 TW -> 01:45 TW next day): still stops after 8 attempts -> `gpu_unavailable`!
+        # 2. Crossing Taipei midnight (20:30 TW -> next day): still stops after 10 attempts -> `gpu_unavailable`!
         cfg2, stage_items2 = _make_config_and_inputs(
             tmp_path,
             repo=repo,
@@ -1085,10 +1115,10 @@ class TestD5SingleSessionAuthD9L4RetryAndS1OrphanGuard:
         res = runner2.run(auth_grant=grant2, stage_items=stage_items2, session_name="sv-r33-l4-2")
         assert res.status == "gpu_unavailable"
         assert res.session_name is None
-        assert len(transport2.new_calls) == 8
+        assert len(transport2.new_calls) == 10
         assert all(c["gpu_type"] == "L4" for c in transport2.new_calls)
-        assert all(s == 2700.0 for s in clock2.sleeps)
-        assert len(clock2.sleeps) == 7
+        assert all(2400.0 <= s <= 3000.0 for s in clock2.sleeps)
+        assert len(clock2.sleeps) == 9
         # Wei D9×D5: clean readback (0 sessions, 0 CU charged) does NOT consume grant.
         assert grant2.consumed is False
         assert any(a.code == "gpu_unavailable" for a in res.alerts)
@@ -1116,7 +1146,8 @@ class TestD5SingleSessionAuthD9L4RetryAndS1OrphanGuard:
         res = runner.run(auth_grant=grant, stage_items=stage_items, session_name="sv-r33-l4-ok")
         assert res.status == "completed"
         assert grant.consumed is True
-        assert clock.sleeps == [2700.0, 2700.0]
+        assert len(clock.sleeps) == 2
+        assert all(2400.0 <= s <= 3000.0 for s in clock.sleeps)
         assert len(transport.new_calls) == 3
         assert all(c["gpu_type"] == "L4" for c in transport.new_calls)
 
@@ -1143,7 +1174,7 @@ class TestD5SingleSessionAuthD9L4RetryAndS1OrphanGuard:
         assert any(a.code == "d9_l4_retry_blocked_session_present" for a in r1.alerts)
 
         # Case 2: `colab new` failed with L4UnavailableError, sessions==0, BUT CU balance dropped -> STOP & notify!
-        clock.advance(1800.0)
+        clock.advance(2400.0)
         cfg2, stage_items2 = _make_config_and_inputs(tmp_path, repo=repo, producer_sha=sha, run_key="r33-rb-2")
         g2 = _make_grant(cfg2, "g-rb-cu")
         t2 = FakeColabTransport(
@@ -1297,7 +1328,7 @@ class TestCuCapMonthlyBudgetAndCleanup:
         )
         clock = FakeClock(start_epoch=datetime(2027, 1, 10, 0, 0, tzinfo=timezone.utc).timestamp())
 
-        # Seed prior January run that already burned 110 CU -> 110 + 150 (monthly_oof cap) = 260 > 250!
+        # Seed prior January run that already burned 610 CU -> 610 + 600 (monthly_oof cap) = 1210 > 1200!
         prior_dir = cfg.runs_root / "r33-202701-run1"
         prior_dir.mkdir(parents=True, exist_ok=True)
         (prior_dir / "run.json").write_text(
@@ -1305,7 +1336,7 @@ class TestCuCapMonthlyBudgetAndCleanup:
             encoding="utf-8",
         )
         (prior_dir / "session_state.json").write_text(
-            json.dumps({"run_key": "r33-202701-run1", "cumulative_cu": 110.0}),
+            json.dumps({"run_key": "r33-202701-run1", "cumulative_cu": 610.0}),
             encoding="utf-8",
         )
 
@@ -1385,7 +1416,7 @@ class TestCuCapMonthlyBudgetAndCleanup:
         assert [s for s, _ in t1.stop_calls] == ["sv-probe-fail"]
         assert t1.sessions_checks >= 1
 
-        clock.advance(1800.0)
+        clock.advance(2400.0)
         t2 = FakeColabTransport(
             status_seq=[{"state": "completed", "completed_tasks": [], "outbox_files": []}],
             leave_session_alive_after_stop=True,
@@ -1637,8 +1668,8 @@ class TestMacOffline30MinReconnectVersionFreezeAndS3Retry:
         assert res.status == "completed"
         assert (cfg.outbox_dir / "universal/ic_tracking.json").read_bytes() == final_bytes
 
-        # Terminal poll mismatch MUST still fail closed + stop VM (after 30-min global cooldown)!
-        clock.advance(1800.0)
+        # Terminal poll mismatch MUST still fail closed + stop VM (after 40-min global cooldown)!
+        clock.advance(2400.0)
         t_bad = FakeColabTransport(
             status_seq=[
                 {

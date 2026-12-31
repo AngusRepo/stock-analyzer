@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -14,6 +15,9 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 import inventory_all_sql as inv_mod  # noqa: E402
+import p0_pilot_sql_catalog as p0_mod  # noqa: E402
+import p1_learning_batch1_sql_catalog as p1_mod  # noqa: E402
+import p2_core_batch1_sql_catalog as p2_mod  # noqa: E402
 
 
 class TestP0AllSqlInventoryRatchet(unittest.TestCase):
@@ -68,11 +72,68 @@ class TestP0AllSqlInventoryRatchet(unittest.TestCase):
             "const second = async (b: number) => { for (const x of []) {} }\n"
             "class C { private async third(c: number): Promise<{ v: number }> { while (c) {} }\n"
             "  static fourth(d = (1)) { return d } }\n"
+            "  on(function inner() { return 1 })\n"
             "function fifth(\n  e: string,\n) { switch (e) {} }\n"
         )
         for offset in range(len(txt) + 1):
             self.assertEqual(inv_mod._find_ts_enclosing_function(txt, offset), rescan(txt, offset), offset)
         self.assertEqual(inv_mod._find_ts_enclosing_function(txt, len(txt)), "fifth")
+
+    def test_extract_ts_sql_literals_returns_fresh_list_copy(self) -> None:
+        txt = (
+            "export function loadOrders() {\n"
+            "  return db.prepare(`SELECT id FROM broker_execution_intents WHERE status = ?`)\n"
+            "}\n"
+        )
+        first = inv_mod._extract_ts_sql_literals(txt, "fresh_copy_test.ts")
+        self.assertEqual(len(first), 1)
+        expected = list(first)
+        first.clear()
+        first.append(("mutated", "DELETE FROM tampered"))
+
+        second = inv_mod._extract_ts_sql_literals(txt, "fresh_copy_test.ts")
+        self.assertIsNot(second, first)
+        self.assertEqual(second, expected)
+
+    def test_sql_scanner_regexes_are_linear_on_pathological_inputs(self) -> None:
+        # Adversarial CodeQL py/redos payloads (unclosed strings with repeated backslash escapes).
+        cases = [
+            ("inventory_join_double", inv_mod._TS_JOIN_SEP_RE, '.join("' + "\\!" * 20_000),
+            ("inventory_join_single", inv_mod._TS_JOIN_SEP_RE, ".join('" + "\\&" * 20_000),
+            ("p0_backtick", p0_mod._TS_EXPORT_STR_RE, "export\tconst\tA=`" + "\\_" * 20_000),
+            ("p0_single", p0_mod._TS_EXPORT_STR_RE, "export\tconst\tA='" + "\\&" * 20_000),
+            ("p0_double", p0_mod._TS_EXPORT_STR_RE, 'export\tconst\tA="' + "\\!" * 20_000),
+            ("p1_backtick", p1_mod._TS_CONST_STR_RE, "const\tA=`" + "\\_" * 20_000),
+            ("p1_single", p1_mod._TS_CONST_STR_RE, "const\tA='" + "\\&" * 20_000),
+            ("p1_double", p1_mod._TS_CONST_STR_RE, 'const\tA="' + "\\!" * 20_000),
+            ("p2_db_prepare", p2_mod._TS_DB_PREPARE_TEMPLATE_RE, "db.prepare(`" + "\\_" * 20_000),
+        ]
+        for label, pattern, payload in cases:
+            t0 = time.perf_counter()
+            matched = pattern.search(payload)
+            elapsed = time.perf_counter() - t0
+            self.assertIsNone(matched, label)
+            self.assertLess(elapsed, 0.1, f"{label} took {elapsed:.3f}s on pathological input")
+
+        # Sanity-check valid escaped strings still match identically.
+        m_join = inv_mod._TS_JOIN_SEP_RE.match(".join('\\n')")
+        self.assertIsNotNone(m_join)
+        assert m_join is not None
+        self.assertEqual(m_join.group(1), "\\n")
+        m_empty = inv_mod._TS_JOIN_SEP_RE.match('.join("")')
+        self.assertIsNotNone(m_empty)
+        assert m_empty is not None
+        self.assertEqual(m_empty.group(2), "")
+        m_p0 = p0_mod._TS_EXPORT_STR_RE.search("export const SQL_A = 'SELECT \\'x\\' FROM t'")
+        self.assertIsNotNone(m_p0)
+        assert m_p0 is not None
+        self.assertEqual(m_p0.group(1), "SQL_A")
+        m_p1 = p1_mod._TS_CONST_STR_RE.search('const SQL_B = "SELECT \\"y\\" FROM t"')
+        self.assertIsNotNone(m_p1)
+        assert m_p1 is not None
+        self.assertEqual(m_p1.group(1), "SQL_B")
+        m_p2 = p2_mod._TS_DB_PREPARE_TEMPLATE_RE.findall("db.prepare(`SELECT \\`z\\` FROM t`)")
+        self.assertEqual(m_p2, ["`SELECT \\`z\\` FROM t`"])
 
     def test_f3_previously_missed_files_fail_closed_parsing_unclassified_and_locks(self) -> None:
         inv_path = SCRIPT_DIR / "all_sql_inventory.json"

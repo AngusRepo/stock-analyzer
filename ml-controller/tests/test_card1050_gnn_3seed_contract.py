@@ -301,6 +301,7 @@ def test_equivalence_table_removes_legacy_l4_gnn_grade_only():
     assert "GNN" not in eq[l4_key]
     assert eq[l4_key]["PatchTST"] == "E"
     assert eq[l4_key]["LightGBM"] == "E"
-    # PR #1033 fills the A100 row (frozen by test_card996); its GNN grade was measured with one seed,
-    # so it must stay absent or "D" (both block) until the 3-seed GNN is measured on A100.
-    assert eq[f"{l4_key}|A100"].get("GNN") in (None, "D")
+    # Card #1062: 3-seed GNN passed A100 independent 2x retrain comparison (receipt edfc167d999e)
+    # and formal-vs-research CPU parity (receipt 87d00f7a79a4), upgrading `<lock>|A100` GNN to "R"
+    # while legacy L4 single-seed GNN remains absent.
+    assert eq[f"{l4_key}|A100"].get("GNN") == "R"

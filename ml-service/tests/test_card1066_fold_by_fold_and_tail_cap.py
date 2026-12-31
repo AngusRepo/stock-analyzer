@@ -503,18 +503,47 @@ def _write_family_fold_artifacts(
         bucket.blob(f"{PREP_PREFIX}/oof/{cohort_id}/{fold_id}/timexer.evidence.json").upload_from_string(
             json.dumps(ev, sort_keys=True)
         )
-        return {
-            "status": "ok",
-            "version": version,
-            "artifact_path": ckpt_path,
+        saved_ckpt = {
+            "weights_path": ckpt_path,
             "metadata_path": ckpt_meta_path,
             "checksum": ckpt_sha,
             "metadata": ckpt_meta,
-            "oof_artifact": saved,
+        }
+        return {
+            "saved": saved_ckpt,
+            "metadata": ckpt_meta,
+            "version": version,
+            "elapsed_s": 0.1,
             "ic_tracking": {"TimeXer": {"oos_ic": oos_ic, "oos_samples": int(len(rank_scores)), "model_cpcv": cpcv}},
+            "oof_artifact": saved,
+            "type": "timexer_universal",
         }
 
     if model_name in recovery.SEQUENCE_MODELS:
+        fold_prefix = f"{PREP_PREFIX}/oof/{cohort_id}/{fold_id}"
+        fold_model_raw = f"nf-safetensors-zip:{model_name}:{version}".encode("utf-8")
+        fold_model_sha = _sha256(fold_model_raw)
+        fold_model_path = f"{fold_prefix}/{slug}.{fold_model_sha}.zip"
+        bucket.blob(fold_model_path).upload_from_string(fold_model_raw, content_type="application/zip")
+        fold_model_artifact = {"path": fold_model_path, "checksum": fold_model_sha}
+
+        asof_doc: dict[str, Any] = {
+            "schema_version": "sequence-asof-predictions-v1",
+            "score_semantic_version": "forecast-t5-over-signal-close-gross-v1",
+            "future_labels_required": False,
+            "model": fold_model_artifact,
+            "train_end": window["train_end"],
+            "rows": [{"date": str(dates[0]), "symbol": str(symbols[0]), "raw_score": float(rank_scores[0])}],
+        }
+        asof_unsigned = json.dumps(asof_doc, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        asof_ev_checksum = _sha256(asof_unsigned)
+        asof_doc["evidence_checksum"] = asof_ev_checksum
+        asof_path = f"{fold_prefix}/{slug}.asof-predictions.json"
+        bucket.blob(asof_path).upload_from_string(
+            json.dumps(asof_doc, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8"),
+            content_type="application/json",
+        )
+
         ev = {
             "schema_version": recovery.OOF_FOLD_MODEL_EVIDENCE_SCHEMA_VERSION,
             "generation_mode": "purged_oof",
@@ -533,15 +562,36 @@ def _write_family_fold_artifacts(
         }
         ev_unsigned = json.dumps(ev, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
         ev["evidence_checksum"] = _sha256(ev_unsigned)
-        ev_path = f"{PREP_PREFIX}/oof/{cohort_id}/{fold_id}/{slug}.evidence.json"
+        ev_path = f"{fold_prefix}/{slug}.evidence.json"
         bucket.blob(ev_path).upload_from_string(json.dumps(ev, sort_keys=True))
         return {
-            "status": "ok",
-            "version": version,
-            "metadata_path": ev_path,
-            "metadata": ev,
-            "oof_artifact": saved,
+            "allowed_use": "promotion_evidence",
+            "production_effect": False,
+            "research_source_bundle_checksum": None,
+            "metadata": {
+                "version": version,
+                "model_name": model_name,
+                "generation_mode": "purged_oof",
+                "model_cpcv": cpcv,
+            },
             "ic_tracking": {model_name: {"oos_ic": oos_ic, "oos_samples": int(len(rank_scores)), "model_cpcv": cpcv}},
+            "metrics": {
+                "oos_ic": oos_ic,
+                "oos_samples": int(len(rank_scores)),
+                "oos_dates": int(len(np.unique(dates))),
+            },
+            "version": version,
+            "type": f"{slug}_purged_oof",
+            "fold_model_artifact": fold_model_artifact,
+            "asof_prediction_artifact": {
+                "path": asof_path,
+                "checksum": asof_ev_checksum,
+                "rows": 1,
+            },
+            "oof_artifact": saved,
+            "oof_evidence_path": ev_path,
+            "oof_evidence_checksum": ev["evidence_checksum"],
+            "model_cpcv": cpcv,
         }
 
     is_tree = model_name in recovery.TREE_MODELS
@@ -668,6 +718,8 @@ def _install_30model_fakes(
     producer_sha: str = PRODUCER_SHA,
     interrupt_on: tuple[str, int] | None = None,
     slow_market_challenger: tuple[str, int, float] | None = None,
+    fail_challenger: dict[tuple[str, int], list[str]] | None = None,
+    challenger_attempt_counts: dict[tuple[str, int], int] | None = None,
     blocks_behavior: str = "ok",
     fast_delays: bool = True,
 ) -> None:
@@ -708,6 +760,18 @@ def _install_30model_fakes(
             out["capture_extra"] = {"error": "ValueError:market_conditioner_breadth_manifest_mismatch"}
         return out
 
+    def _consume_challenger_failure(alias: str, wid: int) -> str | None:
+        key = (alias, wid)
+        if challenger_attempt_counts is not None:
+            challenger_attempt_counts[key] = challenger_attempt_counts.get(key, 0) + 1
+        if not fail_challenger or key not in fail_challenger:
+            return None
+        attempt_idx = (challenger_attempt_counts or {}).get(key, 1) - 1
+        errors = fail_challenger[key]
+        if attempt_idx < len(errors):
+            return errors[attempt_idx]
+        return None
+
     def _make_family_fn(model_name: str, delay_s: float, *, is_gpu: bool = True):
         async def aio(payload: dict) -> dict:
             wid = int(payload["window_id"])
@@ -715,6 +779,10 @@ def _install_30model_fakes(
             start = time.monotonic() - t0
             if interrupt_on == (alias, wid):
                 raise RuntimeError(f"simulated_preemption_mid_w{wid}:{alias}")
+            if payload.get("oof_challenger"):
+                err_msg = _consume_challenger_failure(alias, wid)
+                if err_msg is not None:
+                    raise RuntimeError(err_msg)
             await asyncio.sleep(delay_s * d_scale)
             if payload.get("oof_challenger"):
                 out = _write_challenger_fold_artifact(
@@ -771,6 +839,9 @@ def _install_30model_fakes(
         start = time.monotonic() - t0
         if interrupt_on == (alias, wid):
             raise RuntimeError(f"simulated_preemption_mid_w{wid}:{alias}")
+        err_msg = _consume_challenger_failure(alias, wid)
+        if err_msg is not None:
+            raise RuntimeError(err_msg)
         await asyncio.sleep(0.004 * d_scale)
         out = _write_challenger_fold_artifact(
             bucket, dataset, alias=alias, window=windows_by_id[wid], cohort_id=cohort_id, use_real_tree=True
@@ -787,6 +858,9 @@ def _install_30model_fakes(
             cancelled = {"flag": False}
 
             async def get():
+                err_msg = _consume_challenger_failure(alias, wid)
+                if err_msg is not None:
+                    raise RuntimeError(err_msg)
                 delay = default_delay * d_scale
                 if slow_market_challenger and slow_market_challenger[:2] == (alias, wid):
                     delay = slow_market_challenger[2]
@@ -1685,3 +1759,608 @@ def test_shim_runtime_exit_handles_torch_non_iterable_path(
     with ShimRuntime(cfg) as rt:
         assert rt.layout_root is not None and rt.layout_root.is_dir()
     # Exited cleanly without TypeError on torch.classes._ClassNamespace.__path__!
+
+
+def test_must_fix_1_real_timexer_job_run_return_shape_seals_restores_and_detects_corruption(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """CR r2 Must-Fix 1: Invoke REAL `timexer_job.run()` so the exact production return dict
+    (`saved: {weights_path, metadata_path, checksum, metadata}`, NO top-level `artifact_path`)
+    is validated end-to-end against `write_sealed_fold_completion_record` and `_try_recover_sealed_fold`,
+    and verify missing/corrupt `saved.weights_path` or `saved.metadata_path` reruns ONLY that fold."""
+    from app import timexer_job
+    from app import timexer_training
+
+    dataset = _build_small_7fold_dataset(n_folds=2)
+    cohort = "active8-oof-card1066-timexer-real"
+    feature_sem = semantic_for_profile(R33_PROFILE)
+    monkeypatch.setenv("STOCKVISION_SOURCE_SHA", PRODUCER_SHA)
+
+    _store, bucket, staged_dir, outbox_dir = _make_real_shim_bucket(
+        tmp_path / "tx_real", dataset, cohort_id=cohort, window_ids=(0, 1)
+    )
+    prep_manifest = json.loads(dataset["base_objects"][f"{PREP_PREFIX}/prep/manifest.json"].decode("utf-8"))
+    prep_manifest_checksum = prep_manifest["manifest_checksum"]
+    seq_manifest_checksum = _sha256(dataset["base_objects"][f"{SEQ_PREFIX}/prep/sequence_manifest.json"])
+
+    def _run_real_timexer_for_window(w: dict[str, Any]) -> dict[str, Any]:
+        wid = int(w["window_id"])
+        fold_id = f"w{wid}"
+        version = f"{cohort}-{fold_id}"
+        rank_scores, targets, dates, symbols, markets, known_dates, train_known_max = _deterministic_scores(
+            dataset, model_name="TimeXer", window=w, use_real_tree=False
+        )
+        oof_rows = [
+            {
+                "date": str(d),
+                "symbol": str(s),
+                "market": str(m),
+                "target": float(t),
+                "label_known_date": str(lk),
+            }
+            for d, s, m, t, lk in zip(dates, symbols, markets, targets, known_dates)
+        ]
+        eligible_by_date: dict[str, int] = {}
+        for d in dates:
+            eligible_by_date[str(d)] = eligible_by_date.get(str(d), 0) + 1
+
+        def _fake_materialize(_bucket: Any, _payload: dict, directory: Path):
+            target = directory / "canonical/prep/eligible_market_dates.json"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(json.dumps({}), encoding="utf-8")
+            return {**prep_manifest, "source_feature_date_min": w["train_start"]}, eligible_by_date
+
+        def _fake_train(job: dict, _temp: Path, *, device: str = "cuda", full_fit: bool = False):
+            return {
+                "checkpoint": {"state_dict": {"w": [float(wid + 1), 2.0]}},
+                "oof_scores": np.asarray(rank_scores, dtype=np.float64),
+                "oof_rows": oof_rows,
+                "report": {
+                    "device": device,
+                    "torch_float32_matmul_precision": "high",
+                    "checkpoint_selection": "best_val_ic",
+                    "training_signal_date_min": w["train_start"],
+                    "training_signal_date_max": w["train_end"],
+                    "train_rows": 100,
+                    "selected_epochs": 5,
+                    "training_label_known_max": train_known_max,
+                },
+            }
+
+        monkeypatch.setattr(timexer_job, "materialize_inputs", _fake_materialize)
+        monkeypatch.setattr(timexer_training, "train", _fake_train)
+
+        tx_payload = {
+            "generation_mode": "purged_oof",
+            "version": version,
+            "output_model_version": version,
+            "cohort_id": cohort,
+            "fold_id": fold_id,
+            "window_id": wid,
+            "gcs_prefix": PREP_PREFIX,
+            "run_date": dataset["days"][-1],
+            "train_start": w["train_start"],
+            "train_end": w["train_end"],
+            "test_start": w["test_start"],
+            "test_end": w["test_end"],
+            "exogenous": True,
+            "settings": {"feature_history_schema": feature_sem, "epochs": 5},
+            "dataset_snapshot": {
+                "manifest_path": f"{PREP_PREFIX}/prep/manifest.json",
+                "manifest_checksum": prep_manifest_checksum,
+            },
+        }
+        return timexer_job.run(tx_payload, bucket=bucket)
+
+    tx_results: dict[int, dict[str, Any]] = {}
+    fold_results: dict[int, dict[str, Any]] = {}
+    model_coverage = {"requested_models": ["TimeXer"], "active8_models": ["TimeXer"], "unsupported_models": []}
+    for w in dataset["windows"]:
+        wid = int(w["window_id"])
+        tx_res = _run_real_timexer_for_window(w)
+        # Assert REAL timexer_job.run() nests checkpoint identity under `saved` (no top-level artifact_path/metadata_path)
+        assert isinstance(tx_res.get("saved"), dict)
+        assert "artifact_path" not in tx_res
+        assert "metadata_path" not in tx_res
+        assert "checksum" not in tx_res
+        assert tx_res["saved"]["weights_path"].endswith("/model.pt")
+        assert tx_res["saved"]["metadata_path"].endswith("/metadata.json")
+        assert len(tx_res["saved"]["checksum"]) == 64
+
+        tx_results[wid] = tx_res
+        tracking = tx_res["ic_tracking"]["TimeXer"]
+        oof_art = tx_res["oof_artifact"]
+        cpcv = tracking["model_cpcv"]
+        fold_res = {
+            "window_id": wid,
+            "train_range": [w["train_start"], w["train_end"]],
+            "test_range": [w["test_start"], w["test_end"]],
+            "model_coverage": model_coverage,
+            "source_prep_gcs_prefix": PREP_PREFIX,
+            "source_prep_manifest_checksum": prep_manifest_checksum,
+            "source_producer_source_sha": PRODUCER_SHA,
+            "source_sequence_gcs_prefix": SEQ_PREFIX,
+            "source_sequence_manifest_checksum": seq_manifest_checksum,
+            "TimeXer_result": tx_res,
+            "model_metrics": {
+                "TimeXer": {
+                    "status": "ready",
+                    "oos_ic": tracking["oos_ic"],
+                    "oof_artifact": oof_art["path"],
+                    "artifact_checksum": oof_art["payload_checksum"],
+                    "coverage": float(cpcv.get("coverage_gate_value") or cpcv.get("coverage_mean") or 1.0),
+                    "coverage_gate_semantics": str(cpcv.get("coverage_gate_semantics") or "coverage_mean"),
+                    "coverage_mode": str((cpcv.get("policy") or {}).get("coverage_mode") or "sequence_window"),
+                }
+            },
+            "oof_fold_ready": True,
+        }
+        fold_results[wid] = fold_res
+        sealed = recovery.write_sealed_fold_completion_record(
+            bucket,
+            fold_result=fold_res,
+            window=w,
+            models=["TimeXer"],
+            challenger_models=[],
+            challenger_slots={},
+            cohort_id=cohort,
+            prep_prefix=PREP_PREFIX,
+            prep_manifest_checksum=prep_manifest_checksum,
+            sequence_prefix=SEQ_PREFIX,
+            sequence_manifest_checksum=seq_manifest_checksum,
+            producer_source_sha=PRODUCER_SHA,
+            feature_semantic_version=feature_sem,
+        )
+        assert sealed["artifact_count"] == 4  # npz + evidence.json + saved.weights_path + saved.metadata_path
+        rec = json.loads(bucket.blob(sealed["path"]).download_as_bytes().decode("utf-8"))
+        assert tx_res["saved"]["weights_path"] in rec["artifacts"]
+        assert tx_res["saved"]["metadata_path"] in rec["artifacts"]
+        assert rec["artifacts"][tx_res["saved"]["weights_path"]] == tx_res["saved"]["checksum"]
+
+    # Clean recovery restores both w0 and w1 verbatim
+    r33_lineage = {"producer_source_sha": PRODUCER_SHA, "feature_semantic_version": feature_sem}
+    clean_diag: dict[int, str] = {}
+    recovered_clean = recovery.recover_completed_oof_windows(
+        bucket=bucket,
+        requested_windows=dataset["windows"],
+        models=["TimeXer"],
+        cohort_id=cohort,
+        prep_prefix=PREP_PREFIX,
+        prep_manifest_checksum=prep_manifest_checksum,
+        sequence_prefix=SEQ_PREFIX,
+        sequence_manifest_checksum=seq_manifest_checksum,
+        model_coverage=model_coverage,
+        r33_lineage=r33_lineage,
+        challenger_models=[],
+        challenger_slots={},
+        require_challengers_for_recovery=True,
+        recovery_diagnostics=clean_diag,
+    )
+    assert sorted(recovered_clean) == [0, 1]
+    assert clean_diag == {}
+
+    # Missing or corrupt saved.weights_path / saved.metadata_path on w1 reruns ONLY w1 (w0 still recovered!)
+    all_files = _collect_combined_outbox_bytes(staged_dir, outbox_dir, set(dataset["base_objects"]))
+    w1_weights = tx_results[1]["saved"]["weights_path"]
+    w1_meta = tx_results[1]["saved"]["metadata_path"]
+    for label, target_path, mode in (
+        ("delete_weights", w1_weights, "delete"),
+        ("corrupt_weights", w1_weights, "corrupt"),
+        ("delete_meta", w1_meta, "delete"),
+        ("corrupt_meta", w1_meta, "corrupt"),
+    ):
+        mutated = dict(all_files)
+        if mode == "delete":
+            del mutated[target_path]
+        else:
+            mutated[target_path] = b"corrupted-timexer-artifact"
+        _s_m, b_m, _st_m, _ob_m = _make_real_shim_bucket(
+            tmp_path / f"tx_mut_{label}",
+            dataset,
+            cohort_id=cohort,
+            window_ids=(0, 1),
+            staged_resume_files=mutated,
+        )
+        diag: dict[int, str] = {}
+        rec_mut = recovery.recover_completed_oof_windows(
+            bucket=b_m,
+            requested_windows=dataset["windows"],
+            models=["TimeXer"],
+            cohort_id=cohort,
+            prep_prefix=PREP_PREFIX,
+            prep_manifest_checksum=prep_manifest_checksum,
+            sequence_prefix=SEQ_PREFIX,
+            sequence_manifest_checksum=seq_manifest_checksum,
+            model_coverage=model_coverage,
+            r33_lineage=r33_lineage,
+            challenger_models=[],
+            challenger_slots={},
+            require_challengers_for_recovery=True,
+            recovery_diagnostics=diag,
+        )
+        assert sorted(rec_mut) == [0], f"{label}: expected only w0 recovered, got {sorted(rec_mut)}"
+        assert 1 in diag and diag[1], f"{label}: expected diagnostic for w1"
+
+
+@pytest.mark.parametrize(
+    "seq_model,mutation",
+    [
+        ("PatchTST", "delete"),
+        ("PatchTST", "corrupt"),
+        ("iTransformer", "delete"),
+        ("iTransformer", "corrupt"),
+    ],
+)
+def test_suggestion_2_sequence_fold_model_artifact_pinned_and_corruption_reruns_only_affected_fold(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    seq_model: str,
+    mutation: str,
+) -> None:
+    """Claude Ruling Suggestion 2: PatchTST and iTransformer `fold_model_artifact` MUST be pinned in the
+    sealed fold manifest, and deleting/corrupting it on w1 triggers rerunning ONLY w1 while w0 & w2 reuse."""
+    dataset = _build_small_7fold_dataset(n_folds=3)
+    cohort = f"active8-oof-card1066-seq-{seq_model.lower()}-{mutation}"
+    orch = _raw_orchestrator()
+    payload = _base_payload(
+        dataset,
+        cohort_id=cohort,
+        concurrent_windows=1,
+        fold_by_fold=True,
+        challenger_tail_cap_s=mc.compute_colab_challenger_tail_cap_s(7, 1),
+        challenger_tail_cap_fail_closed=True,
+    )
+    req_families, req_challengers = resolve_required_oof_models_from_request(payload, repo_root=REPO_ROOT)
+    allowed = derive_allowed_outbox_prefixes_from_shim(
+        run_mode="oof",
+        cohort_id=cohort,
+        prep_prefix=PREP_PREFIX,
+        window_ids=(0, 1, 2),
+        repo_root=REPO_ROOT,
+    )
+
+    _su, bu, stu, obu = _make_real_shim_bucket(tmp_path / "base", dataset, cohort_id=cohort, window_ids=(0, 1, 2))
+    _install_30model_fakes(monkeypatch, bucket=bu, dataset=dataset, trace=[], cohort_id=cohort)
+    res_u = orch(payload)
+    assert res_u["aggregate"]["oof_cohort_ready"] is True
+    files_u = _collect_combined_outbox_bytes(stu, obu, set(dataset["base_objects"]))
+    manifest_u = json.loads(files_u[f"walk_forward/oof_cohorts/{cohort}/manifest.json"].decode("utf-8"))
+
+    # Verify BOTH PatchTST and iTransformer fold_model_artifact paths are pinned in sealed record w1
+    w1_rec_rel = recovery.fold_completion_record_path(cohort, 1)
+    w1_rec = json.loads(files_u[w1_rec_rel].decode("utf-8"))
+    for m in ("PatchTST", "iTransformer"):
+        fma = w1_rec["fold_result"][f"{m}_result"]["fold_model_artifact"]
+        assert isinstance(fma, dict) and fma["path"] in w1_rec["artifacts"]
+        assert w1_rec["artifacts"][fma["path"]] == fma["checksum"]
+
+    # Build w0+w1+w2 staged files and mutate target sequence model's fold_model_artifact in w1
+    staged_files: dict[str, bytes] = {}
+    for wid in (0, 1, 2):
+        rec_rel = recovery.fold_completion_record_path(cohort, wid)
+        rec = json.loads(files_u[rec_rel].decode("utf-8"))
+        staged_files[rec_rel] = files_u[rec_rel]
+        for art_rel in rec["artifacts"]:
+            staged_files[art_rel] = files_u[art_rel]
+
+    target_fma = w1_rec["fold_result"][f"{seq_model}_result"]["fold_model_artifact"]["path"]
+    assert target_fma in staged_files
+    if mutation == "delete":
+        del staged_files[target_fma]
+    else:
+        staged_files[target_fma] = b"corrupted-nf-safetensors-zip"
+
+    # Runner select_oof_resume_artifacts rejects w1 while preserving w0 and w2
+    corrupt_dir = _materialize_dir(tmp_path / "corrupt_outbox", staged_files)
+    plan = select_oof_resume_artifacts(
+        corrupt_dir,
+        cohort_id=cohort,
+        prep_prefix=PREP_PREFIX,
+        required_families=req_families,
+        required_challengers=req_challengers,
+        window_ids=(0, 1, 2),
+        allowed_outbox_prefixes=allowed,
+        repo_root=REPO_ROOT,
+    )
+    assert plan.complete_windows == (0, 2)
+    assert plan.partial_windows_skipped == (1,)
+
+    # Even if directly staged onto VM, orchestrator recomputes ONLY w1 (0 recomputation on w0 & w2)
+    _sr, br, str_, obr = _make_real_shim_bucket(
+        tmp_path / "resumed", dataset, cohort_id=cohort, window_ids=(0, 1, 2), staged_resume_files=staged_files
+    )
+    trace_r: list[dict[str, Any]] = []
+    _install_30model_fakes(monkeypatch, bucket=br, dataset=dataset, trace=trace_r, cohort_id=cohort)
+    res_r = orch(payload)
+    assert res_r["aggregate"]["oof_cohort_ready"] is True
+    assert res_r["aggregate"]["reused_fold_ids"] == [0, 2]
+    assert res_r["aggregate"]["new_fold_ids"] == [1]
+    assert [e for e in trace_r if e["wid"] in {0, 2}] == []
+    assert {e["wid"] for e in trace_r} == {1}
+
+    files_r = _collect_combined_outbox_bytes(str_, obr, set(dataset["base_objects"]))
+    manifest_r = json.loads(files_r[f"walk_forward/oof_cohorts/{cohort}/manifest.json"].decode("utf-8"))
+    _assert_manifest_parity(manifest_u, manifest_r)
+
+
+def test_dlinear_saved_return_shape_pins_cleanly_in_collect_fold_artifacts_manifest(tmp_path: Path) -> None:
+    """Verify DLinear's real `saved` return dict (`modal_app.py:train_dlinear_universal`) seals cleanly."""
+    dataset = _build_small_7fold_dataset(n_folds=1)
+    cohort = "active8-oof-card1066-dlinear-seal"
+    _store, bucket, _st, _ob = _make_real_shim_bucket(tmp_path / "dl", dataset, cohort_id=cohort, window_ids=(0,))
+    w = dataset["windows"][0]
+    version = f"{cohort}-w0"
+    oof_raw = b"fake-dlinear-oof-bytes"
+    oof_sha = _sha256(oof_raw)
+    oof_path = f"{PREP_PREFIX}/oof/{cohort}/w0/dlinear.npz"
+    w_raw = b"fake-dlinear-weights"
+    w_sha = _sha256(w_raw)
+    w_path = f"universal/dlinear/{version}.pt"
+    m_path = f"universal/dlinear/metadata_{version}.json"
+    bucket.blob(oof_path).upload_from_string(oof_raw)
+    bucket.blob(w_path).upload_from_string(w_raw)
+    bucket.blob(m_path).upload_from_string(json.dumps({"model_name": "DLinear", "version": version}))
+
+    fold_result = {
+        "model_metrics": {
+            "DLinear": {"status": "ready", "oof_artifact": oof_path, "artifact_checksum": oof_sha}
+        },
+        "DLinear_result": {
+            "saved": {"weights_path": w_path, "metadata_path": m_path, "checksum": w_sha},
+            "version": version,
+            "type": "dlinear_universal",
+        },
+    }
+    artifacts = recovery._collect_fold_artifacts_manifest(
+        bucket,
+        fold_result=fold_result,
+        models=["DLinear"],
+        challenger_pairs=[],
+        prep_prefix=PREP_PREFIX,
+        cohort_id=cohort,
+        fold_id="w0",
+    )
+    assert artifacts[oof_path] == oof_sha
+    assert artifacts[w_path] == w_sha
+    assert m_path in artifacts
+
+
+@pytest.mark.parametrize("seal_fail_mode", ["write_raises", "missing_artifact_in_seal"])
+def test_must_fix_2_colab_fold_seal_failure_fails_closed_immediately_and_blocks_run_job(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    seal_fail_mode: str,
+) -> None:
+    """CR r2 Must-Fix 2: In Colab mode, if sealing fails after all 30 models finish a fold, STOP
+    immediately on that fold with `fold_seal_failed:w<N>:<reason>` (non-ok OOF status, no manifest.json,
+    later folds never start, prior folds stay sealed, `run_job` raises `OofOrchestratorRunError`)."""
+    from scripts.r33_colab.shim.run_job import _verify_oof_orchestrator_result
+
+    dataset = _build_small_7fold_dataset(n_folds=3)
+    cohort = f"active8-oof-card1066-seal-fail-{seal_fail_mode}"
+    _store, bucket, staged_dir, outbox_dir = _make_real_shim_bucket(
+        tmp_path / f"seal_fail_{seal_fail_mode}", dataset, cohort_id=cohort, window_ids=(0, 1, 2)
+    )
+    trace: list[dict[str, Any]] = []
+    _install_30model_fakes(monkeypatch, bucket=bucket, dataset=dataset, trace=trace, cohort_id=cohort)
+
+    real_write_seal = recovery.write_sealed_fold_completion_record
+
+    def _fail_w1_seal(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        wid = int(kwargs["window"]["window_id"])
+        if wid == 1:
+            if seal_fail_mode == "write_raises":
+                raise RuntimeError("simulated_outbox_write_error")
+            # Simulate missing TimeXer weight right before sealing w1
+            tx_saved = kwargs["fold_result"]["TimeXer_result"]["saved"]
+            bucket.blob(tx_saved["weights_path"]).delete()
+        return real_write_seal(*args, **kwargs)
+
+    monkeypatch.setattr(recovery, "write_sealed_fold_completion_record", _fail_w1_seal)
+    orch = _raw_orchestrator()
+    payload = _base_payload(
+        dataset,
+        cohort_id=cohort,
+        concurrent_windows=1,
+        fold_by_fold=True,
+        challenger_tail_cap_s=mc.compute_colab_challenger_tail_cap_s(7, 1),
+        challenger_tail_cap_fail_closed=True,
+    )
+    res = orch(payload)
+    monkeypatch.setattr(recovery, "write_sealed_fold_completion_record", real_write_seal)
+
+    assert res["status"] == "failed"
+    assert res["failed_window_id"] == 1
+    assert res["fold_id"] == "w1"
+    assert str(res["error"]).startswith("fold_seal_failed:w1:")
+    if seal_fail_mode == "write_raises":
+        assert "simulated_outbox_write_error" in res["error"]
+    else:
+        assert "FileNotFoundError" in res["error"]
+
+    # run_job fail-closed verification MUST reject this non-ok return
+    oof_ok, oof_err, oof_status = _verify_oof_orchestrator_result(res)
+    assert oof_ok is False
+    assert oof_status == "failed"
+    assert oof_err is not None and "fold_seal_failed:w1:" in oof_err
+
+    # w2 must NEVER have started; NO manifest.json written; w0 remains sealed, w1 is NOT sealed
+    assert {e["wid"] for e in trace} == {0, 1}, f"w2 must not run after w1 seal failure: {trace}"
+    files = _collect_combined_outbox_bytes(staged_dir, outbox_dir, set(dataset["base_objects"]))
+    assert f"walk_forward/oof_cohorts/{cohort}/manifest.json" not in files
+    assert recovery.fold_completion_record_path(cohort, 0) in files
+    assert recovery.fold_completion_record_path(cohort, 1) not in files
+
+    # Resuming after fixing the seal bug reuses w0 with 0 recomputation and finishes w1 + w2 cleanly!
+    _sr, br, str_, obr = _make_real_shim_bucket(
+        tmp_path / f"seal_resume_{seal_fail_mode}",
+        dataset,
+        cohort_id=cohort,
+        window_ids=(0, 1, 2),
+        staged_resume_files=files,
+    )
+    trace_r: list[dict[str, Any]] = []
+    _install_30model_fakes(monkeypatch, bucket=br, dataset=dataset, trace=trace_r, cohort_id=cohort)
+    res_r = orch(payload)
+    assert res_r["aggregate"]["oof_cohort_ready"] is True
+    assert res_r["aggregate"]["reused_fold_ids"] == [0]
+    assert res_r["aggregate"]["new_fold_ids"] == [1, 2]
+    assert [e for e in trace_r if e["wid"] == 0] == []
+
+
+@pytest.mark.parametrize(
+    "slot_name,model_alias",
+    [
+        ("tabm_mkt9", "TabM_MKT9"),
+        ("et_mkt16", "ExtraTrees_MKT16"),
+        ("lgbm_noetf", "LightGBM_NOETF"),
+        ("master_resid3", "MASTER_RESID3"),
+    ],
+)
+def test_suggestion_1_colab_challenger_fails_twice_stops_immediately_and_resumes_cleanly(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    slot_name: str,
+    model_alias: str,
+) -> None:
+    """Claude Ruling Suggestion 1: In Colab mode, when ANY challenger fails twice (non-timeout, e.g. OOM),
+    STOP immediately on that fold, report fold + model + reason clearly, keep prior folds sealed, write
+    NO manifest.json, and ensure resume reruns ONLY from that fold onward."""
+    from scripts.r33_colab.shim.run_job import _verify_oof_orchestrator_result
+
+    dataset = _build_small_7fold_dataset(n_folds=3)
+    cohort = f"active8-oof-card1066-ch2-{slot_name}"
+    _store, bucket, staged_dir, outbox_dir = _make_real_shim_bucket(
+        tmp_path / f"ch2_{slot_name}", dataset, cohort_id=cohort, window_ids=(0, 1, 2)
+    )
+    trace: list[dict[str, Any]] = []
+    attempts_map: dict[tuple[str, int], int] = {}
+    _install_30model_fakes(
+        monkeypatch,
+        bucket=bucket,
+        dataset=dataset,
+        trace=trace,
+        cohort_id=cohort,
+        fail_challenger={(model_alias, 1): ["CUDA out of memory", "CUDA out of memory"]},
+        challenger_attempt_counts=attempts_map,
+    )
+    orch = _raw_orchestrator()
+    payload = _base_payload(
+        dataset,
+        cohort_id=cohort,
+        concurrent_windows=1,
+        fold_by_fold=True,
+        challenger_tail_cap_s=mc.compute_colab_challenger_tail_cap_s(7, 1),
+        challenger_tail_cap_fail_closed=True,
+    )
+    res = orch(payload)
+
+    assert attempts_map[(model_alias, 1)] == 2
+    assert res["status"] == "failed"
+    assert res["failed_window_id"] == 1
+    assert res["fold_id"] == "w1"
+    assert res["failed_slot"] == slot_name
+    assert res["failed_model"] == model_alias
+    assert res["attempts"] == 2
+    assert res["failure_reason"] == "CUDA out of memory"
+    assert res["error"] == f"challenger_failed_twice:w1:{model_alias}:CUDA out of memory"
+
+    # run_job fail-closed verification MUST reject this non-ok return
+    oof_ok, oof_err, oof_status = _verify_oof_orchestrator_result(res)
+    assert oof_ok is False
+    assert oof_status == "failed"
+    assert oof_err is not None and f"challenger_failed_twice:w1:{model_alias}:CUDA out of memory" in oof_err
+
+    # w2 must NEVER start; NO manifest.json written; w0 sealed cleanly, w1 NOT sealed
+    assert {e["wid"] for e in trace} == {0, 1}, f"w2 must not run after w1 challenger failure: {trace}"
+    files = _collect_combined_outbox_bytes(staged_dir, outbox_dir, set(dataset["base_objects"]))
+    assert f"walk_forward/oof_cohorts/{cohort}/manifest.json" not in files
+    assert recovery.fold_completion_record_path(cohort, 0) in files
+    assert recovery.fold_completion_record_path(cohort, 1) not in files
+
+    # Resuming reuses w0 with 0 recomputation and runs w1 + w2 cleanly to completion
+    _sr, br, str_, obr = _make_real_shim_bucket(
+        tmp_path / f"ch2_resume_{slot_name}",
+        dataset,
+        cohort_id=cohort,
+        window_ids=(0, 1, 2),
+        staged_resume_files=files,
+    )
+    trace_r: list[dict[str, Any]] = []
+    _install_30model_fakes(monkeypatch, bucket=br, dataset=dataset, trace=trace_r, cohort_id=cohort)
+    res_r = orch(payload)
+    assert res_r["aggregate"]["oof_cohort_ready"] is True
+    assert res_r["aggregate"]["reused_fold_ids"] == [0]
+    assert res_r["aggregate"]["new_fold_ids"] == [1, 2]
+    assert [e for e in trace_r if e["wid"] == 0] == []
+    assert {e["wid"] for e in trace_r} == {1, 2}
+
+
+def test_suggestion_1_colab_single_failure_recovers_on_retry_and_modal_double_failure_untouched(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Verify:
+      1. In Colab mode, a challenger failing ONCE (attempt 1) and succeeding on attempt 2 recovers & seals cleanly.
+      2. In Modal mode (`fold_by_fold=False`), a challenger failing TWICE stays 100% untouched: continues all folds,
+         publishes manifest.json, keeps `oof_cohort_ready=True`, and records `status=failed, attempts=2`."""
+    dataset = _build_small_7fold_dataset(n_folds=3)
+    orch = _raw_orchestrator()
+
+    # Part 1: Colab single transient failure -> recovers on attempt 2
+    cohort_retry = "active8-oof-card1066-colab-retry-ok"
+    _sc, bc, stc, obc = _make_real_shim_bucket(tmp_path / "colab_retry", dataset, cohort_id=cohort_retry, window_ids=(0, 1, 2))
+    retry_counts: dict[tuple[str, int], int] = {}
+    _install_30model_fakes(
+        monkeypatch,
+        bucket=bc,
+        dataset=dataset,
+        trace=[],
+        cohort_id=cohort_retry,
+        fail_challenger={
+            ("TabM_MKT9", 1): ["transient_oom_attempt_1"],
+            ("LightGBM_NOETF", 1): ["transient_io_attempt_1"],
+        },
+        challenger_attempt_counts=retry_counts,
+    )
+    payload_colab = _base_payload(
+        dataset,
+        cohort_id=cohort_retry,
+        concurrent_windows=1,
+        fold_by_fold=True,
+        challenger_tail_cap_s=mc.compute_colab_challenger_tail_cap_s(7, 1),
+        challenger_tail_cap_fail_closed=True,
+    )
+    res_c = orch(payload_colab)
+    assert res_c["aggregate"]["oof_cohort_ready"] is True
+    assert retry_counts[("TabM_MKT9", 1)] == 2
+    assert retry_counts[("LightGBM_NOETF", 1)] == 2
+    files_c = _collect_combined_outbox_bytes(stc, obc, set(dataset["base_objects"]))
+    assert recovery.fold_completion_record_path(cohort_retry, 1) in files_c
+
+    # Part 2: Modal mode (fold_by_fold unset/False) double failure MUST remain 100% untouched!
+    cohort_modal = "active8-oof-card1066-modal-ch2-untouched"
+    _sm, bm, stm, obm = _make_real_shim_bucket(tmp_path / "modal_ch2", dataset, cohort_id=cohort_modal, window_ids=(0, 1, 2))
+    modal_counts: dict[tuple[str, int], int] = {}
+    _install_30model_fakes(
+        monkeypatch,
+        bucket=bm,
+        dataset=dataset,
+        trace=[],
+        cohort_id=cohort_modal,
+        fail_challenger={("TabM_MKT9", 1): ["CUDA out of memory", "CUDA out of memory"]},
+        challenger_attempt_counts=modal_counts,
+    )
+    payload_modal = _base_payload(dataset, cohort_id=cohort_modal, concurrent_windows=3)
+    res_m = orch(payload_modal)
+    assert modal_counts[("TabM_MKT9", 1)] == 2
+    assert res_m["aggregate"]["oof_cohort_ready"] is True
+    files_m = _collect_combined_outbox_bytes(stm, obm, set(dataset["base_objects"]))
+    assert f"walk_forward/oof_cohorts/{cohort_modal}/manifest.json" in files_m
+    assert not any(p.startswith(f"walk_forward/oof_cohorts/{cohort_modal}/fold_results/") for p in files_m)
+    manifest_m = json.loads(files_m[f"walk_forward/oof_cohorts/{cohort_modal}/manifest.json"].decode("utf-8"))
+    w1_tabm = manifest_m["windows"][1]["challenger_metrics"]["tabm_mkt9"]
+    assert w1_tabm["status"] == "failed"
+    assert w1_tabm["reason"] == "CUDA out of memory"
+    assert w1_tabm["attempts"] == 2

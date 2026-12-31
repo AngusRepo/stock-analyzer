@@ -423,13 +423,16 @@ def _collect_fold_artifacts_manifest(
             res = fold_result.get("TimeXer_result")
             if not isinstance(res, dict):
                 raise ValueError(f"fold_seal_timexer_result_missing:{fold_id}")
-            _pin(str(res.get("artifact_path") or ""), expected_sha=res.get("checksum"))
-            _pin(str(res.get("metadata_path") or ""))
+            saved = res.get("saved") if isinstance(res.get("saved"), dict) else {}  # timexer_job.run nests checkpoint identity
+            _pin(str(saved.get("weights_path") or ""), expected_sha=saved.get("checksum"))
+            _pin(str(saved.get("metadata_path") or ""))
         elif model_name in SEQUENCE_MODELS:
             ev_path = _fold_evidence_path(prep_prefix, cohort_id, fold_id, model_name)
             res = fold_result.get(f"{model_name}_result")
-            res_meta_path = str((res or {}).get("metadata_path") or "").strip() if isinstance(res, dict) else ""
-            res_art_path = str((res or {}).get("artifact_path") or "").strip() if isinstance(res, dict) else ""
+            if not isinstance(res, dict):
+                raise ValueError(f"fold_seal_sequence_result_missing:{fold_id}:{model_name}")
+            res_meta_path = str(res.get("metadata_path") or "").strip()
+            res_art_path = str(res.get("artifact_path") or "").strip()
             if bucket.blob(ev_path).exists():
                 _pin(ev_path)
             elif res_meta_path:
@@ -438,14 +441,29 @@ def _collect_fold_artifacts_manifest(
                 raise ValueError(f"fold_seal_sequence_evidence_missing:{fold_id}:{model_name}")
             if res_meta_path and res_meta_path not in artifacts:
                 _pin(res_meta_path)
-            if res_art_path:
-                _pin(res_art_path, expected_sha=(res or {}).get("checksum"))
+            fold_model_artifact = res.get("fold_model_artifact")
+            if isinstance(fold_model_artifact, dict):
+                _pin(
+                    str(fold_model_artifact.get("path") or ""),
+                    expected_sha=fold_model_artifact.get("checksum"),
+                )
+            elif res_art_path:
+                _pin(res_art_path, expected_sha=res.get("checksum"))
+            else:
+                raise ValueError(f"fold_seal_sequence_model_artifact_missing:{fold_id}:{model_name}")
+            asof_artifact = res.get("asof_prediction_artifact")
+            if isinstance(asof_artifact, dict) and str(asof_artifact.get("path") or "").strip():
+                _pin(str(asof_artifact["path"]))
         else:
             res = fold_result.get(f"{model_name}_result")
             if not isinstance(res, dict):
                 raise ValueError(f"fold_seal_family_result_missing:{fold_id}:{model_name}")
-            _pin(str(res.get("artifact_path") or ""), expected_sha=res.get("checksum"))
-            _pin(str(res.get("metadata_path") or ""))
+            saved = res.get("saved") if isinstance(res.get("saved"), dict) else {}  # DLinear nests checkpoint identity under saved
+            _pin(
+                str(res.get("artifact_path") or saved.get("weights_path") or ""),
+                expected_sha=res.get("checksum") or saved.get("checksum"),
+            )
+            _pin(str(res.get("metadata_path") or saved.get("metadata_path") or ""))
 
     challenger_metrics = fold_result.get("challenger_metrics") or {}
     if challenger_pairs and not isinstance(challenger_metrics, dict):
@@ -584,6 +602,17 @@ def purge_incomplete_fold_artifacts(
         if model_name in DENSE_SEQUENCE_MODELS:
             ev_path = _fold_evidence_path(prep_prefix, cohort_id, fold_id, model_name)
             candidates.append(ev_path)
+            if model_name in SEQUENCE_MODELS:
+                asof_path = f"{prep_prefix}/oof/{cohort_id}/{fold_id}/{slug}.asof-predictions.json"
+                candidates.append(asof_path)
+                try:
+                    if bucket.blob(asof_path).exists():
+                        asof_doc = json.loads(_load_bytes(bucket, asof_path).decode("utf-8").lstrip("\ufeff"))
+                        model_ref = (asof_doc or {}).get("model")
+                        if isinstance(model_ref, dict) and str(model_ref.get("path") or "").strip():
+                            candidates.append(str(model_ref["path"]).strip())
+                except Exception:  # noqa: BLE001
+                    pass
             if model_name == "TimeXer":
                 try:
                     if bucket.blob(ev_path).exists():
@@ -882,6 +911,18 @@ def _try_recover_sealed_fold(
                 return None, f"model_source_not_pinned:{model_name}:{source_path}"
             if metadata_path and metadata_path not in artifacts:
                 return None, f"model_metadata_not_pinned:{model_name}:{metadata_path}"
+            if model_name in SEQUENCE_MODELS:
+                seq_res = fold_result.get(f"{model_name}_result")
+                fma = seq_res.get("fold_model_artifact") if isinstance(seq_res, dict) else None
+                fma_path = str((fma or {}).get("path") or "").strip() if isinstance(fma, dict) else ""
+                if fma_path:
+                    if fma_path not in artifacts:
+                        return None, f"sequence_fold_model_not_pinned:{model_name}:{fma_path}"
+                    fma_sha = _normalize_sha256((fma or {}).get("checksum"))
+                    if len(fma_sha) != 64 or _normalize_sha256(artifacts.get(fma_path)) != fma_sha:
+                        return None, f"sequence_fold_model_checksum_mismatch:{model_name}:{fma_path}"
+                elif not source_path:
+                    return None, f"sequence_fold_model_missing:{model_name}"
 
         for slot_name, alias in req_challenger_pairs:
             declared_ch = challenger_metrics.get(slot_name)

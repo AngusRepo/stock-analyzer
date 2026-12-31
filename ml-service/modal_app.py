@@ -4368,6 +4368,67 @@ def walk_forward_orchestrator(payload: dict) -> dict:
         from app.market_conditioner import run_challenger
         return await run_challenger(trainer, slot_payload, market_state["blocks"], **gated)
 
+    class _ColabFoldSealError(RuntimeError):
+        def __init__(self, *, window_id: int, reason: str) -> None:
+            self.window_id = int(window_id)
+            self.reason = str(reason)
+            super().__init__(f"fold_seal_failed:w{self.window_id}:{self.reason}")
+
+    class _ColabChallengerFailedError(RuntimeError):
+        def __init__(
+            self,
+            *,
+            window_id: int,
+            slot_name: str,
+            model_name: str,
+            reason: str,
+            attempts: int,
+        ) -> None:
+            self.window_id = int(window_id)
+            self.slot_name = str(slot_name)
+            self.model_name = str(model_name)
+            self.reason = str(reason)
+            self.attempts = int(attempts)
+            super().__init__(
+                f"challenger_failed_twice:w{self.window_id}:{self.model_name}:{self.reason}"
+            )
+
+    def _challenger_alias(slot_name: str) -> str:
+        slot_cfg = (challenger_slots.get(slot_name) or {}).get("payload_config") or {}
+        alias = str(slot_cfg.get("oof_model_alias") or "").strip()
+        if not alias:
+            from app.alpha_model_roster import R33_CHALLENGER_SLOTS
+            alias = str(R33_CHALLENGER_SLOTS.get(slot_name) or "").strip()
+        return alias or str(slot_name)
+
+    async def _run_colab_non_market_challenger(
+        trainer,
+        slot_payload: dict,
+        *,
+        slot_name: str,
+        wid: int,
+    ) -> dict:
+        """Colab fold-by-fold only: retry a failed non-market challenger once (CHALLENGER_ATTEMPTS=2)."""
+        from app.market_conditioner import CHALLENGER_ATTEMPTS
+
+        alias = str(slot_payload.get("oof_model_alias") or _challenger_alias(slot_name))
+        attempts = 0
+        while True:
+            attempts += 1
+            try:
+                res = await trainer.remote.aio(slot_payload)
+            except Exception as exc:  # noqa: BLE001
+                res = {"error": str(exc) or type(exc).__name__}
+            res = res if isinstance(res, dict) else {}
+            if res.get("unsupported"):
+                return {**res, "attempts": attempts}
+            if challenger_metric(res)["status"] == "ready" or attempts >= CHALLENGER_ATTEMPTS:
+                return {**res, "attempts": attempts}
+            print(
+                f"[ColabChallenger] {alias} w{wid} failed "
+                f"({str(res.get('error') or 'oof_artifact_missing')[:200]}); sending it once more"
+            )
+
     def _challenger_outcome(r) -> dict:
         outcome = ({"status": "unsupported", "reason": r["unsupported"]}
                    if isinstance(r, dict) and r.get("unsupported") else challenger_metric(r))
@@ -4536,8 +4597,16 @@ def walk_forward_orchestrator(payload: dict) -> dict:
                 # market challenger does.
                 family_payload = (active8_model_payload(slot_config["challenger_model"], schema_version=profile_schema)
                                   if slot_config.get("data_variant") else {})
-                tasks.append(("challenger:" + name, trainer.remote.aio(
-                    {**train_payload, **family_payload, **slot_config, "oof_challenger": True})))
+                slot_call_payload = {**train_payload, **family_payload, **slot_config, "oof_challenger": True}
+                if fold_by_fold:
+                    tasks.append((
+                        "challenger:" + name,
+                        _run_colab_non_market_challenger(
+                            trainer, slot_call_payload, slot_name=name, wid=wid
+                        ),
+                    ))
+                else:
+                    tasks.append(("challenger:" + name, trainer.remote.aio(slot_call_payload)))
             else:
                 challenger_results[name] = {"status": "unsupported", "reason": "challenger_trainer_not_registered"}
         if tasks:
@@ -4726,6 +4795,26 @@ def walk_forward_orchestrator(payload: dict) -> dict:
                     r = await _run_one(w)
                     print(f"[WF-Orchestrator] Finished window {wid} "
                           f"(ic={[(k, v.get('oos_ic')) for k, v in r.get('model_metrics',{}).items()]})")
+                    # Claude Ruling Suggestion 1 (Colab only): if any non-market challenger exhausted
+                    # its retries (failed twice) on this fold, stop immediately before next fold.
+                    for slot_name in challenger_models:
+                        ch_out = (r.get("challenger_metrics") or {}).get(slot_name)
+                        if isinstance(ch_out, dict) and ch_out.get("status") != "ready":
+                            fail_model = _challenger_alias(slot_name)
+                            fail_reason = str(ch_out.get("reason") or "challenger_failed").strip()
+                            fail_attempts = int(ch_out.get("attempts") or 0)
+                            print(
+                                f"[WF-Orchestrator] w{wid} challenger {fail_model} (slot={slot_name}) "
+                                f"failed after {fail_attempts} attempt(s): {fail_reason}; "
+                                "stopping immediately (Colab fail-closed)"
+                            )
+                            raise _ColabChallengerFailedError(
+                                window_id=wid,
+                                slot_name=str(slot_name),
+                                model_name=fail_model,
+                                reason=fail_reason,
+                                attempts=fail_attempts,
+                            )
                     fold_deferred = list(market_state.get("deferred") or ())
                     if fold_deferred and fold_gate is not None:
                         fold_gate.champion_done.set()
@@ -4733,18 +4822,40 @@ def walk_forward_orchestrator(payload: dict) -> dict:
                             *[f for _, _, f in fold_deferred], return_exceptions=True
                         )
                         timed_out_slots: list[str] = []
+                        failed_market_slots: list[tuple[str, dict]] = []
                         for (_d_wid, name, _), outcome_raw in zip(fold_deferred, outcomes):
                             outcome = _challenger_outcome(outcome_raw)
                             r.setdefault("challenger_metrics", {})[name] = outcome
                             if is_tail_cap_exceeded_outcome(outcome):
                                 timed_out_slots.append(str(name))
+                            elif outcome.get("status") != "ready":
+                                failed_market_slots.append((str(name), outcome))
                         if tail_cap_fail_closed and timed_out_slots:
                             raise ChallengerTailCapExceededError(
                                 f"challenger_tail_cap_exceeded:w{wid}:"
                                 f"{','.join(sorted(timed_out_slots))}:tail_cap_s={tail_cap_s}"
                             )
-                    # Card #1066 SA Ruling #2: Write the sealed per-fold completion record LAST
-                    # (only after every base model & challenger artifact for this fold is on GCS/outbox).
+                        if failed_market_slots:
+                            fail_slot, fail_outcome = failed_market_slots[0]
+                            fail_model = _challenger_alias(fail_slot)
+                            fail_reason = str(fail_outcome.get("reason") or "challenger_failed").strip()
+                            fail_attempts = int(fail_outcome.get("attempts") or 0)
+                            print(
+                                f"[WF-Orchestrator] w{wid} market challenger {fail_model} (slot={fail_slot}) "
+                                f"failed after {fail_attempts} attempt(s): {fail_reason}; "
+                                "stopping immediately (Colab fail-closed)"
+                            )
+                            raise _ColabChallengerFailedError(
+                                window_id=wid,
+                                slot_name=fail_slot,
+                                model_name=fail_model,
+                                reason=fail_reason,
+                                attempts=fail_attempts,
+                            )
+                    # Card #1066 SA Ruling #2 & CR r2 Must-Fix 2: Write the sealed per-fold completion
+                    # record LAST (only after every base model & challenger artifact for this fold is on
+                    # GCS/outbox). On Colab mode, a sealing failure MUST fail-closed immediately so we
+                    # never swallow the bug and run remaining folds unsealed.
                     all_challengers_ready = all(
                         ((r.get("challenger_metrics") or {}).get(slot) or {}).get("status") == "ready"
                         for slot in challenger_models
@@ -4773,9 +4884,14 @@ def walk_forward_orchestrator(payload: dict) -> dict:
                             )
                         except Exception as seal_exc:  # noqa: BLE001
                             print(
-                                f"[WF-Orchestrator] w{wid} fold completion record not sealed "
-                                f"({type(seal_exc).__name__}: {seal_exc}); resume will recompute w{wid}"
+                                f"[WF-Orchestrator] w{wid} fold seal failed "
+                                f"({type(seal_exc).__name__}: {seal_exc}); "
+                                "stopping immediately (Colab fail-closed)"
                             )
+                            raise _ColabFoldSealError(
+                                window_id=wid,
+                                reason=f"{type(seal_exc).__name__}:{seal_exc}",
+                            ) from seal_exc
                     results.append(r)
                 finally:
                     for _, _, fut in list(market_state.get("deferred") or ()):
@@ -4883,7 +4999,30 @@ def walk_forward_orchestrator(payload: dict) -> dict:
             flush=True,
         )
 
-    new_results = asyncio.run(_orchestrate())
+    try:
+        new_results = asyncio.run(_orchestrate())
+    except _ColabFoldSealError as exc:
+        return {
+            "status": "failed",
+            "error": f"fold_seal_failed:w{exc.window_id}:{exc.reason}",
+            "cohort_id": cohort_id,
+            "failed_window_id": exc.window_id,
+            "fold_id": f"w{exc.window_id}",
+            "required_action": "resume_oof_cohort_to_recompute_failed_fold",
+        }
+    except _ColabChallengerFailedError as exc:
+        return {
+            "status": "failed",
+            "error": f"challenger_failed_twice:w{exc.window_id}:{exc.model_name}:{exc.reason}",
+            "cohort_id": cohort_id,
+            "failed_window_id": exc.window_id,
+            "fold_id": f"w{exc.window_id}",
+            "failed_slot": exc.slot_name,
+            "failed_model": exc.model_name,
+            "failure_reason": exc.reason,
+            "attempts": exc.attempts,
+            "required_action": "resume_oof_cohort_to_recompute_failed_fold",
+        }
     new_by_id = {int(row["window_id"]): row for row in new_results}
     all_results = [
         reused_windows.get(int(window["window_id"]))

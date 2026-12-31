@@ -88,12 +88,77 @@ UNPERSISTED_MODAL_SPAWN_ONLY_FIELDS: tuple[str, ...] = (
     "fs_force_refresh",
     "challenger_models",
     "challenger_models_disabled",
+    "challenger_tail_cap_s",
+    "challenger_tail_cap_fail_closed",
+    "fold_by_fold",
     "research_arms",
     "research_arms_disabled",
     "research_arms_deadline_utc",
     "expected_rows_per_family",
     "expected_rows_per_fold",
 )
+
+# Card #1066 (Item 3): Colab single-GPU fold-by-fold per-fold tail-cap formula constants.
+# Must stay in 1:1 parity with `ml-service/app/market_conditioner.py` (tested cross-module).
+# Grounded in Card #726 real A100 w6 measurements:
+#   - Tree market challengers (7 slots): max observed 590.4s (ExtraTrees_MKT18) -> 600s/slot.
+#   - GPU market challenger (1 slot: TabM_MKT9): observed 98.5s on A100 -> 600s/slot (>6x margin).
+#   - Market blocks build timeout: 1800s (modal_app.build_market_conditioner_block).
+#   - Retry budget: 2 attempts inside tail_cap_s.
+# Formula: max(3600, 1800 + 2 * (n_tree_market * 600 + n_gpu_market * 600))
+# Full R33 30-model roster (7 tree + 1 GPU): 1800 + 2 * (7*600 + 1*600) = 11400.0s (190 min / fold).
+COLAB_TREE_MARKET_CHALLENGER_MAX_S = 600.0
+COLAB_GPU_MARKET_CHALLENGER_MAX_S = 600.0
+COLAB_MARKET_BLOCKS_TIMEOUT_S = 1800.0
+COLAB_CHALLENGER_ATTEMPTS = 2
+COLAB_MIN_TAIL_CAP_S = 3600.0
+
+
+def compute_colab_challenger_tail_cap_s_for_request(
+    *,
+    model_profile_schema_version: str | None,
+    challenger_models: list[str] | tuple[str, ...] | None = None,
+    challenger_models_disabled: bool = False,
+) -> float:
+    """Compute per-fold Colab `challenger_tail_cap_s` for post-Item-1 fold-by-fold OOF execution."""
+    from services.alpha_model_roster import (
+        R33_CHALLENGER_BASE,
+        R33_CHALLENGER_SLOTS,
+        R33_MARKET_CHALLENGER_MODELS,
+    )
+    from services.formal_feature_contract import R33_PROFILE
+
+    if challenger_models_disabled or str(model_profile_schema_version or "").strip() != R33_PROFILE:
+        return float(COLAB_MIN_TAIL_CAP_S)
+
+    market_set = set(R33_MARKET_CHALLENGER_MODELS)
+    if challenger_models:
+        selected_aliases: list[str] = []
+        for raw_name in challenger_models:
+            name = str(raw_name or "").strip()
+            if not name:
+                continue
+            alias = R33_CHALLENGER_SLOTS.get(name, name)
+            if alias in market_set and alias not in selected_aliases:
+                selected_aliases.append(alias)
+    else:
+        selected_aliases = list(R33_MARKET_CHALLENGER_MODELS)
+
+    if not selected_aliases:
+        return float(COLAB_MIN_TAIL_CAP_S)
+
+    n_gpu = sum(1 for alias in selected_aliases if R33_CHALLENGER_BASE[alias][0] == "TabM")
+    n_tree = len(selected_aliases) - n_gpu
+    per_fold_serial_s = (
+        n_tree * COLAB_TREE_MARKET_CHALLENGER_MAX_S
+        + n_gpu * COLAB_GPU_MARKET_CHALLENGER_MAX_S
+    )
+    return float(
+        max(
+            COLAB_MIN_TAIL_CAP_S,
+            COLAB_MARKET_BLOCKS_TIMEOUT_S + COLAB_CHALLENGER_ATTEMPTS * per_fold_serial_s,
+        )
+    )
 
 
 def validate_producer_mode(value: Any, *, field_name: str = "producer") -> ProducerMode:

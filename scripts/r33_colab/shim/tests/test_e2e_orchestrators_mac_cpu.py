@@ -444,6 +444,7 @@ def test_run_shim_job_oof_discovery_and_full_fit_terminal_json(tmp_path: Path) -
         "model_profile_schema_version": R33_PROFILE,
         "models": ["ExtraTrees"],
         "challenger_models": [],
+        "challenger_models_disabled": True,
         "concurrent_windows": 1,
         "windows": [
             {

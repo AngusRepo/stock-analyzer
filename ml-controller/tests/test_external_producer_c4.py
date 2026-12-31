@@ -454,11 +454,32 @@ def test_dec_cohort_oof_request_matches_modal_spawn_payload_field_for_field(monk
     assert req_path in bucket.store
 
     stored_request = json.loads(bucket.store[req_path].decode("utf-8"))
-    expected_sha = compute_request_sha256(modal_payload)
+    # Card #1066 (Item 1 & Item 3): Colab sets fold-by-fold scheduling + computed challenger_tail_cap_s
+    # + fail-closed tail cap while Modal keeps concurrent_windows=7 and default tail cap unchanged.
+    from services.external_producer import compute_colab_challenger_tail_cap_s_for_request
+
+    expected_colab_tail_cap = compute_colab_challenger_tail_cap_s_for_request(
+        model_profile_schema_version=R33_PROFILE,
+        challenger_models=common_kwargs["challenger_models"],
+        challenger_models_disabled=False,
+    )
+    expected_colab_payload = {
+        **modal_payload,
+        "concurrent_windows": 1,
+        "fold_by_fold": True,
+        "challenger_tail_cap_s": expected_colab_tail_cap,
+        "challenger_tail_cap_fail_closed": True,
+    }
+    expected_sha = compute_request_sha256(expected_colab_payload)
     assert stored_request["request_sha256"] == expected_sha
     assert colab_resp["request_sha256"] == expected_sha
-    # Exact field-for-field identity with Modal spawn payload!
-    assert {k: v for k, v in stored_request.items() if k != "request_sha256"} == modal_payload
+    # Modal payload stays 100% unchanged (concurrent_windows=7, no Colab-only keys).
+    assert modal_payload["concurrent_windows"] == 7
+    assert "fold_by_fold" not in modal_payload
+    assert "challenger_tail_cap_s" not in modal_payload
+    assert "challenger_tail_cap_fail_closed" not in modal_payload
+    # All non-scheduling fields match Modal field-for-field, and Colab scheduling fields match exact contract.
+    assert {k: v for k, v in stored_request.items() if k != "request_sha256"} == expected_colab_payload
 
     # 3) Write-once idempotency on exact replay
     replay_resp = asyncio.run(wf.walk_forward_run(wf.WalkForwardRequest(**common_kwargs, oof_producer="colab")))

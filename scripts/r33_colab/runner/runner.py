@@ -2179,6 +2179,80 @@ def _has_family_recovery_evidence(
     )
 
 
+def _contains_fold_version_token(rel: str, version_token: str) -> bool:
+    """Return True iff `rel` contains `version_token` on a clean token boundary (never matches w1 inside w10)."""
+    start = 0
+    tok_len = len(version_token)
+    rel_len = len(rel)
+    while True:
+        idx = rel.find(version_token, start)
+        if idx < 0:
+            return False
+        before_ok = idx == 0 or rel[idx - 1] in {"/", "_"}
+        after_idx = idx + tok_len
+        after_ok = after_idx == rel_len or rel[after_idx] in {".", "-", "/"}
+        if before_ok and after_ok:
+            return True
+        start = idx + 1
+
+
+def _verify_local_fold_completion_record(
+    outbox: Path,
+    *,
+    fold_record_rel: str,
+    cohort_id: str,
+    window_id: int,
+    allowed_outbox_prefixes: Iterable[str] | None,
+) -> tuple[bool, list[str]]:
+    """Verify a local sealed per-fold completion record and every artifact SHA-256 it pins."""
+    rec_path = outbox / fold_record_rel
+    if not rec_path.is_file():
+        return False, []
+    try:
+        raw = rec_path.read_bytes()
+        record = json.loads(raw.decode("utf-8").lstrip("\ufeff"))
+    except Exception:
+        return False, []
+    if not isinstance(record, dict):
+        return False, []
+    if record.get("schema_version") != "active8-oof-fold-completion-record-v1":
+        return False, []
+    if str(record.get("cohort_id") or "") != cohort_id or int(record.get("window_id", -1)) != window_id:
+        return False, []
+    stored_sha = str(record.get("record_checksum") or "").strip().lower().removeprefix("sha256:")
+    unsigned = {k: v for k, v in record.items() if k != "record_checksum"}
+    canonical = json.dumps(unsigned, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    if len(stored_sha) != 64 or hashlib.sha256(canonical).hexdigest() != stored_sha:
+        return False, []
+    artifacts = record.get("artifacts")
+    if not isinstance(artifacts, dict) or not artifacts:
+        return False, []
+    pinned_paths: list[str] = []
+    outbox_root = outbox.resolve()
+    for raw_art_rel, raw_art_sha in sorted(artifacts.items()):
+        try:
+            art_rel = normalize_outbox_rel_path(str(raw_art_rel))
+        except Exception:
+            return False, []
+        ok_scope, _reason = classify_outbox_path(art_rel, allowed_prefixes=allowed_outbox_prefixes)
+        if not ok_scope:
+            return False, []
+        exp_sha = str(raw_art_sha or "").strip().lower().removeprefix("sha256:")
+        if len(exp_sha) != 64:
+            return False, []
+        art_fp = (outbox_root / art_rel).resolve()
+        try:
+            art_fp.relative_to(outbox_root)
+        except ValueError:
+            return False, []
+        if not art_fp.is_file() or art_fp.stat().st_size <= 0:
+            return False, []
+        if sha256_file(art_fp) != exp_sha:
+            return False, []
+        pinned_paths.append(art_rel)
+    return True, pinned_paths
+
+
 def select_oof_resume_artifacts(
     local_outbox_dir: Path,
     *,
@@ -2188,13 +2262,14 @@ def select_oof_resume_artifacts(
     required_challengers: Sequence[str] = DEFAULT_REQUIRED_CHALLENGERS,
     window_ids: Sequence[int] = (0, 1, 2, 3, 4, 5, 6),
     require_recovery_evidence: bool = True,
+    require_fold_completion_record: bool = False,
     allowed_outbox_prefixes: Iterable[str] | None = None,
     roster: Any | None = None,
     repo_root: Path | None = None,
 ) -> OofResumePlan:
-    """Select ONLY complete OOF windows (all roster families + challengers + recovery evidence) for resume staging.
+    """Select ONLY complete OOF windows (all roster families + challengers + recovery evidence) for resume.
 
-    Per SPEC §4, §9, F4 & board#803:
+    Per SPEC §4, §9, F4, board#803 & Card #1066:
     - Complete windows MUST have:
         1. All `required_families` `.npz` files present and non-empty.
         2. All `required_challengers` `.npz` files present and non-empty (slot keys are resolved
@@ -2203,7 +2278,12 @@ def select_oof_resume_artifacts(
         3. When `require_recovery_evidence=True`, all recovery metadata / dense sequence evidence files
            (`frozen_models/<slug>/metadata_<c>-w<id>.json`, `universal/<slug>/metadata_<c>-w<id>.json`,
            and `timexer.evidence.json` / sequence evidence) present.
-    - Partial windows (missing ANY family, challenger, or required recovery evidence) are NOT staged.
+        4. When a sealed per-fold completion record (`walk_forward/oof_cohorts/<cohort_id>/fold_results/w<id>.json`)
+           is present for the window (or present anywhere in the cohort outbox / `require_fold_completion_record=True`),
+           the record must exist, pass self-checksum verification, and every pinned artifact must exist and match
+           its SHA-256 on disk.
+    - Partial windows (missing ANY family, challenger, required recovery evidence, or failing sealed record
+      integrity) are NOT staged.
     - Per-window `feature_pool.json` and global `walk_forward/w<id>/` HMM files are always excluded.
     """
     outbox = Path(local_outbox_dir)
@@ -2230,6 +2310,11 @@ def select_oof_resume_artifacts(
                 rel = normalize_outbox_rel_path(fp.relative_to(outbox).as_posix())
                 all_local_files.append(rel)
 
+    fold_records_prefix = f"walk_forward/oof_cohorts/{cohort_id}/fold_results/"
+    any_fold_record_present = any(
+        rel.startswith(fold_records_prefix) and rel.endswith(".json") for rel in all_local_files
+    )
+
     complete_windows: list[int] = []
     partial_windows: list[int] = []
     missing_windows: list[int] = []
@@ -2248,17 +2333,22 @@ def select_oof_resume_artifacts(
             f"{clean_prep}/oof/{cohort_id}/{fold_id}/",
             f"walk_forward/oof_cohorts/{cohort_id}/{fold_id}/",
         )
+        fold_record_rel = f"{fold_records_prefix}{fold_id}.json"
         version_token = f"{cohort_id}-{fold_id}"
 
         present_slugs: set[str] = set()
         window_files: list[str] = []
         for rel in all_local_files:
-            in_window = any(rel.startswith(p) for p in oof_prefixes) or (
-                version_token in rel
-                and (
-                    rel.startswith(f"{clean_prep}/frozen_models/")
-                    or rel.startswith(f"{clean_prep}/")
-                    or rel.startswith("universal/")
+            in_window = (
+                rel == fold_record_rel
+                or any(rel.startswith(p) for p in oof_prefixes)
+                or (
+                    _contains_fold_version_token(rel, version_token)
+                    and (
+                        rel.startswith(f"{clean_prep}/frozen_models/")
+                        or rel.startswith(f"{clean_prep}/")
+                        or rel.startswith("universal/")
+                    )
                 )
             )
             if not in_window:
@@ -2292,6 +2382,25 @@ def select_oof_resume_artifacts(
                 ):
                     evidence_ok = False
                     break
+
+        if all_npz_present and evidence_ok:
+            if fold_record_rel in window_file_set:
+                rec_ok, pinned_paths = _verify_local_fold_completion_record(
+                    outbox,
+                    fold_record_rel=fold_record_rel,
+                    cohort_id=cohort_id,
+                    window_id=wid,
+                    allowed_outbox_prefixes=allowed_outbox_prefixes,
+                )
+                if not rec_ok:
+                    evidence_ok = False
+                else:
+                    for pinned in pinned_paths:
+                        if pinned not in window_file_set:
+                            window_files.append(pinned)
+                            window_file_set.add(pinned)
+            elif require_fold_completion_record or any_fold_record_present:
+                evidence_ok = False
 
         if all_npz_present and evidence_ok:
             complete_windows.append(wid)
@@ -2697,12 +2806,21 @@ def _render_detached_launcher_script(
         "        if rc is not None:\n"
         "            state = 'completed' if rc == 0 else 'failed'\n"
         "            cur_files = _scan_outbox()\n"
+        "            err_tail = ''\n"
+        "            if rc != 0:\n"
+        "                try:\n"
+        "                    with open(os.path.join(work_dir, 'job.err'), encoding='utf-8', errors='replace') as fh:\n"
+        "                        err_tail = fh.read().strip()\n"
+        "                    cut = err_tail.rfind('OofOrchestratorRunError: ')\n"
+        "                    err_tail = err_tail[cut:][:800] if cut >= 0 else err_tail[-800:]\n"
+        "                except Exception as _err_exc:\n"
+        "                    err_tail = f'job.err unreadable ({type(_err_exc).__name__}: {_err_exc})'\n"
         "            _write_status({'run_key': RUN_KEY, 'cohort_id': COHORT_ID, 'run_mode': RUN_MODE,\n"
         "                           'gpu_type': GPU_TYPE, 'state': state, 'pid': proc.pid, 'started_at': started_iso,\n"
         "                           'updated_at': now_iso, 'last_progress_at': last_progress_iso,\n"
         "                           'elapsed_s': round(elapsed, 3), 'max_vm_wall_s': MAX_VM_WALL_S,\n"
         "                           'completed_tasks': [f['path'] for f in cur_files],\n"
-        "                           'outbox_files': cur_files, 'exit_code': rc})\n"
+        "                           'outbox_files': cur_files, 'exit_code': rc, 'error': err_tail or None})\n"
         "            break\n"
         "        _write_status({'run_key': RUN_KEY, 'cohort_id': COHORT_ID, 'run_mode': RUN_MODE,\n"
         "                       'gpu_type': GPU_TYPE, 'state': 'running', 'pid': proc.pid, 'started_at': started_iso,\n"

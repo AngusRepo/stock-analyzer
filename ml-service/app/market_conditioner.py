@@ -659,6 +659,64 @@ BACKLOG_POLL_S = 15
 # after champion_done is capped; whatever is still waiting or running then is cancelled.
 TAIL_CAP_S = 2700
 
+# Card #1066 (Item 3): Colab single-GPU fold-by-fold per-fold tail-cap formula constants.
+# Grounded in Card #726 real A100 w6 measurements:
+# - Tree market challengers (7 slots): max observed single fit = 590.4s (ExtraTrees_MKT18) -> 600s cap/slot.
+# - GPU market challenger (1 slot: TabM_MKT9): observed 98.5s on A100 -> 600s cap/slot (>6x headroom for L4/A100).
+# - Market block build timeout: modal_app.build_market_conditioner_block timeout = 1800s.
+# - Retry headroom: CHALLENGER_ATTEMPTS = 2 inside tail_cap_s.
+# Formula (per-fold under fold-by-fold execution):
+#   challenger_tail_cap_s = max(
+#       COLAB_MIN_TAIL_CAP_S,
+#       COLAB_MARKET_BLOCKS_TIMEOUT_S
+#       + CHALLENGER_ATTEMPTS * (n_tree_market * COLAB_TREE_MARKET_CHALLENGER_MAX_S
+#                                + n_gpu_market * COLAB_GPU_MARKET_CHALLENGER_MAX_S),
+#   )
+# Full R33 30-model roster (7 tree + 1 GPU market challengers):
+#   1800 + 2 * (7 * 600 + 1 * 600) = 11400s (190 min = 3.17h per fold).
+COLAB_TREE_MARKET_CHALLENGER_MAX_S = 600.0
+COLAB_GPU_MARKET_CHALLENGER_MAX_S = 600.0
+COLAB_MARKET_BLOCKS_TIMEOUT_S = 1800.0
+COLAB_MIN_TAIL_CAP_S = 3600.0
+
+
+class ChallengerTailCapExceededError(RuntimeError):
+    """Fail-closed error raised when a market challenger exceeds `challenger_tail_cap_s` (Card #1066 Item 3)."""
+
+
+class MarketConditionerBlockUnavailableError(RuntimeError):
+    """Fail-closed error raised on Colab fold-by-fold mode when market conditioner blocks fail to build (Card #1066)."""
+
+
+def is_tail_cap_exceeded_outcome(outcome: object) -> bool:
+    """Return True iff a market challenger outcome was cancelled due to `tail_cap` expiration."""
+    if not isinstance(outcome, dict):
+        return False
+    reason = str(outcome.get("reason") or outcome.get("unsupported") or "").strip()
+    return reason.startswith("market_challenger_budget_exceeded:") and reason.endswith(":tail_cap")
+
+
+def compute_colab_challenger_tail_cap_s(n_tree_market: int, n_gpu_market: int) -> float:
+    """Compute per-fold Colab `challenger_tail_cap_s` from post-Item-1 fold-by-fold market challenger counts."""
+    if isinstance(n_tree_market, bool) or isinstance(n_gpu_market, bool):
+        raise ValueError("challenger_counts_invalid")
+    tree_n = int(n_tree_market)
+    gpu_n = int(n_gpu_market)
+    if tree_n < 0 or gpu_n < 0:
+        raise ValueError("challenger_counts_invalid")
+    if tree_n == 0 and gpu_n == 0:
+        return float(COLAB_MIN_TAIL_CAP_S)
+    per_fold_serial_s = (
+        tree_n * COLAB_TREE_MARKET_CHALLENGER_MAX_S
+        + gpu_n * COLAB_GPU_MARKET_CHALLENGER_MAX_S
+    )
+    return float(
+        max(
+            COLAB_MIN_TAIL_CAP_S,
+            COLAB_MARKET_BLOCKS_TIMEOUT_S + CHALLENGER_ATTEMPTS * per_fold_serial_s,
+        )
+    )
+
 
 def resolve_tail_cap_s(payload: dict | None = None) -> float:
     """Resolve challenger tail cap seconds from payload `challenger_tail_cap_s` or default `TAIL_CAP_S` (SPEC §4)."""
@@ -766,6 +824,17 @@ class GpuGate:
             self._started.add(ticket)
             self._inflight.discard(ticket)
             self._turn.notify_all()
+
+    def _close_watchers(self) -> None:
+        """Cancel internal gate watcher tasks once all challengers using this gate have settled."""
+        for watcher in self._watchers:
+            if not watcher.done():
+                watcher.cancel()
+        self._watchers.clear()
+
+    def cancel_watchers(self) -> None:
+        """Public alias to clean up per-fold GpuGate watcher tasks after a fold finishes."""
+        self._close_watchers()
 
     async def no_backlog(self) -> None:
         """Returns once no TimeXer input waits for an L4; a stats error counts as waiting (the challenger, never

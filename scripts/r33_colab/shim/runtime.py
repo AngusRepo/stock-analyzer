@@ -437,7 +437,12 @@ class ShimRuntime:
                         if mod_obj is None:
                             continue
                         mod_file = getattr(mod_obj, "__file__", None) or ""
-                        mod_paths = list(getattr(mod_obj, "__path__", ()) or ())
+                        raw_mod_path = getattr(mod_obj, "__path__", None)
+                        try:
+                            mod_paths = list(raw_mod_path) if raw_mod_path is not None else []
+                        except TypeError:
+                            # Guard against non-iterable custom __path__ proxies (e.g. torch.classes._ClassNamespace).
+                            mod_paths = []
                         if mod_file.startswith(layout_prefix) or any(
                             str(p).startswith(layout_prefix) for p in mod_paths
                         ):

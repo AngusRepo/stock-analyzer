@@ -18,9 +18,46 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from .bucket_guard import resolve_staged_prep_bucket
-from .exceptions import FullFitArtifactSaveError, SchedulerConfigError
+from .exceptions import FullFitArtifactSaveError, SchedulerConfigError, ShimError
 from .runtime import DEFAULT_PRODUCER_RUNTIME, ShimRuntime, ShimRuntimeConfig
 from .scheduler import DEFAULT_GPU_TOKENS, DEFAULT_RAM_BUDGET_MB, normalize_mem_map
+
+
+class OofOrchestratorRunError(ShimError):
+    """Fail-closed error raised when `walk_forward_orchestrator` returns a non-ok or failed status."""
+
+
+_OOF_OK_STATUSES: frozenset[str] = frozenset({"ok", "ready", "completed", "success"})
+
+
+def _verify_oof_orchestrator_result(orchestrator_result: Any) -> tuple[bool, str | None, str]:
+    """Fail-closed check on `walk_forward_orchestrator.local` return value (Card #1066 SA Ruling #3).
+
+    Returns `(ok, error_message, normalized_status)`.
+    """
+    if not isinstance(orchestrator_result, Mapping):
+        return (
+            False,
+            f"oof_orchestrator_invalid_result_type:{type(orchestrator_result).__name__}",
+            "invalid",
+        )
+    raw_status = str(orchestrator_result.get("status") or "").strip().lower()
+    if raw_status and raw_status not in _OOF_OK_STATUSES:
+        err = str(orchestrator_result.get("error") or "").strip()
+        req_action = str(orchestrator_result.get("required_action") or "").strip()
+        parts = [f"oof_orchestrator_failed:status={raw_status}"]
+        if err:
+            parts.append(f"error={err}")
+        if req_action:
+            parts.append(f"required_action={req_action}")
+        return False, ":".join(parts), raw_status
+    if orchestrator_result.get("error"):
+        return False, f"oof_orchestrator_error:{orchestrator_result.get('error')}", raw_status or "error"
+    aggregate = orchestrator_result.get("aggregate")
+    if isinstance(aggregate, Mapping) and aggregate.get("oof_cohort_ready") is False:
+        failed_folds = aggregate.get("oof_failed_folds") or []
+        return False, f"oof_cohort_not_ready:failed_folds={failed_folds}", raw_status or "failed"
+    return True, None, raw_status or "ok"
 
 _DEFAULT_REPO_ROOT: Path = Path(__file__).resolve().parents[3]
 _ROSTER_MODULE_CACHE: dict[tuple[str, int, int], types.ModuleType] = {}
@@ -674,7 +711,54 @@ def run_shim_job(
         modal_app = importlib.import_module("modal_app")
         payload = dict(request_payload)
         if run_mode == "oof":
+            # Card #1066 (Item 1 & Item 3): Colab single-GPU OOF runs strictly fold-by-fold
+            # with fail-closed tail cap (in-memory only; staged oof_request.json stays immutable).
+            payload.setdefault("fold_by_fold", True)
+            payload.setdefault("challenger_tail_cap_fail_closed", True)
+            if payload.get("fold_by_fold"):
+                payload["concurrent_windows"] = 1
+            if payload.get("challenger_tail_cap_s") is None and not payload.get("challenger_models_disabled"):
+                from app.market_conditioner import (
+                    GPU_CHALLENGER_FUNCTIONS,
+                    LIFECYCLE_SLOTS as MARKET_SLOTS,
+                    compute_colab_challenger_tail_cap_s,
+                )
+                req_ch = payload.get("challenger_models")
+                if req_ch:
+                    alias_to_slot = {
+                        str((spec.get("payload_config") or {}).get("oof_model_alias") or ""): slot
+                        for slot, spec in MARKET_SLOTS.items()
+                    }
+                    selected: list[str] = []
+                    for item in req_ch:
+                        key = str(item or "").strip()
+                        slot = key if key in MARKET_SLOTS else alias_to_slot.get(key)
+                        if slot and slot not in selected:
+                            selected.append(slot)
+                else:
+                    selected = list(MARKET_SLOTS)
+                n_gpu = sum(
+                    1 for s in selected if MARKET_SLOTS[s]["modal_function"] in GPU_CHALLENGER_FUNCTIONS
+                )
+                n_tree = len(selected) - n_gpu
+                payload["challenger_tail_cap_s"] = compute_colab_challenger_tail_cap_s(n_tree, n_gpu)
             orchestrator_result = modal_app.walk_forward_orchestrator.local(payload)
+            oof_ok, oof_err, oof_status = _verify_oof_orchestrator_result(orchestrator_result)
+            if not oof_ok:
+                assert oof_err is not None
+                if receipt_output is not None:
+                    rt.write_execution_receipt(
+                        receipt_output,
+                        run_mode=run_mode,
+                        cohort_id=cohort_id,
+                        run_key=run_key or None,
+                        run_id=str(payload.get("run_id") or "") or None,
+                        extra={
+                            "oof_orchestrator_status": oof_status,
+                            "oof_orchestrator_error": oof_err,
+                        },
+                    )
+                raise OofOrchestratorRunError(oof_err)
         else:
             # External mode never passes followup_webhook_url (and net_guard blocks outbound HTTP too).
             payload.pop("followup_webhook_url", None)

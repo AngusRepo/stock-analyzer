@@ -197,7 +197,9 @@ def test_oof_rejects_manifest_mismatch_against_authorized_request(tmp_path: Path
     elif field == "window_bounds":
         req["windows"][0]["test_end"] = "2026-07-09"
     elif field == "prep_gcs_prefix":
-        req["prep_gcs_prefix"] = "universal/prep/2099-01-01"
+        manifest_m = copy.deepcopy(fx["manifest"])
+        manifest_m["prep_gcs_prefix"] = "universal/prep/2099-01-01"
+        resign_oof_manifest(fx, manifest_m)
 
     req.pop("request_sha256", None)
     new_sha = compute_request_sha256(req)
@@ -777,3 +779,67 @@ def test_oof_a8_noetf_crash_accepts_non_etf_rows_and_rejects_missing_or_etf_rows
     assert exc_etf.value.code == "oof_insufficient_row_coverage"
     assert exc_etf.value.details["model"] == "LightGBM_NOETF_CRASH"
     assert exc_etf.value.details["extra_count"] == 1
+
+
+@pytest.mark.parametrize(
+    "case_name,expected_fold,expected_model,expected_field",
+    [
+        ("missing_tree_result", "w2", "LightGBM", "tree_result"),
+        ("missing_tree_gcs_path", "w2", "LightGBM", "tree_result.artifact_registrations.LightGBM.gcs_path"),
+        ("missing_tree_metadata_path", "w2", "ExtraTrees", "tree_result.artifact_registrations.ExtraTrees.metadata_path"),
+        ("missing_tabm_artifact_path", "w2", "TabM", "TabM_result.artifact_path"),
+        ("missing_gnn_metadata_path", "w2", "GNN", "GNN_result.metadata_path"),
+        ("missing_modernnca_w0_metadata", "w0", "ModernNCA", "model_metrics.ModernNCA.metadata_path|ModernNCA_result.metadata_path"),
+        ("missing_master_w1_metadata", "w1", "MASTER", "model_metrics.MASTER.metadata_path|MASTER_result.metadata_path"),
+        ("missing_master_resid3_w0_metadata", "w0", "MASTER_RESID3", "challenger_metrics.master_resid3.metadata_path"),
+    ],
+)
+def test_cr_r4_oof_verifier_fails_closed_when_manifest_omits_downstream_required_path(
+    tmp_path: Path,
+    case_name: str,
+    expected_fold: str,
+    expected_model: str,
+    expected_field: str,
+) -> None:
+    """PR #1042 CR r3 Suggestion -> Required on PR #1043: Pre-publish verifier MUST fail closed
+    (never silently skip) when the manifest omits any downstream-required model path, reporting
+    exact fold, model/alias, and missing field name."""
+    fx = build_oof_outbox_fixture(
+        tmp_path / case_name,
+        challenger_slots={"et_mkt9": "ExtraTrees_MKT9", "master_resid3": "MASTER_RESID3"},
+    )
+    manifest = copy.deepcopy(fx["manifest"])
+    latest = manifest["windows"][2]  # w2
+    if case_name == "missing_tree_result":
+        latest.pop("tree_result")
+    elif case_name == "missing_tree_gcs_path":
+        latest["tree_result"]["artifact_registrations"]["LightGBM"].pop("gcs_path")
+    elif case_name == "missing_tree_metadata_path":
+        latest["tree_result"]["artifact_registrations"]["ExtraTrees"]["metadata_path"] = ""
+    elif case_name == "missing_tabm_artifact_path":
+        latest["TabM_result"].pop("artifact_path")
+    elif case_name == "missing_gnn_metadata_path":
+        latest["GNN_result"]["metadata_path"] = "   "
+    elif case_name == "missing_modernnca_w0_metadata":
+        manifest["windows"][0]["model_metrics"]["ModernNCA"].pop("metadata_path")
+        manifest["windows"][0]["ModernNCA_result"].pop("metadata_path")
+    elif case_name == "missing_master_w1_metadata":
+        manifest["windows"][1]["model_metrics"]["MASTER"].pop("metadata_path")
+        manifest["windows"][1]["MASTER_result"].pop("metadata_path")
+    elif case_name == "missing_master_resid3_w0_metadata":
+        manifest["windows"][0]["challenger_metrics"]["master_resid3"].pop("metadata_path")
+    else:
+        raise AssertionError(f"Unhandled case: {case_name}")
+
+    resign_oof_manifest(fx, manifest)
+
+    with pytest.raises(VerificationError) as exc_info:
+        _run_verify(fx)
+    assert exc_info.value.code == "oof_downstream_manifest_path_missing"
+    assert exc_info.value.details["fold"] == expected_fold
+    assert exc_info.value.details["model"] == expected_model
+    assert exc_info.value.details["field"] == expected_field
+    msg = str(exc_info.value)
+    assert expected_fold in msg
+    assert expected_model in msg
+    assert expected_field in msg

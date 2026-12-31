@@ -40,6 +40,9 @@ from scripts.r33_colab.verify_publish.tests.conftest import (
     PRODUCER_SHA,
     RUNTIME_COLAB,
     make_npz_bytes,
+    make_valid_extratrees_npz_bytes,
+    make_valid_lgbm_txt_bytes,
+    make_valid_pt_bytes,
 )
 
 DEFAULT_TEST_LOCK_SHA256 = "1" * 64
@@ -153,8 +156,13 @@ def build_rehearsal_oof_dir(
     windows: list[dict[str, Any]] = []
     base_test_start = date(2026, 4, 1)
 
+    from services import r33_full_fit_epochs
+    latest_wid = max(window_ids) if window_ids else 0
+    epoch_challenger_aliases = set(r33_full_fit_epochs.applicable_aliases(active_challengers.values()))
+
     for wid in window_ids:
         fold_id = f"w{wid}"
+        fold_version = f"v-oof-{cohort_id}-{fold_id}"
         d1 = base_test_start + timedelta(days=wid * 30)
         d2 = d1 + timedelta(days=1)
         train_start = (d1 - timedelta(days=90)).isoformat()
@@ -165,6 +173,8 @@ def build_rehearsal_oof_dir(
         row_syms = [s for _ in dates_full for s in symbols_full]
 
         model_metrics: dict[str, Any] = {}
+        window_extra: dict[str, Any] = {}
+        tree_regs: dict[str, Any] = {}
         for idx, model_name in enumerate(families):
             art_rel = f"walk_forward/oof_cohorts/{cohort_id}/{fold_id}/{model_slug(model_name)}.npz"
             raw = make_npz_bytes(
@@ -186,7 +196,7 @@ def build_rehearsal_oof_dir(
             art_file.write_bytes(raw)
             art_sha = sha256_bytes(raw)
             vm_files[art_rel] = {"sha256": art_sha, "producer_runtime": runtime}
-            model_metrics[model_name] = {
+            metric_entry: dict[str, Any] = {
                 "status": "ready",
                 "oof_artifact": art_rel,
                 "artifact_checksum": art_sha,
@@ -194,6 +204,102 @@ def build_rehearsal_oof_dir(
                 "coverage": 1.0,
                 "oos_ic": 0.04,
             }
+            slug = model_slug(model_name)
+            if wid == latest_wid and model_name in ("LightGBM", "XGBoost", "ExtraTrees"):
+                ext = "txt" if model_name == "LightGBM" else "npz"
+                m_bytes = (
+                    make_valid_lgbm_txt_bytes(model_name, fold_version)
+                    if model_name == "LightGBM"
+                    else make_valid_extratrees_npz_bytes(model_name, fold_version)
+                )
+                fm_art = f"{prep_prefix}/frozen_models/{slug}/{fold_version}.{ext}"
+                fm_meta = f"{prep_prefix}/frozen_models/{slug}/metadata_{fold_version}.json"
+                fm_art_file = outbox_dir / fm_art
+                fm_art_file.parent.mkdir(parents=True, exist_ok=True)
+                fm_art_file.write_bytes(m_bytes)
+                fm_art_sha = sha256_bytes(m_bytes)
+                vm_files[fm_art] = {"sha256": fm_art_sha, "producer_runtime": runtime}
+                meta_bytes = json.dumps(
+                    {
+                        "model_name": model_name,
+                        "version": fold_version,
+                        "artifact_path": fm_art,
+                        "artifact_checksum": f"sha256:{fm_art_sha}",
+                        "producer_source_sha": eff_producer_sha,
+                        "producer_runtime": runtime,
+                    },
+                    sort_keys=True,
+                ).encode("utf-8")
+                fm_meta_file = outbox_dir / fm_meta
+                fm_meta_file.parent.mkdir(parents=True, exist_ok=True)
+                fm_meta_file.write_bytes(meta_bytes)
+                vm_files[fm_meta] = {"sha256": sha256_bytes(meta_bytes), "producer_runtime": runtime}
+                tree_regs[model_name] = {
+                    "status": "shadow_source",
+                    "promotion_eligible": False,
+                    "version": fold_version,
+                    "gcs_path": fm_art,
+                    "metadata_path": fm_meta,
+                    "checksum": f"sha256:{fm_art_sha}",
+                }
+            elif wid == latest_wid and model_name in ("TabM", "GNN"):
+                pt_rel = f"universal/{slug}/{fold_version}.pt"
+                meta_rel = f"universal/{slug}/metadata_{fold_version}.json"
+                pt_bytes = make_valid_pt_bytes()
+                pt_file = outbox_dir / pt_rel
+                pt_file.parent.mkdir(parents=True, exist_ok=True)
+                pt_file.write_bytes(pt_bytes)
+                pt_sha = sha256_bytes(pt_bytes)
+                vm_files[pt_rel] = {"sha256": pt_sha, "producer_runtime": runtime}
+                meta_bytes = json.dumps(
+                    {
+                        "model_name": model_name,
+                        "version": fold_version,
+                        "artifact_path": pt_rel,
+                        "artifact_checksum": pt_sha,
+                        "producer_source_sha": eff_producer_sha,
+                        "producer_runtime": runtime,
+                    },
+                    sort_keys=True,
+                ).encode("utf-8")
+                meta_file = outbox_dir / meta_rel
+                meta_file.parent.mkdir(parents=True, exist_ok=True)
+                meta_file.write_bytes(meta_bytes)
+                vm_files[meta_rel] = {"sha256": sha256_bytes(meta_bytes), "producer_runtime": runtime}
+                window_extra[f"{model_name}_result"] = {
+                    "status": "ok",
+                    "version": fold_version,
+                    "artifact_path": pt_rel,
+                    "metadata_path": meta_rel,
+                    "checksum": pt_sha,
+                }
+            elif model_name in ("ModernNCA", "MASTER"):
+                meta_rel = f"universal/{slug}/metadata_{fold_version}.json"
+                meta_bytes = json.dumps(
+                    {
+                        "model_name": model_name,
+                        "version": fold_version,
+                        "producer_source_sha": eff_producer_sha,
+                        "producer_runtime": runtime,
+                        "fit_report": {"mode": "fold", "window_id": wid, "median_best_epochs_trained": 7},
+                        "metrics": {"median_best_epochs_trained": 7},
+                    },
+                    sort_keys=True,
+                ).encode("utf-8")
+                meta_file = outbox_dir / meta_rel
+                meta_file.parent.mkdir(parents=True, exist_ok=True)
+                meta_file.write_bytes(meta_bytes)
+                vm_files[meta_rel] = {"sha256": sha256_bytes(meta_bytes), "producer_runtime": runtime}
+                metric_entry["metadata_path"] = meta_rel
+                window_extra[f"{model_name}_result"] = {
+                    "status": "ok",
+                    "version": fold_version,
+                    "metadata_path": meta_rel,
+                }
+            model_metrics[model_name] = metric_entry
+
+        if tree_regs:
+            window_extra["tree_result"] = {"artifact_registrations": tree_regs}
 
         from services.active8_release_model_profiles import VARIANT_DATA_TRANSFORMS
         from services.alpha_model_roster import R33_VARIANT_CHALLENGER_BASE
@@ -232,7 +338,7 @@ def build_rehearsal_oof_dir(
             art_file.write_bytes(raw)
             art_sha = sha256_bytes(raw)
             vm_files[art_rel] = {"sha256": art_sha, "producer_runtime": runtime}
-            challenger_metrics[slot] = {
+            ch_entry: dict[str, Any] = {
                 "status": "ready",
                 "model": ch_name,
                 "oof_artifact": art_rel,
@@ -240,6 +346,26 @@ def build_rehearsal_oof_dir(
                 "rows": len(ch_dates),
                 "coverage": 1.0,
             }
+            if ch_name in epoch_challenger_aliases:
+                ch_slug = model_slug(ch_name)
+                ch_meta_rel = f"universal/{ch_slug}/metadata_{fold_version}.json"
+                ch_meta_bytes = json.dumps(
+                    {
+                        "model_name": ch_name,
+                        "version": fold_version,
+                        "producer_source_sha": eff_producer_sha,
+                        "producer_runtime": runtime,
+                        "fit_report": {"mode": "fold", "window_id": wid, "median_best_epochs_trained": 6},
+                        "metrics": {"median_best_epochs_trained": 6},
+                    },
+                    sort_keys=True,
+                ).encode("utf-8")
+                ch_meta_file = outbox_dir / ch_meta_rel
+                ch_meta_file.parent.mkdir(parents=True, exist_ok=True)
+                ch_meta_file.write_bytes(ch_meta_bytes)
+                vm_files[ch_meta_rel] = {"sha256": sha256_bytes(ch_meta_bytes), "producer_runtime": runtime}
+                ch_entry["metadata_path"] = ch_meta_rel
+            challenger_metrics[slot] = ch_entry
 
         windows.append({
             "window_id": wid,
@@ -253,6 +379,7 @@ def build_rehearsal_oof_dir(
             "source_producer_source_sha": eff_producer_sha,
             "model_metrics": model_metrics,
             "challenger_metrics": challenger_metrics,
+            **window_extra,
         })
 
     manifest_end_date = windows[-1]["test_range"][1]

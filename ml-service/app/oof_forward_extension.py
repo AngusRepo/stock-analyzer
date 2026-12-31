@@ -2,6 +2,9 @@
 
 This module never trains or promotes a model. It reuses the latest verified
 outer-fold artifacts and emits an explicitly counterfactual forward manifest.
+
+Note: Colab-produced OOF cohorts are not supported by manual forward-extension
+and fail closed with `forward_extension_unsupported_for_colab_oof_cohort`.
 """
 
 from __future__ import annotations
@@ -53,8 +56,25 @@ def _runtime_source_sha() -> str:
     return source_sha
 
 
+def _is_colab_oof_cohort(bucket: Any, path: str, manifest: dict[str, Any]) -> bool:
+    for key in ("producer_runtime", "producer"):
+        if str(manifest.get(key) or "").strip().lower().startswith("colab"):
+            return True
+    receipt_path = f"{path.rsplit('/', 1)[0]}/execution_receipt.json" if "/" in path else "execution_receipt.json"
+    receipt_blob = bucket.blob(receipt_path)
+    if receipt_blob.exists():
+        receipt = json.loads(receipt_blob.download_as_text().lstrip("\ufeff"))
+        if isinstance(receipt, dict):
+            for key in ("producer_runtime", "producer"):
+                if str(receipt.get(key) or "").strip().lower().startswith("colab"):
+                    return True
+    return False
+
+
 def _verify_base_manifest(bucket: Any, path: str) -> dict[str, Any]:
     manifest = _load_json(bucket, path)
+    if _is_colab_oof_cohort(bucket, path, manifest):
+        raise ValueError("forward_extension_unsupported_for_colab_oof_cohort")
     if (
         manifest.get("schema_version") != "active8-oof-cohort-manifest-v5"
         or manifest.get("status") != "ready"

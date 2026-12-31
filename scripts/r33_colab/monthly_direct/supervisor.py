@@ -992,6 +992,8 @@ def get_status(
             if isinstance(mstate, Mapping)
             else ""
         )
+        if not fail_detail and isinstance(adapter_status, Mapping):
+            fail_detail = str(adapter_status.get("detail") or "").strip()
         process_errors.append(f"run_failed:{fail_detail}" if fail_detail else "run_failed")
     elif stage == "interrupted":
         # CR r4 Suggestion 3: `interrupted` MUST return ok=False and non-zero exit code (just like `failed`).

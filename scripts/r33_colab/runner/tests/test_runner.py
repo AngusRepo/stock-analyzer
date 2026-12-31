@@ -1866,4 +1866,232 @@ class TestDetachedLauncherScriptExecution:
             time.sleep(0.1)
         assert status_doc.get("state") == "killed_max_wall"
         assert status_doc.get("exit_code") == 124
+
+    @pytest.mark.parametrize(
+        "err_tag,expected_tokens",
+        [
+            (
+                "challenger_failed_twice:w2:MASTER_RESID3:cuda oom",
+                ("w2", "MASTER_RESID3", "cuda oom", "challenger_failed_twice"),
+            ),
+            (
+                "core_model_failed_twice:w1:ALSTM:CUDA out of memory",
+                ("w1", "ALSTM", "CUDA out of memory", "core_model_failed_twice"),
+            ),
+            (
+                "fold_seal_failed:w3:FileNotFoundError:missing_timexer_weight",
+                ("w3", "fold_seal_failed", "missing_timexer_weight"),
+            ),
+        ],
+    )
+    def test_cr_r4_detached_launcher_writes_oof_error_tail_to_status_json_and_propagates_to_mac_status(
+        self,
+        tmp_path: Path,
+        err_tag: str,
+        expected_tokens: tuple[str, ...],
+    ) -> None:
+        """CR r3->r4 Req 1(a): With a 3,000+ char stderr prefix before OofOrchestratorRunError,
+        watchdog extracts the exact error tail into status.json and Mac monthly_direct status displays
+        fold, model, and reason cleanly (while rc==0 sets error=None)."""
+        remote_root = tmp_path / "vm_err_root"
+        (remote_root / "code").mkdir(parents=True)
+        child_script = remote_root / "code" / "fail_child.py"
+        full_err = (
+            f"OofOrchestratorRunError: oof_orchestrator_failed:status=failed:error={err_tag}:"
+            "required_action=resume_oof_cohort_to_recompute_failed_fold"
+        )
+        child_script.write_text(
+            "import sys\n"
+            "sys.stderr.write('X' * 3500 + '\\nTraceback (most recent call last):\\n  line 761\\n')\n"
+            f"sys.stderr.write({full_err!r} + '\\n')\n"
+            "sys.stderr.flush()\n"
+            "sys.exit(1)\n",
+            encoding="utf-8",
+        )
+        launcher_py = tmp_path / "launch_fail.py"
+        launcher_py.write_text(
+            _render_detached_launcher_script(
+                remote_root=str(remote_root),
+                run_key="r33-err-tail-test",
+                cohort_id="c1",
+                run_mode="oof",
+                producer_source_sha="a" * 40,
+                max_vm_wall_s=30,
+                entrypoint=[sys.executable, str(child_script)],
+            ),
+            encoding="utf-8",
+        )
+        subprocess.run([sys.executable, str(launcher_py)], capture_output=True, text=True, check=True)
+        status_path = remote_root / "work" / "status.json"
+        deadline = time.monotonic() + 10.0
+        status_doc: dict[str, Any] = {}
+        while time.monotonic() < deadline:
+            if status_path.is_file():
+                status_doc = json.loads(status_path.read_text(encoding="utf-8"))
+                if status_doc.get("state") == "failed":
+                    break
+            time.sleep(0.1)
+
+        assert status_doc.get("state") == "failed"
+        assert status_doc.get("exit_code") == 1
+        err_val = str(status_doc.get("error") or "")
+        assert err_val.startswith("OofOrchestratorRunError: ")
+        assert len(err_val) <= 800
+        for tok in expected_tokens:
+            assert tok in err_val, f"Missing {tok!r} in VM status.json error={err_val!r}"
+
+        # End-to-end Mac-side propagation: runner final_detail -> adapter status.json -> monthly_direct get_status()
+        from scripts.r33_colab.monthly_direct.config import MonthlyDirectConfig
+        from scripts.r33_colab.monthly_direct.state import run_dir_for, write_monthly_state
+        from scripts.r33_colab.monthly_direct.supervisor import get_status
+        from scripts.r33_colab.poller.c3_adapter import atomic_write_json_0600
+
+        runs_root = tmp_path / "mac_runs"
+        secrets_cfg = tmp_path / "secrets.json"
+        secrets_cfg.write_text(
+            json.dumps(
+                {
+                    "schema_version": "r33-monthly-direct-secrets-v1",
+                    "gcs_models_bucket": "sentinel-test-bucket",
+                    "discord_webhook_url": "https://discord.com/api/webhooks/123456/secret-token",
+                    "colab_public_api_quota_project": "sentinel-quota-proj",
+                }
+            ),
+            encoding="utf-8",
+        )
+        os.chmod(secrets_cfg, 0o600)
+        cfg = MonthlyDirectConfig(
+            repo_root=Path(__file__).resolve().parents[4],
+            runs_root=runs_root,
+            secrets_config_path=secrets_cfg,
+            boot_attempts_ledger=tmp_path / "boot_ledger.jsonl",
+        )
+        run_key = "r33-err-tail-test"
+        rdir = run_dir_for(runs_root, run_key)
+        sess_dir = rdir / "poller_sessions" / "sess-err-1"
+        sess_dir.mkdir(parents=True, exist_ok=True)
+        # runner.py:11540 formula -> c3_worker status.json detail -> monthly_direct state/status
+        mac_detail = status_doc.get("error") or f"remote_state=failed:rc={status_doc.get('exit_code')}"
+        atomic_write_json_0600(
+            sess_dir / "status.json",
+            {
+                "status": "failed",
+                "c3_status": "failed",
+                "detail": mac_detail,
+                "alerts": [{"seq": 1, "code": "remote_failed", "message": mac_detail}],
+            },
+        )
+        write_monthly_state(
+            rdir,
+            {
+                "run_key": run_key,
+                "cohort_id": "c1",
+                "request_kind": "oof",
+                "target": "formal",
+                "phase": "failed",
+                "active_session_id": "sess-err-1",
+                "last_detail": mac_detail,
+            },
+        )
+        mac_status = get_status(cfg, run_key=run_key, cohort_id="c1", kind="oof", pid_alive_fn=lambda _p: False)
+        assert mac_status["ok"] is False
+        assert mac_status["stage"] == "failed"
+        joined_errors = " ".join(mac_status["errors"])
+        for tok in expected_tokens:
+            assert tok in joined_errors, f"Missing {tok!r} in Mac status errors={mac_status['errors']!r}"
+
+        # Also verify fallback to adapter status.json detail when mstate.last_detail is empty
+        write_monthly_state(
+            rdir,
+            {
+                "run_key": run_key,
+                "cohort_id": "c1",
+                "request_kind": "oof",
+                "target": "formal",
+                "phase": "failed",
+                "active_session_id": "sess-err-1",
+                "last_detail": "",
+            },
+        )
+        mac_status_fb = get_status(cfg, run_key=run_key, cohort_id="c1", kind="oof", pid_alive_fn=lambda _p: False)
+        assert mac_status_fb["ok"] is False
+        joined_fb = " ".join(mac_status_fb["errors"])
+        for tok in expected_tokens:
+            assert tok in joined_fb
+
+    def test_cr_r4_detached_launcher_handles_missing_job_err_and_rc0_error_is_none(self, tmp_path: Path) -> None:
+        """CR r3->r4 Req 1(b): If job.err is missing/unreadable on rc!=0, watchdog MUST NOT crash
+        and MUST still write status.json with state='failed' and a clear error noting job.err unreadable;
+        on rc==0, status.json has error=None."""
+        # Part 1: job.err deleted before child exits with rc=2 -> watchdog stays alive & writes status.json
+        remote_root = tmp_path / "vm_missing_err"
+        (remote_root / "code").mkdir(parents=True)
+        child_del = remote_root / "code" / "unlink_err_and_fail.py"
+        err_file_path = str(remote_root / "work" / "job.err")
+        child_del.write_text(
+            "import os, sys\n"
+            f"os.unlink({err_file_path!r})\n"
+            "sys.exit(2)\n",
+            encoding="utf-8",
+        )
+        launcher_py = tmp_path / "launch_missing_err.py"
+        launcher_py.write_text(
+            _render_detached_launcher_script(
+                remote_root=str(remote_root),
+                run_key="r33-missing-err-test",
+                cohort_id="c1",
+                run_mode="oof",
+                producer_source_sha="a" * 40,
+                max_vm_wall_s=30,
+                entrypoint=[sys.executable, str(child_del)],
+            ),
+            encoding="utf-8",
+        )
+        subprocess.run([sys.executable, str(launcher_py)], capture_output=True, text=True, check=True)
+        status_path = remote_root / "work" / "status.json"
+        deadline = time.monotonic() + 10.0
+        status_doc: dict[str, Any] = {}
+        while time.monotonic() < deadline:
+            if status_path.is_file():
+                status_doc = json.loads(status_path.read_text(encoding="utf-8"))
+                if status_doc.get("state") == "failed":
+                    break
+            time.sleep(0.1)
+
+        assert status_doc.get("state") == "failed"
+        assert status_doc.get("exit_code") == 2
+        err_val = str(status_doc.get("error") or "")
+        assert "job.err unreadable" in err_val
+        assert "FileNotFoundError" in err_val
+
+        # Part 2: rc == 0 -> status.json has state='completed' and error is None
+        remote_ok = tmp_path / "vm_ok_root"
+        (remote_ok / "code").mkdir(parents=True)
+        launcher_ok = tmp_path / "launch_ok.py"
+        launcher_ok.write_text(
+            _render_detached_launcher_script(
+                remote_root=str(remote_ok),
+                run_key="r33-ok-err-none",
+                cohort_id="c1",
+                run_mode="oof",
+                producer_source_sha="a" * 40,
+                max_vm_wall_s=30,
+                entrypoint=[sys.executable, "-c", "import sys; sys.stderr.write('benign warning\\n'); sys.exit(0)"],
+            ),
+            encoding="utf-8",
+        )
+        subprocess.run([sys.executable, str(launcher_ok)], capture_output=True, text=True, check=True)
+        ok_status_path = remote_ok / "work" / "status.json"
+        deadline = time.monotonic() + 10.0
+        ok_doc: dict[str, Any] = {}
+        while time.monotonic() < deadline:
+            if ok_status_path.is_file():
+                ok_doc = json.loads(ok_status_path.read_text(encoding="utf-8"))
+                if ok_doc.get("state") == "completed":
+                    break
+            time.sleep(0.1)
+
+        assert ok_doc.get("state") == "completed"
+        assert ok_doc.get("exit_code") == 0
+        assert ok_doc.get("error") is None
         assert MAX_VM_WALL_S == 108_000

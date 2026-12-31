@@ -333,16 +333,36 @@ def _collect_oof_downstream_referenced_paths(
 
     extra_refs: set[str] = set()
 
-    def _require_downstream_path(raw_path: Any, *, label: str, expected_checksum: Any = None) -> None:
+    def _require_downstream_path(
+        raw_path: Any,
+        *,
+        fold: str,
+        model: str,
+        field: str,
+        label: str,
+        expected_checksum: Any = None,
+        reason: str | None = None,
+    ) -> None:
         cleaned = str(raw_path or "").strip()
         if not cleaned:
-            return
+            raise VerificationError(
+                "oof_downstream_manifest_path_missing",
+                f"Manifest omits downstream-required path: fold={fold} model={model} field={field}"
+                + (f" ({reason})" if reason else ""),
+                details={
+                    "fold": fold,
+                    "model": model,
+                    "field": field,
+                    "label": label,
+                    **({"reason": reason} if reason else {}),
+                },
+            )
         norm = normalize_rel_path(cleaned)
         if norm not in mac_sha_map:
             raise VerificationError(
                 "oof_downstream_artifact_not_in_outbox",
                 f"Downstream-required manifest artifact {label} ({norm!r}) is missing from verified VM outbox manifest",
-                details={"label": label, "path": norm},
+                details={"fold": fold, "model": model, "field": field, "label": label, "path": norm},
             )
         if expected_checksum is not None and str(expected_checksum).strip():
             exp_sha = normalize_sha256(expected_checksum, field_name=f"{label}_checksum")
@@ -350,32 +370,66 @@ def _collect_oof_downstream_referenced_paths(
                 raise VerificationError(
                     "oof_downstream_artifact_checksum_mismatch",
                     f"Downstream-required artifact {label} ({norm!r}) sha256 mismatch",
-                    details={"label": label, "path": norm, "disk_sha256": mac_sha_map[norm], "manifest_sha256": exp_sha},
+                    details={
+                        "fold": fold,
+                        "model": model,
+                        "field": field,
+                        "label": label,
+                        "path": norm,
+                        "disk_sha256": mac_sha_map[norm],
+                        "manifest_sha256": exp_sha,
+                    },
                 )
         extra_refs.add(norm)
 
     if windows:
         latest = max(windows, key=lambda row: int(row.get("window_id") or 0))
         latest_fid = f"w{latest['window_id']}"
-        tree_res = latest.get("tree_result") if isinstance(latest.get("tree_result"), Mapping) else {}
+        tree_res = latest.get("tree_result") if isinstance(latest.get("tree_result"), Mapping) else None
         tree_regs = (
             tree_res.get("artifact_registrations")
-            if isinstance(tree_res.get("artifact_registrations"), Mapping)
-            else {}
+            if isinstance(tree_res, Mapping) and isinstance(tree_res.get("artifact_registrations"), Mapping)
+            else None
         )
         for model_name in ("LightGBM", "XGBoost", "ExtraTrees"):
             if model_name not in family_models:
                 continue
+            if tree_res is None:
+                raise VerificationError(
+                    "oof_downstream_manifest_path_missing",
+                    f"Manifest omits downstream-required path: fold={latest_fid} model={model_name} field=tree_result",
+                    details={"fold": latest_fid, "model": model_name, "field": "tree_result"},
+                )
+            if tree_regs is None:
+                raise VerificationError(
+                    "oof_downstream_manifest_path_missing",
+                    f"Manifest omits downstream-required path: fold={latest_fid} model={model_name} field=tree_result.artifact_registrations",
+                    details={"fold": latest_fid, "model": model_name, "field": "tree_result.artifact_registrations"},
+                )
             reg = tree_regs.get(model_name)
             if not isinstance(reg, Mapping):
-                continue
+                raise VerificationError(
+                    "oof_downstream_manifest_path_missing",
+                    f"Manifest omits downstream-required path: fold={latest_fid} model={model_name} field=tree_result.artifact_registrations.{model_name}",
+                    details={
+                        "fold": latest_fid,
+                        "model": model_name,
+                        "field": f"tree_result.artifact_registrations.{model_name}",
+                    },
+                )
             _require_downstream_path(
                 reg.get("gcs_path") or reg.get("artifact_path"),
+                fold=latest_fid,
+                model=model_name,
+                field=f"tree_result.artifact_registrations.{model_name}.gcs_path",
                 label=f"latest_tree_artifact:{latest_fid}:{model_name}",
                 expected_checksum=reg.get("checksum"),
             )
             _require_downstream_path(
                 reg.get("metadata_path"),
+                fold=latest_fid,
+                model=model_name,
+                field=f"tree_result.artifact_registrations.{model_name}.metadata_path",
                 label=f"latest_tree_metadata:{latest_fid}:{model_name}",
             )
 
@@ -384,14 +438,24 @@ def _collect_oof_downstream_referenced_paths(
                 continue
             res = latest.get(f"{model_name}_result")
             if not isinstance(res, Mapping):
-                continue
+                raise VerificationError(
+                    "oof_downstream_manifest_path_missing",
+                    f"Manifest omits downstream-required path: fold={latest_fid} model={model_name} field={model_name}_result",
+                    details={"fold": latest_fid, "model": model_name, "field": f"{model_name}_result"},
+                )
             _require_downstream_path(
                 res.get("artifact_path"),
+                fold=latest_fid,
+                model=model_name,
+                field=f"{model_name}_result.artifact_path",
                 label=f"latest_core_artifact:{latest_fid}:{model_name}",
                 expected_checksum=res.get("checksum"),
             )
             _require_downstream_path(
                 res.get("metadata_path"),
+                fold=latest_fid,
+                model=model_name,
+                field=f"{model_name}_result.metadata_path",
                 label=f"latest_core_metadata:{latest_fid}:{model_name}",
             )
 
@@ -399,12 +463,24 @@ def _collect_oof_downstream_referenced_paths(
     for alias in epoch_aliases:
         for window in windows:
             fid = f"w{window['window_id']}"
-            meta_path, _err = r33_full_fit_epochs._window_metadata_path(window, alias)
-            if meta_path:
-                _require_downstream_path(
-                    meta_path,
-                    label=f"fold_early_stop_metadata:{fid}:{alias}",
+            meta_path, err_reason = r33_full_fit_epochs._window_metadata_path(window, alias)
+            if alias in r33_full_fit_epochs.R33_CHALLENGER_BASE:
+                slot = r33_full_fit_epochs._challenger_slot_of(alias)
+                field = (
+                    f"challenger_metrics.{slot}.metadata_path"
+                    if slot
+                    else "challenger_metrics.<slot>.metadata_path"
                 )
+            else:
+                field = f"model_metrics.{alias}.metadata_path|{alias}_result.metadata_path"
+            _require_downstream_path(
+                meta_path,
+                fold=fid,
+                model=alias,
+                field=field,
+                label=f"fold_early_stop_metadata:{fid}:{alias}",
+                reason=err_reason,
+            )
 
     return extra_refs
 

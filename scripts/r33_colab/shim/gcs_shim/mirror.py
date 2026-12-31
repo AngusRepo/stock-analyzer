@@ -357,6 +357,8 @@ class LocalGcsStore:
                     return staged_path, "staged", False
                 raise ColabStageMissingError(rel)
             if _matches_writable_prefix(rel, self._writable_rules):
+                if staged_exists:
+                    return staged_path, "staged", False
                 return None, None, False
             if for_exists and not self._strict_exists:
                 return None, None, False

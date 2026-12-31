@@ -14,6 +14,7 @@ import {
   PENDING_BUY_STORE_HAS_DEBATE_TURNS_PG_SQL,
   replacePendingBuyState,
 } from './pendingBuyStore'
+import { createPackAPgSchemas } from './w3PackATestHarness.testSupport'
 import {
   GENERATED_PG_SQL_REGISTRY,
   runWithDbRouting,
@@ -21,7 +22,7 @@ import {
   type PgSqlRegistryLookup,
 } from './pgD1Adapter'
 
-const PG_DSN = process.env.CLOUDSQL_TEST_PG_DSN || process.env.SV_PG_TEST_DSN || ''
+const PG_DSN = process.env.CLOUDSQL_TEST_PG_DSN || process.env.SV_PG_TEST_DSN || process.env.PG16_TEST_URL || ''
 
 function createInMemoryKv(): KVNamespace {
   const store = new Map<string, string>()
@@ -252,6 +253,7 @@ describe('Card #1047 pendingBuyStore debate_turns PG mode & fail-closed', () => 
     const seedClient = new Client({ connectionString: PG_DSN })
     await seedClient.connect()
     try {
+      await createPackAPgSchemas(seedClient)
       await seedClient.query(
         `INSERT INTO paper.l4_portfolio_plans_v1 (plan_id, account_id, signal_date, policy_identity, activated, allocation_snapshot_id, payload_json)
          VALUES ('plan-card1047-seed', 1, '2026-12-30', 'pol-seed', 1, 'snap-seed', '{}')

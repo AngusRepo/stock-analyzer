@@ -36,7 +36,7 @@ class InvalidRunIdStmt {
     return null
   }
   async all() {
-    return { results: [] }
+    return { results: this.sql.startsWith('PRAGMA') ? [{ name: 'debate_turns_json' }] : [] }
   }
 }
 

@@ -14,6 +14,7 @@ import {
   type PgResolvedSql,
   type PgSqlRegistryLookup,
 } from './pgD1Adapter'
+import { PENDING_BUY_STORE_HAS_DEBATE_TURNS_PG_SQL } from './pendingBuyStore'
 import { PAPER_ACCOUNT_HEAD_FOR_UPDATE_PG_SQL } from './pgDomainTransaction'
 import { createMemoryKV } from './sqliteTestHarness.testSupport'
 
@@ -771,7 +772,7 @@ export function createW3PackAPgRegistry(options?: {
       const write = isWriteSql(trimmed)
       const direction = write ? 'write' : 'read'
 
-      let pg = trimmed
+      let pg = trimmed === 'PRAGMA table_info(pending_buy_items)' ? PENDING_BUY_STORE_HAS_DEBATE_TURNS_PG_SQL : trimmed
       let effectiveParams: unknown[] = [...params]
       let returnsId = false
 

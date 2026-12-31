@@ -140,10 +140,10 @@ class TestX2OwnerMatrixAudit(unittest.TestCase):
         self.assertEqual(cmd["unique_writer"], "controller_proxy")
         self.assertEqual(cmd["d1_execution_path"], "controller_proxy;modal_direct_rest(fallback)")
 
-        # Path A + Path B + CR r2 F1(a) controller_direct_rest:
+        # Path A + Path B (Card #1027):
         # source_quality_metrics & external_evidence_items are written by controller_proxy (FinLab),
-        # controller_direct_rest (ml-controller/routers/external_evidence.py -> tools/materialize_external_evidence_once.py),
-        # and modal_direct_rest (Modal external_evidence + FinLab fallback).
+        # controller_client (ml-controller/routers/external_evidence.py -> tools/materialize_external_evidence_once.py
+        # migrated to shared d1_client + PG lock), and modal_direct_rest (Modal follow-up + FinLab fallback).
         multi_keys = {
             (r["domain"], r["table"])
             for r in self.live_summary["multi_writer_tables_for_claude_sa"]
@@ -154,13 +154,13 @@ class TestX2OwnerMatrixAudit(unittest.TestCase):
             self.assertEqual(row["unique_writer"], "CONFLICT_NEEDS_SA_DECISION")
             self.assertEqual(
                 row["d1_execution_path"],
-                "controller_direct_rest;controller_proxy;modal_direct_rest;modal_direct_rest(fallback)",
+                "controller_client;controller_proxy;modal_direct_rest;modal_direct_rest(fallback)",
             )
             self.assertIn("controller", row["writer_runtimes"].split(";"))
             self.assertIn("ml_service", row["writer_runtimes"].split(";"))
             self.assertIn(("market", tbl), multi_keys)
 
-        # CR r2 F1(a): stock_theme_features & theme_signals also execute via controller_direct_rest
+        # Card #1027: stock_theme_features & theme_signals now execute via controller_client
         # alongside modal_direct_rest, node_runner, and worker_binding.
         for tbl in ("stock_theme_features", "theme_signals"):
             row = market_by_tbl[tbl]
@@ -168,18 +168,19 @@ class TestX2OwnerMatrixAudit(unittest.TestCase):
             self.assertEqual(row["unique_writer"], "CONFLICT_NEEDS_SA_DECISION")
             self.assertEqual(
                 row["d1_execution_path"],
-                "controller_direct_rest;modal_direct_rest;node_runner;worker_binding",
+                "controller_client;modal_direct_rest;node_runner;worker_binding",
             )
             self.assertEqual(row["writer_runtimes"], "controller;ml_service;node_runner;worker")
             self.assertIn(("market", tbl), multi_keys)
 
-        # CR r2 F1(a): controller:service process_table_lists in market_writer_inventory.json MUST include
-        # all 4 external-evidence tables and tag controller_direct_rest.
+        # Card #1027: controller:service process_table_lists in market_writer_inventory.json MUST include
+        # all 4 external-evidence tables and tag controller_client (0 controller_direct_rest remaining).
         market_inv = json.loads((REPO_ROOT / "scripts/cloudsql/market_writer_inventory.json").read_text(encoding="utf-8"))
         ctrl_svc = market_inv["process_table_lists"]["controller:service"]
         for tbl in ("external_evidence_items", "source_quality_metrics", "stock_theme_features", "theme_signals"):
             self.assertIn(tbl, ctrl_svc["tables"], f"controller:service missing {tbl} in market_writer_inventory.json")
-        self.assertIn("controller_direct_rest", ctrl_svc["d1_execution_path"])
+        self.assertIn("controller_client", ctrl_svc["d1_execution_path"])
+        self.assertNotIn("controller_direct_rest", ctrl_svc["d1_execution_path"])
 
         # Path C: strategy mining tables execute strictly via Worker strategyMiningGateway (`worker_gateway`).
         for tbl in (
@@ -402,34 +403,26 @@ class TestX2OwnerMatrixAudit(unittest.TestCase):
             self.assertTrue(sdw.verify_dynamic_table_lists_match_source(syn)["ok"])
 
     def test_9_f1_controller_direct_rest_scanner_and_mutation_fail(self) -> None:
-        """CR r2 F1(a)+(b): verify all controller direct-REST D1 writers are tagged `controller_direct_rest`,
-        and any new ml-controller/ direct `/d1/database/` DML writer missing the tag fails RED."""
+        """Card #1027 / CR r2 F1(a)+(b): verify ZERO controller direct-REST D1 writers remain
+        (all 6 migrated to shared d1_client), and any new ml-controller/ direct `/d1/database/`
+        DML writer fails RED immediately."""
         cdr_res = sdw.verify_controller_direct_rest_classification(REPO_ROOT, closures=self.closures)
         self.assertTrue(cdr_res["ok"], f"Live controller_direct_rest check failed: {cdr_res['errors']}")
-        expected_direct_files = {
-            "ml-controller/services/cost_tracker.py",
-            "ml-controller/services/modal_app_inventory.py",
-            "ml-controller/services/monte_carlo_service.py",
-            "ml-controller/services/pbo_service.py",
-            "ml-controller/services/backtest_service.py",
-            "tools/materialize_external_evidence_once.py",
-        }
-        self.assertEqual(set(cdr_res["direct_rest_writer_files"]), expected_direct_files)
+        self.assertEqual(set(cdr_res["direct_rest_writer_files"]), set())
 
-        # Verify every one of the 5 F1(b) files + F1(a) materialize_external_evidence_once.py carries
-        # `controller_direct_rest` in its committed domain inventory JSON.
+        # Verify all 6 migrated files now carry `controller_client` in their committed domain inventory JSON.
         inv_expectations = {
             "ops": {
-                "ml-controller/services/cost_tracker.py": ["controller_direct_rest"],
-                "ml-controller/services/modal_app_inventory.py": ["controller_direct_rest"],
+                "ml-controller/services/cost_tracker.py": ["controller_client"],
+                "ml-controller/services/modal_app_inventory.py": ["controller_client"],
             },
             "research": {
-                "ml-controller/services/monte_carlo_service.py": ["controller_direct_rest"],
-                "ml-controller/services/pbo_service.py": ["controller_direct_rest"],
-                "ml-controller/services/backtest_service.py": ["controller_direct_rest"],
+                "ml-controller/services/monte_carlo_service.py": ["controller_client"],
+                "ml-controller/services/pbo_service.py": ["controller_client"],
+                "ml-controller/services/backtest_service.py": ["controller_client"],
             },
             "market": {
-                "tools/materialize_external_evidence_once.py": ["controller_direct_rest", "modal_direct_rest"],
+                "tools/materialize_external_evidence_once.py": ["controller_client", "modal_direct_rest"],
             },
         }
         for dom, file_paths_map in inv_expectations.items():
@@ -443,7 +436,7 @@ class TestX2OwnerMatrixAudit(unittest.TestCase):
                     self.assertEqual(e["d1_execution_path"], expected_paths, f"{dom}:{rel} path mismatch")
                     self.assertIn("controller", e["runtimes"], f"{dom}:{rel} missing controller runtime")
 
-        # Verify owner_matrix CSVs carry `controller_direct_rest` on all 11 F1(a)+(b) tables.
+        # Verify owner_matrix CSVs carry `controller_client` (and NOT `controller_direct_rest`) on all 11 tables.
         expected_om_tables = {
             "ops": ("cost_events", "compute_profile_events", "system_logs"),
             "research": ("monte_carlo_results", "pbo_results", "pbo_attempt_receipts", "backtest_results"),
@@ -454,9 +447,14 @@ class TestX2OwnerMatrixAudit(unittest.TestCase):
             for tbl in tbls:
                 paths = by_tbl[tbl]["d1_execution_path"].split(";")
                 self.assertIn(
+                    "controller_client",
+                    paths,
+                    f"owner_matrix_{dom}.csv missing controller_client on {dom}.{tbl}: {paths}",
+                )
+                self.assertNotIn(
                     "controller_direct_rest",
                     paths,
-                    f"owner_matrix_{dom}.csv missing controller_direct_rest on {dom}.{tbl}: {paths}",
+                    f"owner_matrix_{dom}.csv still contains controller_direct_rest on {dom}.{tbl}: {paths}",
                 )
 
         # Synthetic mutation 1: rogue ml-controller/services/rogue_direct_d1.py with `/d1/database/` + DML -> RED.
@@ -485,22 +483,19 @@ class TestX2OwnerMatrixAudit(unittest.TestCase):
             res_ro = sdw.verify_controller_direct_rest_classification(syn)
             self.assertTrue(res_ro["ok"], f"Read-only direct D1 file should not trigger F1 error: {res_ro['errors']}")
 
-            # Synthetic check 3: a CONTROLLER_DIRECT_REST_FILES file that ALSO calls shared d1_client writes
-            # gets BOTH `controller_client` and `controller_direct_rest`.
+            # Synthetic check 3: a migrated controller service calling shared d1_client writes gets `controller_client`.
             (syn / "ml-controller" / "services" / "cost_tracker.py").write_text(
                 'from services.d1_domain_client import client_for_domain\n'
-                'def mixed(acc, db_id):\n'
-                '    url = f"https://api.cloudflare.com/client/v4/accounts/{acc}/d1/database/{db_id}/query"\n'
-                '    client_for_domain("ops").execute("INSERT INTO cost_events (id) VALUES (?)")\n'
-                '    return url\n',
+                'def ok_write():\n'
+                '    client_for_domain("ops").execute("INSERT INTO cost_events (id) VALUES (?)")\n',
                 encoding="utf-8",
             )
-            mixed_paths = sdw._classify_d1_execution_paths_for_file(
+            migrated_paths = sdw._classify_d1_execution_paths_for_file(
                 "ml-controller/services/cost_tracker.py",
                 {},
                 repo_root=syn,
             )
-            self.assertEqual(mixed_paths, ["controller_client", "controller_direct_rest"])
+            self.assertEqual(migrated_paths, ["controller_client"])
 
 
 if __name__ == "__main__":

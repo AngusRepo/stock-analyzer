@@ -14,6 +14,7 @@ Data source: backtest trades (from backtest_results) or paper_orders
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import hashlib
 import logging
@@ -37,7 +38,9 @@ from services.bounded_json import (
     assert_bounded_json_fields_complete,
     bounded_json_dumps,
 )
-from services.d1_domain_client import D1DataDomain, database_id_for_domain
+from services.d1_domain_client import D1DataDomain, client_for_domain
+from services.pg_d1_adapter import PgSqlMissingError
+from services.pg_native_routing import DomainRoutingConfigError, PgExecutionError
 
 try:
     import httpx
@@ -49,10 +52,6 @@ logger = logging.getLogger(__name__)
 # ── D1 API Config ─────────────────────────────────────────────────────────────
 CF_ACCOUNT_ID = os.environ.get("CF_ACCOUNT_ID", "")
 CF_API_TOKEN = os.environ.get("CF_API_TOKEN", "")
-
-def _d1_api(domain: D1DataDomain) -> str:
-    database_id = database_id_for_domain(domain)
-    return f'https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT_ID}/d1/database/{database_id}/query'
 
 # ── PBO Parameters ────────────────────────────────────────────────────────────
 DEFAULT_N_PARTITIONS = 10       # S: number of time partitions
@@ -83,53 +82,38 @@ class PBOResult:
 
 
 async def _d1_query(client: httpx.AsyncClient, sql: str, params: list = None, *, domain: D1DataDomain) -> list[dict]:
-    """Execute a D1 SQL query via REST API."""
-    if not CF_API_TOKEN:
+    """Execute a domain-routed SQL query via shared DomainD1Client (PG or D1)."""
+    del client
+    try:
+        return await asyncio.to_thread(
+            client_for_domain(domain).query,
+            sql,
+            params,
+            timeout=30.0,
+        )
+    except (DomainRoutingConfigError, PgExecutionError, PgSqlMissingError):
+        raise
+    except Exception as exc:
+        logger.error("D1 query failed (%s): %s", domain.value, exc)
         return []
-
-    body = {"sql": sql}
-    if params:
-        body["params"] = params
-
-    resp = await client.post(
-        _d1_api(domain),
-        json=body,
-        headers={
-            "Authorization": f"Bearer {CF_API_TOKEN}",
-            "Content-Type": "application/json",
-        },
-        timeout=30.0,
-    )
-
-    if resp.status_code != 200:
-        logger.error(f"D1 API error {resp.status_code}: {resp.text[:200]}")
-        return []
-
-    data = resp.json()
-    if not data.get("success"):
-        return []
-
-    results = data.get("result", [])
-    if results and isinstance(results, list) and "results" in results[0]:
-        return results[0]["results"]
-    return []
 
 
 async def _d1_exec(client: httpx.AsyncClient, sql: str, params: list = None, *, domain: D1DataDomain) -> bool:
-    """Execute a D1 SQL statement."""
-    if not CF_API_TOKEN:
+    """Execute a domain-routed SQL write via shared DomainD1Client (PG or D1)."""
+    del client
+    try:
+        res = await asyncio.to_thread(
+            client_for_domain(domain).execute,
+            sql,
+            params,
+            timeout=30.0,
+        )
+        return bool(res.get("success", True))
+    except (DomainRoutingConfigError, PgExecutionError, PgSqlMissingError):
+        raise
+    except Exception as exc:
+        logger.error("D1 exec failed (%s): %s", domain.value, exc)
         return False
-
-    body = {"sql": sql}
-    if params:
-        body["params"] = params
-
-    resp = await client.post(
-        _d1_api(domain), json=body,
-        headers={"Authorization": f"Bearer {CF_API_TOKEN}", "Content-Type": "application/json"},
-        timeout=30.0,
-    )
-    return resp.status_code == 200 and resp.json().get("success", False)
 
 
 def _pbo_attempt_identity(payload: dict) -> tuple[str, str]:

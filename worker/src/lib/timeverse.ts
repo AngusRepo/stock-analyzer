@@ -1,4 +1,5 @@
 import { databaseForDataDomain } from './dataDomainRegistry'
+import { PgD1AdapterError, PgSqlMissingError } from './pgD1Adapter'
 /**
  * timeverse.ts — Timeverse 台股研究資料庫同步
  *
@@ -185,6 +186,7 @@ export async function syncTimeverse(env: Bindings): Promise<string> {
           ).run()
           synced++
         } catch (e) {
+          if (e instanceof PgD1AdapterError || e instanceof PgSqlMissingError) throw e
           failed++
         }
       }
@@ -193,6 +195,7 @@ export async function syncTimeverse(env: Bindings): Promise<string> {
       await new Promise(r => setTimeout(r, 1000))
     }
   } catch (e: any) {
+    if (e instanceof PgD1AdapterError || e instanceof PgSqlMissingError) throw e
     console.error('[Timeverse] Sync failed:', e?.message)
     return `同步失敗: ${e?.message}`
   }

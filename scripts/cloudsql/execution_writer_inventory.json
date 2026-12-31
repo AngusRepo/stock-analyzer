@@ -1746,7 +1746,7 @@
     },
     {
       "file": "worker/src/lib/artifactLifecycle.ts",
-      "line": 598,
+      "line": 631,
       "verb": "UPDATE",
       "expr": "${row.target_table}",
       "context": "W1+APST",
@@ -1913,7 +1913,7 @@
     },
     {
       "file": "worker/src/lib/opsChainStageState.ts",
-      "line": 58,
+      "line": 59,
       "verb": "INSERT INTO",
       "expr": "${STATE}",
       "context": "W1+S",
@@ -1941,7 +1941,7 @@
     },
     {
       "file": "worker/src/lib/opsChainStageState.ts",
-      "line": 80,
+      "line": 81,
       "verb": "INSERT OR IGNORE INTO",
       "expr": "${TRANSITIONS}",
       "context": "W1+S",
@@ -1966,7 +1966,7 @@
     },
     {
       "file": "worker/src/lib/opsChainStageState.ts",
-      "line": 83,
+      "line": 84,
       "verb": "UPDATE",
       "expr": "${STATE}",
       "context": "W1+S",
@@ -1989,7 +1989,7 @@
     },
     {
       "file": "worker/src/lib/opsChainStageState.ts",
-      "line": 87,
+      "line": 88,
       "verb": "UPDATE",
       "expr": "${STATE}",
       "context": "W1+S",
@@ -2012,7 +2012,7 @@
     },
     {
       "file": "worker/src/lib/opsChainStageState.ts",
-      "line": 92,
+      "line": 93,
       "verb": "UPDATE",
       "expr": "${STATE}",
       "context": "W1+S",
@@ -2035,7 +2035,7 @@
     },
     {
       "file": "worker/src/lib/opsChainStageState.ts",
-      "line": 94,
+      "line": 95,
       "verb": "UPDATE",
       "expr": "${STATE}",
       "context": "W1+S",
@@ -2058,7 +2058,7 @@
     },
     {
       "file": "worker/src/lib/opsChainStageState.ts",
-      "line": 101,
+      "line": 102,
       "verb": "UPDATE",
       "expr": "${STATE}",
       "context": "W1+S",
@@ -2081,7 +2081,7 @@
     },
     {
       "file": "worker/src/lib/opsChainStageState.ts",
-      "line": 103,
+      "line": 104,
       "verb": "INSERT OR IGNORE INTO",
       "expr": "${STATE}",
       "context": "W1+S",
@@ -2106,7 +2106,7 @@
     },
     {
       "file": "worker/src/lib/opsChainStageState.ts",
-      "line": 108,
+      "line": 109,
       "verb": "DELETE FROM",
       "expr": "${STATE}",
       "context": "W1+S",
@@ -2129,7 +2129,7 @@
     },
     {
       "file": "worker/src/lib/opsChainStageState.ts",
-      "line": 110,
+      "line": 111,
       "verb": "DELETE FROM",
       "expr": "${TRANSITIONS}",
       "context": "W1+S",

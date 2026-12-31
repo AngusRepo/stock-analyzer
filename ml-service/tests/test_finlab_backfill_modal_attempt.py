@@ -196,3 +196,88 @@ def test_f1_modal_backfill_forwards_stock_id_validation_alerts_in_http_callback_
     assert len(terminal_posts) == 1
     assert terminal_posts[0]["result"]["stock_id_validation_alerts"] == expected_alerts
     assert "stock_id_validation_alerts=1" in terminal_posts[0]["summary"]
+
+
+def test_external_evidence_writeback_runs_on_the_controller(monkeypatch):
+    """Modal has no PostgreSQL driver: the evening evidence write goes through the controller route."""
+    import modal_app
+    from tools import finlab_v4_remote_backfill
+
+    posts: list[tuple] = []
+    reply = {'status': 'ok', 'target_date': '2027-01-11', 'as_of_date': '2027-01-11', 'summary': {'gdelt_status': 'ok'}}
+    monkeypatch.setattr(finlab_v4_remote_backfill, 'd1_post_json',
+                        lambda url, body, headers, **kw: posts.append((url, body, headers)) or reply)
+    payload = {'run_date': '2027-01-11', 'controller_token': 'test-token',
+               'controller_d1_query_url': 'https://controller.test/finlab/backfill/d1/query'}
+    assert modal_app._write_external_evidence_to_d1(payload)['status'] == 'ok'
+    assert posts == [(
+        'https://controller.test/external-evidence/materialize',
+        {'trigger_source': 'modal_finlab_backfill', 'dry_run': False,
+         'target_date': '2027-01-11', 'as_of_date': '2027-01-11'},
+        {'X-Controller-Token': 'test-token'},
+    )]
+    reply['status'] = 'failed'
+    with pytest.raises(RuntimeError, match='external_evidence_controller_status:failed'):
+        modal_app._write_external_evidence_to_d1(payload)
+
+
+def _fail_external(_payload, _result=None):
+    raise RuntimeError('external_evidence_controller_status:failed')
+
+
+def _terminal(callbacks):
+    return [c for c in callbacks if c['task'] != 'finlab-progress' and c['status'] != 'running']
+
+
+def test_external_evidence_failure_goes_red_on_its_own_task_and_keeps_the_evening_chain(backfill, monkeypatch):
+    """The Worker stops the evening chain on any finlab-v4-backfill error; supplemental evidence must not do that."""
+    import modal_app
+
+    run, composition_main, callbacks, _, _ = backfill
+    monkeypatch.setattr(modal_app, '_write_finlab_macro_context_to_d1', lambda: {'status': 'ok', 'rows': 1})
+    monkeypatch.setattr(modal_app, '_write_external_evidence_to_d1', _fail_external)
+    payloads = []
+    post = modal_app._post_worker_scheduler_callback
+    monkeypatch.setattr(modal_app, '_post_worker_scheduler_callback',
+                        lambda payload, *a, **kw: payloads.append(payload) or post(payload, *a, **kw))
+    res = run({'write_d1': True, 'run_date': '2027-01-11'}, composition_main)
+    assert res['status'] == 'success' and 'error' not in res
+    main, external = _terminal(callbacks)
+    assert main['task'] != 'external-evidence' and main['status'] == 'success' and main['error'] is None
+    assert 'external_evidence=error' in main['summary']
+    assert external['task'] == 'external-evidence' and external['status'] == 'error'
+    assert 'external_evidence_controller_status:failed' in external['error']
+    (sent,) = [p for p in payloads if p.get('callback_task') == 'external-evidence']
+    assert sent['continue_evening_chain'] is False and sent['run_date'] == '2027-01-11'
+
+
+def test_macro_context_failure_still_stops_the_backfill(backfill, monkeypatch):
+    import modal_app
+
+    def fail_macro():
+        raise RuntimeError('macro_failed')
+
+    run, composition_main, callbacks, _, _ = backfill
+    monkeypatch.setattr(modal_app, '_write_finlab_macro_context_to_d1', fail_macro)
+    monkeypatch.setattr(modal_app, '_write_external_evidence_to_d1', lambda _p, _r=None: {'status': 'ok'})
+    res = run({'write_d1': True, 'run_date': '2027-01-11'}, composition_main)
+    assert res['status'] == 'error' and 'macro_context_writeback: RuntimeError: macro_failed' in res['error']
+    (main,) = _terminal(callbacks)
+    assert main['status'] == 'error' and 'macro_failed' in main['error']
+
+
+def test_external_evidence_writeback_success_keeps_backfill_green(backfill, monkeypatch):
+    """Card #1027 SA #2 companion: healthy macro + external-evidence writebacks keep backfill status=success with error=None."""
+    import modal_app
+
+    run, composition_main, callbacks, _, _ = backfill
+    monkeypatch.setattr(modal_app, '_write_finlab_macro_context_to_d1', lambda: {'status': 'ok', 'rows': 1})
+    monkeypatch.setattr(modal_app, '_write_external_evidence_to_d1', lambda _p, _r=None: {'status': 'ok'})
+    res = run({'write_d1': True, 'run_date': '2027-01-11'}, composition_main)
+    assert res['status'] == 'success'
+    assert 'error' not in res
+    terminal = [c for c in callbacks if c['task'] != 'finlab-progress' and c['status'] != 'running']
+    assert len(terminal) == 1
+    assert terminal[0]['status'] == 'success'
+    assert terminal[0]['error'] is None
+    assert 'external_evidence=ok' in terminal[0]['summary']

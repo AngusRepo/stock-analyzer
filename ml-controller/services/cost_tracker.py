@@ -26,26 +26,18 @@ import logging
 import os
 from typing import Any, Optional
 
-import httpx
-from services.d1_domain_client import D1DataDomain, database_id_for_domain
+from services.d1_domain_client import D1DataDomain, client_for_domain
 
 logger = logging.getLogger(__name__)
 
-_CF_ACCOUNT_ID = os.environ.get("CF_ACCOUNT_ID", "")
-_CF_API_TOKEN = os.environ.get("CF_API_TOKEN", "")
 
-
-def _ops_d1_url() -> str:
-    if not _CF_ACCOUNT_ID:
-        return ""
-    try:
-        database_id = database_id_for_domain(D1DataDomain.OPS)
-    except RuntimeError as exc:
-        logger.warning("[cost_tracker] OPS D1 routing unavailable: %s", exc)
-        return ""
-    return (
-        f"https://api.cloudflare.com/client/v4/accounts/{_CF_ACCOUNT_ID}"
-        f"/d1/database/{database_id}/query"
+def _execute_ops_telemetry(sql: str, params: list[Any], *, timeout: float) -> dict[str, Any]:
+    """Execute one fire-and-forget ops telemetry write via shared DomainD1Client (PG or D1)."""
+    return client_for_domain(D1DataDomain.OPS).execute(
+        sql,
+        params,
+        timeout=timeout,
+        max_attempts=1,
     )
 
 
@@ -240,75 +232,48 @@ async def _record(
     meta: Optional[dict] = None,
 ) -> None:
     """Insert one cost event. Fire-and-forget — logs warning on failure."""
-    d1_url = _ops_d1_url()
-    if not d1_url or not _CF_API_TOKEN:
-        logger.debug("[cost_tracker] skip — CF env not configured")
-        return
-
     now = _dt.datetime.now(_dt.timezone.utc)
     tw_date = (now + _dt.timedelta(hours=8)).date().isoformat()
-    payload = {
-        "sql": (
-            "INSERT INTO cost_events "
-            "(ts, date, source, provider, model, tokens_in, tokens_out, compute_sec, est_usd, meta) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-        ),
-        "params": [
-            now.isoformat(),
-            tw_date,
-            source,
-            provider,
-            model,
-            int(tokens_in),
-            int(tokens_out),
-            float(compute_sec),
-            float(est_usd),
-            _json.dumps(meta) if meta else None,
-        ],
-    }
+    sql = (
+        "INSERT INTO cost_events "
+        "(ts, date, source, provider, model, tokens_in, tokens_out, compute_sec, est_usd, meta) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    )
+    params = [
+        now.isoformat(),
+        tw_date,
+        source,
+        provider,
+        model,
+        int(tokens_in),
+        int(tokens_out),
+        float(compute_sec),
+        float(est_usd),
+        _json.dumps(meta) if meta else None,
+    ]
     try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            r = await client.post(
-                d1_url,
-                json=payload,
-                headers={
-                    "Authorization": f"Bearer {_CF_API_TOKEN}",
-                    "Content-Type": "application/json",
-                },
-            )
-            if r.status_code != 200:
-                logger.warning(f"[cost_tracker] D1 insert failed {r.status_code}: {r.text[:200]}")
+        await asyncio.to_thread(_execute_ops_telemetry, sql, params, timeout=10.0)
     except Exception as e:  # noqa: BLE001 — fire-and-forget
         logger.warning(f"[cost_tracker] exception (non-fatal): {e}")
 
 
 async def _record_compute_profile_event(profile: dict[str, Any]) -> None:
-    d1_url = _ops_d1_url()
-    if not d1_url or not _CF_API_TOKEN:
-        logger.debug("[cost_tracker] skip compute profile - CF env not configured")
-        return
-
     now = _dt.datetime.now(_dt.timezone.utc)
     tw_date = (now + _dt.timedelta(hours=8)).date().isoformat()
     payload = build_compute_profile_event_payload(profile=profile, event_date=tw_date)
     try:
-        async with httpx.AsyncClient(timeout=5.0) as client:
-            r = await client.post(
-                d1_url,
-                json=payload,
-                headers={
-                    "Authorization": f"Bearer {_CF_API_TOKEN}",
-                    "Content-Type": "application/json",
-                },
-            )
-            if r.status_code != 200:
-                message = r.text[:200]
-                if "no such table" in message.lower():
-                    logger.debug("[cost_tracker] compute profile table missing; skip")
-                else:
-                    logger.warning(f"[cost_tracker] compute profile insert failed {r.status_code}: {message}")
+        await asyncio.to_thread(
+            _execute_ops_telemetry,
+            payload["sql"],
+            payload["params"],
+            timeout=5.0,
+        )
     except Exception as e:  # noqa: BLE001 - telemetry must never block callers.
-        logger.warning(f"[cost_tracker] compute profile exception (non-fatal): {e}")
+        message = str(e)
+        if "no such table" in message.lower():
+            logger.debug("[cost_tracker] compute profile table missing; skip")
+        else:
+            logger.warning(f"[cost_tracker] compute profile exception (non-fatal): {e}")
 
 
 async def record_compute_profile_event(profile: dict[str, Any]) -> None:
@@ -380,33 +345,22 @@ def record_llm_call_sync(
     tokens_out: int,
     meta: Optional[dict] = None,
 ) -> None:
-    """Blocking version (requests-based) for code paths that can't await."""
-    import requests
-    d1_url = _ops_d1_url()
-    if not d1_url or not _CF_API_TOKEN:
-        return
+    """Blocking version for code paths that can't await."""
     est = _est_llm_cost(model, tokens_in, tokens_out)
     now = _dt.datetime.now(_dt.timezone.utc)
     tw_date = (now + _dt.timedelta(hours=8)).date().isoformat()
     try:
-        requests.post(
-            d1_url,
-            json={
-                "sql": (
-                    "INSERT INTO cost_events "
-                    "(ts, date, source, provider, model, tokens_in, tokens_out, compute_sec, est_usd, meta) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)"
-                ),
-                "params": [
-                    now.isoformat(), tw_date, source, provider, model,
-                    int(tokens_in), int(tokens_out), est,
-                    _json.dumps(meta) if meta else None,
-                ],
-            },
-            headers={
-                "Authorization": f"Bearer {_CF_API_TOKEN}",
-                "Content-Type": "application/json",
-            },
+        _execute_ops_telemetry(
+            (
+                "INSERT INTO cost_events "
+                "(ts, date, source, provider, model, tokens_in, tokens_out, compute_sec, est_usd, meta) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)"
+            ),
+            [
+                now.isoformat(), tw_date, source, provider, model,
+                int(tokens_in), int(tokens_out), est,
+                _json.dumps(meta) if meta else None,
+            ],
             timeout=5.0,
         )
     except Exception as e:  # noqa: BLE001

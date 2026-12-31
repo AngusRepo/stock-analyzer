@@ -5687,6 +5687,32 @@ def _write_finlab_macro_context_to_d1() -> dict:
     return {"rows": len(rows), "canonical_rows": len(canonical_rows), "writeback": result}
 
 
+def _write_external_evidence_via_controller(payload: dict, target_date: str) -> dict:
+    """Run the materializer on the controller: Modal has no PostgreSQL driver, so after the cutover
+    a write from here could only fail or go to the stale D1."""
+    from tools.finlab_v4_remote_backfill import d1_post_json
+
+    base = str(payload["controller_d1_query_url"]).split("/finlab/", 1)[0]
+    body = {"trigger_source": "modal_finlab_backfill", "dry_run": False}
+    if target_date:
+        body.update(target_date=target_date, as_of_date=target_date)
+    summary = d1_post_json(
+        f"{base}/external-evidence/materialize",
+        body,
+        {"X-Controller-Token": str(payload["controller_token"])},
+        timeout=300,
+        label="external_evidence_materialize",
+    )
+    if summary.get("status") != "ok":
+        raise RuntimeError(f"external_evidence_controller_status:{summary.get('status')}")
+    return {
+        "status": "ok",
+        "target_date": summary.get("target_date"),
+        "as_of_date": summary.get("as_of_date"),
+        "summary": summary.get("summary"),
+    }
+
+
 def _write_external_evidence_to_d1(payload: dict, result: dict | None = None) -> dict:
     import contextlib
     import io
@@ -5698,6 +5724,8 @@ def _write_external_evidence_to_d1(payload: dict, result: dict | None = None) ->
             sys.path.insert(0, path)
 
     target_date = str(payload.get("run_date") or (result or {}).get("target_date") or "").strip()
+    if payload.get("controller_d1_query_url") and payload.get("controller_token"):
+        return _write_external_evidence_via_controller(payload, target_date)
     if target_date:
         os.environ["TARGET_DATE"] = target_date
         os.environ.setdefault("AS_OF_DATE", target_date)
@@ -5956,10 +5984,15 @@ def finlab_v4_backfill(payload: dict) -> dict:
         duration_ms = int((time.time() - started) * 1000)
         macro_error = isinstance(result.get("macro_context_writeback"), dict) and result["macro_context_writeback"].get("status") == "error"
         external_error = isinstance(result.get("external_evidence_writeback"), dict) and result["external_evidence_writeback"].get("status") == "error"
-        # External evidence is supplemental to the FinLab canonical refresh; do not
-        # block the evening-chain callback after canonical D1 apply succeeds.
+        # External evidence is supplemental: its failure must not stop the evening chain (the Worker stops
+        # the chain on any finlab-v4-backfill error). It turns its own `external-evidence` row red instead.
         backfill_ready = str(result.get("backfill_status") or "").strip().lower() == "ready"
         status = "success" if int(exit_code or 0) == 0 and backfill_ready and not macro_error else "error"
+        writeback_error = (
+            f"macro_context_writeback: {result['macro_context_writeback'].get('error', 'error')}" if macro_error else None
+        )
+        if writeback_error:
+            result["error"] = writeback_error
         stock_id_alerts = result.get("stock_id_validation_alerts") or []
         stock_id_alert_suffix = f" stock_id_validation_alerts={len(stock_id_alerts)}" if stock_id_alerts else ""
         summary = (
@@ -5971,8 +6004,20 @@ def finlab_v4_backfill(payload: dict) -> dict:
             f"external_evidence={result.get('external_evidence_writeback', {}).get('status', 'ok')}"
             f"{stock_id_alert_suffix}"
         )
-        callback = _post_worker_scheduler_callback(payload, result, status, summary, duration_ms)
+        callback = _post_worker_scheduler_callback(payload, result, status, summary, duration_ms, error=writeback_error)
         result["callback"] = callback
+        if external_error:
+            external_message = f"external_evidence_writeback: {result['external_evidence_writeback'].get('error', 'error')}"
+            # Own task, never continues the chain; the 23:15 external-evidence run replaces this row.
+            result["external_evidence_callback"] = _post_worker_scheduler_callback(
+                {**payload, "callback_task": "external-evidence", "continue_evening_chain": False,
+                 "daily_source_refresh": False, "callback_mode": None},
+                {"run_id": run_id},
+                "error",
+                f"evening external evidence writeback failed run_id={run_id}; evening chain not blocked",
+                duration_ms,
+                error=external_message,
+            )
         stage_progress.finish('completed' if status == 'success' and callback.get('status') == 'ok'
                               else 'failed' if status == 'error' else 'waiting')
         result['stage_progress'] = stage_progress.snapshot()

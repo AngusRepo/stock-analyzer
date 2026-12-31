@@ -140,7 +140,7 @@
     },
     {
       "file": "ml-controller/services/recommendation_service.py",
-      "line": 5949,
+      "line": 5990,
       "verb": "DELETE FROM",
       "table": "daily_recommendations",
       "context": "C1/C2",
@@ -161,7 +161,7 @@
     },
     {
       "file": "ml-controller/services/recommendation_service.py",
-      "line": 6036,
+      "line": 6077,
       "verb": "UPDATE",
       "table": "daily_recommendations",
       "context": "C1/C2",
@@ -182,7 +182,7 @@
     },
     {
       "file": "ml-controller/services/recommendation_service.py",
-      "line": 6226,
+      "line": 6279,
       "verb": "UPDATE",
       "table": "daily_recommendations",
       "context": "C1/C2",
@@ -205,7 +205,7 @@
     },
     {
       "file": "ml-controller/services/recommendation_service.py",
-      "line": 6280,
+      "line": 6339,
       "verb": "UPDATE",
       "table": "daily_recommendations",
       "context": "C1/C2",
@@ -358,7 +358,7 @@
     },
     {
       "file": "tools/finlab_v4_remote_backfill.py",
-      "line": 5053,
+      "line": 5103,
       "verb": "INSERT INTO",
       "table": "stocks",
       "context": "T1",
@@ -381,7 +381,7 @@
     },
     {
       "file": "tools/finlab_v4_remote_backfill.py",
-      "line": 5054,
+      "line": 5104,
       "verb": "INSERT INTO",
       "table": "stocks",
       "context": "T1",
@@ -563,7 +563,7 @@
     },
     {
       "file": "worker/src/lib/localMaintenance.ts",
-      "line": 320,
+      "line": 365,
       "verb": "DELETE FROM",
       "table": "alert_notifications",
       "context": "W1",
@@ -586,7 +586,7 @@
     },
     {
       "file": "worker/src/lib/localMaintenance.ts",
-      "line": 393,
+      "line": 444,
       "verb": "UPDATE",
       "table": "alert_rules",
       "context": "W1",
@@ -609,7 +609,7 @@
     },
     {
       "file": "worker/src/lib/localMaintenance.ts",
-      "line": 397,
+      "line": 449,
       "verb": "INSERT INTO",
       "table": "alert_notifications",
       "context": "W1",
@@ -699,7 +699,7 @@
     },
     {
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 1381,
+      "line": 1387,
       "verb": "DELETE FROM",
       "table": "daily_recommendations",
       "context": "W1+S",
@@ -722,7 +722,7 @@
     },
     {
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 1396,
+      "line": 1404,
       "verb": "DELETE FROM",
       "table": "daily_recommendations",
       "context": "W1+S",
@@ -747,7 +747,7 @@
     },
     {
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 3209,
+      "line": 3223,
       "verb": "UPDATE",
       "table": "stocks",
       "context": "W1+S",
@@ -770,7 +770,7 @@
     },
     {
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 3222,
+      "line": 3236,
       "verb": "UPDATE",
       "table": "stocks",
       "context": "W1+S",
@@ -793,7 +793,7 @@
     },
     {
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 3234,
+      "line": 3248,
       "verb": "INSERT INTO",
       "table": "stocks",
       "context": "W1+S",
@@ -819,7 +819,7 @@
     },
     {
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 5582,
+      "line": 5612,
       "verb": "UPDATE",
       "table": "stocks",
       "context": "W1+S",
@@ -913,7 +913,7 @@
     },
     {
       "file": "worker/src/routes/auth.ts",
-      "line": 175,
+      "line": 176,
       "verb": "UPDATE",
       "table": "users",
       "context": "W1",
@@ -936,7 +936,7 @@
     },
     {
       "file": "worker/src/routes/auth.ts",
-      "line": 193,
+      "line": 194,
       "verb": "INSERT INTO",
       "table": "users",
       "context": "W1",
@@ -959,7 +959,7 @@
     },
     {
       "file": "worker/src/routes/auth.ts",
-      "line": 334,
+      "line": 348,
       "verb": "UPDATE",
       "table": "users",
       "context": "W1",
@@ -982,7 +982,7 @@
     },
     {
       "file": "worker/src/routes/auth.ts",
-      "line": 360,
+      "line": 395,
       "verb": "UPDATE",
       "table": "users",
       "context": "W1",
@@ -1005,7 +1005,7 @@
     },
     {
       "file": "worker/src/routes/auth.ts",
-      "line": 384,
+      "line": 423,
       "verb": "UPDATE",
       "table": "users",
       "context": "W1",
@@ -1028,7 +1028,7 @@
     },
     {
       "file": "worker/src/routes/other.ts",
-      "line": 2407,
+      "line": 2408,
       "verb": "INSERT INTO",
       "table": "watchlist",
       "context": "W1",
@@ -1052,7 +1052,7 @@
     },
     {
       "file": "worker/src/routes/other.ts",
-      "line": 2422,
+      "line": 2423,
       "verb": "INSERT OR IGNORE INTO",
       "table": "watchlist",
       "context": "W1",
@@ -1075,7 +1075,7 @@
     },
     {
       "file": "worker/src/routes/other.ts",
-      "line": 2433,
+      "line": 2434,
       "verb": "DELETE FROM",
       "table": "watchlist",
       "context": "W1",
@@ -1098,7 +1098,7 @@
     },
     {
       "file": "worker/src/routes/other.ts",
-      "line": 2461,
+      "line": 2467,
       "verb": "INSERT INTO",
       "table": "alert_rules",
       "context": "W1",
@@ -1121,7 +1121,7 @@
     },
     {
       "file": "worker/src/routes/other.ts",
-      "line": 2469,
+      "line": 2479,
       "verb": "UPDATE",
       "table": "alert_rules",
       "context": "W1",
@@ -1144,7 +1144,7 @@
     },
     {
       "file": "worker/src/routes/other.ts",
-      "line": 3041,
+      "line": 3051,
       "verb": "INSERT INTO",
       "table": "chat_sessions",
       "context": "W1",
@@ -1165,7 +1165,7 @@
     },
     {
       "file": "worker/src/routes/other.ts",
-      "line": 3069,
+      "line": 3079,
       "verb": "INSERT INTO",
       "table": "chat_messages",
       "context": "W1",
@@ -1189,7 +1189,7 @@
     },
     {
       "file": "worker/src/routes/other.ts",
-      "line": 3072,
+      "line": 3082,
       "verb": "UPDATE",
       "table": "chat_sessions",
       "context": "W1",
@@ -1213,7 +1213,7 @@
     },
     {
       "file": "worker/src/routes/other.ts",
-      "line": 3091,
+      "line": 3101,
       "verb": "DELETE FROM",
       "table": "chat_sessions",
       "context": "W1",
@@ -1236,7 +1236,7 @@
     },
     {
       "file": "worker/src/routes/other.ts",
-      "line": 3215,
+      "line": 3225,
       "verb": "UPDATE",
       "table": "alert_notifications",
       "context": "W1",
@@ -1259,7 +1259,7 @@
     },
     {
       "file": "worker/src/routes/stocks.ts",
-      "line": 210,
+      "line": 216,
       "verb": "UPDATE",
       "table": "stocks",
       "context": "W1",
@@ -1283,7 +1283,7 @@
     },
     {
       "file": "worker/src/routes/stocks.ts",
-      "line": 217,
+      "line": 223,
       "verb": "INSERT INTO",
       "table": "stocks",
       "context": "W1",
@@ -1307,7 +1307,7 @@
     },
     {
       "file": "worker/src/routes/stocks.ts",
-      "line": 231,
+      "line": 244,
       "verb": "UPDATE",
       "table": "stocks",
       "context": "W1",
@@ -2574,7 +2574,7 @@
     },
     {
       "file": "worker/src/lib/artifactLifecycle.ts",
-      "line": 598,
+      "line": 631,
       "verb": "UPDATE",
       "expr": "${row.target_table}",
       "context": "W1+APST",
@@ -2757,7 +2757,7 @@
     },
     {
       "file": "worker/src/lib/opsChainStageState.ts",
-      "line": 58,
+      "line": 59,
       "verb": "INSERT INTO",
       "expr": "${STATE}",
       "context": "W1+S",
@@ -2785,7 +2785,7 @@
     },
     {
       "file": "worker/src/lib/opsChainStageState.ts",
-      "line": 80,
+      "line": 81,
       "verb": "INSERT OR IGNORE INTO",
       "expr": "${TRANSITIONS}",
       "context": "W1+S",
@@ -2810,7 +2810,7 @@
     },
     {
       "file": "worker/src/lib/opsChainStageState.ts",
-      "line": 83,
+      "line": 84,
       "verb": "UPDATE",
       "expr": "${STATE}",
       "context": "W1+S",
@@ -2833,7 +2833,7 @@
     },
     {
       "file": "worker/src/lib/opsChainStageState.ts",
-      "line": 87,
+      "line": 88,
       "verb": "UPDATE",
       "expr": "${STATE}",
       "context": "W1+S",
@@ -2856,7 +2856,7 @@
     },
     {
       "file": "worker/src/lib/opsChainStageState.ts",
-      "line": 92,
+      "line": 93,
       "verb": "UPDATE",
       "expr": "${STATE}",
       "context": "W1+S",
@@ -2879,7 +2879,7 @@
     },
     {
       "file": "worker/src/lib/opsChainStageState.ts",
-      "line": 94,
+      "line": 95,
       "verb": "UPDATE",
       "expr": "${STATE}",
       "context": "W1+S",
@@ -2902,7 +2902,7 @@
     },
     {
       "file": "worker/src/lib/opsChainStageState.ts",
-      "line": 101,
+      "line": 102,
       "verb": "UPDATE",
       "expr": "${STATE}",
       "context": "W1+S",
@@ -2925,7 +2925,7 @@
     },
     {
       "file": "worker/src/lib/opsChainStageState.ts",
-      "line": 103,
+      "line": 104,
       "verb": "INSERT OR IGNORE INTO",
       "expr": "${STATE}",
       "context": "W1+S",
@@ -2950,7 +2950,7 @@
     },
     {
       "file": "worker/src/lib/opsChainStageState.ts",
-      "line": 108,
+      "line": 109,
       "verb": "DELETE FROM",
       "expr": "${STATE}",
       "context": "W1+S",
@@ -2973,7 +2973,7 @@
     },
     {
       "file": "worker/src/lib/opsChainStageState.ts",
-      "line": 110,
+      "line": 111,
       "verb": "DELETE FROM",
       "expr": "${TRANSITIONS}",
       "context": "W1+S",

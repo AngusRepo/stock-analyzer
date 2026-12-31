@@ -199,29 +199,24 @@ FINLAB_CONTROLLER_PROXY_FILES: frozenset[str] = frozenset(
     }
 )
 
-# Path B (CR r2 F1(a)): `tools/materialize_external_evidence_once.py` POSTs directly to Cloudflare
-# D1 REST via `urllib.request.urlopen` (`:88-90`) without controller proxy or shared `d1_client.py`.
-# It is executed in TWO production runtimes:
+# Path B (Card #1027): `tools/materialize_external_evidence_once.py` now routes through shared
+# `services/d1_domain_client.py` -> `d1_client.py` (PG/D1 via `db:routing:v1:market` & `core`) with
+# `with_domain_transaction` + shared `market:external_evidence_items:upsert` advisory lock.
+# Executed in TWO production runtimes:
 #   1. Daily primary schedule in controller: `ml-controller/routers/external_evidence.py:88`
-#      dynamically loads it via `importlib.import_module` (`controller_direct_rest`; `Dockerfile:89`).
-#   2. Modal backfill follow-up: `ml-service/modal_app.py:5682` (`modal_direct_rest`).
-EXTERNAL_EVIDENCE_DIRECT_REST_FILES: frozenset[str] = frozenset(
+#      dynamically loads it via `importlib.import_module` (`controller_client`; `Dockerfile:89`).
+#   2. Modal backfill follow-up: `ml-service/modal_app.py:5690` (`modal_direct_rest`, fails closed on PG).
+EXTERNAL_EVIDENCE_CLIENT_FILES: frozenset[str] = frozenset(
     {
         "tools/materialize_external_evidence_once.py",
     }
 )
+EXTERNAL_EVIDENCE_DIRECT_REST_FILES: frozenset[str] = frozenset()
 
-# CR r2 F1(b): controller services that build their own `/d1/database/<id>/query` HTTP client
-# instead of going through shared `services/d1_client.py` / `services/d1_domain_client.py`.
-CONTROLLER_DIRECT_REST_FILES: frozenset[str] = frozenset(
-    {
-        "ml-controller/services/backtest_service.py",
-        "ml-controller/services/cost_tracker.py",
-        "ml-controller/services/modal_app_inventory.py",
-        "ml-controller/services/monte_carlo_service.py",
-        "ml-controller/services/pbo_service.py",
-    }
-)
+# CR r2 F1(b) -> Card #1027: ALL 5 controller services migrated to shared `d1_domain_client` /
+# `d1_client` (0 remaining controller direct-REST D1 writers). Any future file adding `/d1/database/`
+# + SQL DML will fail `verify_controller_direct_rest_classification` RED!
+CONTROLLER_DIRECT_REST_FILES: frozenset[str] = frozenset()
 
 # Path C: Strategy mining runs with `STRATEGY_MINING_D1_WORKER_ONLY="1"` on BOTH Modal
 # (`ml-service/modal_strategy_mining_app.py:133`) and Cloud Run (`deploy_ml_controller.sh:1442`),
@@ -1378,10 +1373,10 @@ def compute_runtime_closures(repo_root: Path) -> dict[str, Any]:
         proc_name: _compute_py_closure_with_relative(repo_root, entry, edges_cache=py_edges_cache)
         for proc_name, entry in slw.CONTROLLER_PROCESS_ENTRYPOINTS.items()
     }
-    # CR r2 F1(a): `ml-controller/routers/external_evidence.py:88` dynamically loads
+    # CR r2 F1(a) / Card #1027: `ml-controller/routers/external_evidence.py:88` dynamically loads
     # `tools.materialize_external_evidence_once` via importlib inside `controller:service`
     # (`Dockerfile:89` copies it into the controller image).
-    for rel in sorted(EXTERNAL_EVIDENCE_DIRECT_REST_FILES):
+    for rel in sorted(EXTERNAL_EVIDENCE_CLIENT_FILES | EXTERNAL_EVIDENCE_DIRECT_REST_FILES):
         if (repo_root / rel).is_file() and "controller:service" in ctrl_closures:
             ctrl_closures["controller:service"].add(rel)
 
@@ -1389,7 +1384,8 @@ def compute_runtime_closures(repo_root: Path) -> dict[str, Any]:
     # - Path A (`modal:finlab_backfill`): SQL built on Modal, sent to controller `/finlab/backfill/d1/*`
     #   (`controller_proxy`), with `modal_direct_rest(fallback)` when controller URL is unset.
     # - Path B (`modal:external_evidence` + `controller:service`): `tools/materialize_external_evidence_once.py`
-    #   POSTs directly to Cloudflare D1 REST via `urllib` (`controller_direct_rest` + `modal_direct_rest`).
+    #   routes via shared `d1_client` / `client_for_domain` in controller (`controller_client`; PG-routed
+    #   with lock) and runs supplemental follow-up in Modal (`modal_direct_rest`; fails closed when PG).
     # - Path C (`modal:strategy_mining`): invokes `ml-controller/strategy_mining_job_main.py` with
     #   `STRATEGY_MINING_D1_WORKER_ONLY="1"` -> Worker `strategyMiningGateway.ts` (`worker_gateway`),
     #   which strictly whitelists only the 6 strategy-mining tables (never monte_carlo/pbo).
@@ -1397,7 +1393,9 @@ def compute_runtime_closures(repo_root: Path) -> dict[str, Any]:
         rel for rel in sorted(FINLAB_CONTROLLER_PROXY_FILES) if (repo_root / rel).is_file()
     }
     modal_ext_ev_cl = {
-        rel for rel in sorted(EXTERNAL_EVIDENCE_DIRECT_REST_FILES) if (repo_root / rel).is_file()
+        rel
+        for rel in sorted(EXTERNAL_EVIDENCE_CLIENT_FILES | EXTERNAL_EVIDENCE_DIRECT_REST_FILES)
+        if (repo_root / rel).is_file()
     }
     modal_mining_cl = {
         rel for rel in sorted(WORKER_GATEWAY_FILES) if (repo_root / rel).is_file()
@@ -1455,8 +1453,10 @@ def _classify_d1_execution_paths_for_file(
     # Path A: FinLab backfill -> controller `/finlab/backfill/d1/*` proxy + direct REST fallback.
     if rel in FINLAB_CONTROLLER_PROXY_FILES:
         return ["controller_proxy", "modal_direct_rest(fallback)"]
-    # Path B: External evidence -> invoked by BOTH controller `/external-evidence/materialize`
-    # (daily primary via importlib, `controller_direct_rest`) and Modal (`modal_direct_rest`).
+    # Path B (Card #1027): External evidence -> invoked by BOTH controller `/external-evidence/materialize`
+    # (daily primary via importlib -> shared `d1_client`, `controller_client`) and Modal (`modal_direct_rest`).
+    if rel in EXTERNAL_EVIDENCE_CLIENT_FILES:
+        return ["controller_client", "modal_direct_rest"]
     if rel in EXTERNAL_EVIDENCE_DIRECT_REST_FILES:
         return ["controller_direct_rest", "modal_direct_rest"]
     # Path C: Strategy mining -> Worker `strategyMiningGateway.ts` (enforced on both Modal and Cloud Run).
@@ -1509,7 +1509,7 @@ def _classify_runtimes_for_file(rel: str, closures: dict[str, Any]) -> list[str]
     if rel in FINLAB_CONTROLLER_PROXY_FILES:
         # Initiated on Modal, executed by controller `/finlab/backfill/d1/*` (fallback: Modal direct REST).
         return ["controller", "ml_service"]
-    if rel in EXTERNAL_EVIDENCE_DIRECT_REST_FILES:
+    if rel in EXTERNAL_EVIDENCE_CLIENT_FILES or rel in EXTERNAL_EVIDENCE_DIRECT_REST_FILES:
         # Daily primary executed in controller (`/external-evidence/materialize` via importlib);
         # secondary caller in Modal (`_write_external_evidence_to_d1`).
         return ["controller", "ml_service"]

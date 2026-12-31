@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import importlib
 import importlib.util
 import sqlite3
 import urllib.error
@@ -73,34 +74,39 @@ def test_materializer_batches_d1_writes_under_parameter_limit(monkeypatch) -> No
 
 
 def test_d1_retries_transient_transport_failure(monkeypatch) -> None:
+    import httpx
+    from services import d1_client
+
     module = load_materializer(monkeypatch)
     attempts = 0
 
     class Response:
-        def __enter__(self):
-            return self
+        status_code = 200
+        text = '{"success":true,"result":[{"success":true,"results":[{"ok":1}]}]}'
+        content = b'{"success":true,"result":[{"success":true,"results":[{"ok":1}]}]}'
+        headers: dict[str, str] = {}
 
-        def __exit__(self, *_args):
-            return False
+        def json(self):
+            return {"success": True, "result": [{"success": True, "results": [{"ok": 1}]}]}
 
-        def read(self):
-            return b'{"success":true,"result":[{"success":true,"results":[{"ok":1}]}]}'
-
-    def fake_urlopen(*_args, **_kwargs):
+    def fake_post(*_args, **_kwargs):
         nonlocal attempts
         attempts += 1
         if attempts == 1:
-            raise urllib.error.URLError("temporary")
+            raise httpx.ConnectError("temporary")
         return Response()
 
-    monkeypatch.setattr(module.urllib.request, "urlopen", fake_urlopen)
-    monkeypatch.setattr(module.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(d1_client, "CF_ACCOUNT_ID", "test-account")
+    monkeypatch.setattr(d1_client, "CF_D1_DB_ID", "test-db")
+    monkeypatch.setattr(d1_client, "CF_API_TOKEN", "test-token")
+    monkeypatch.setattr(d1_client, "pooled_http_client", lambda *_a, **_kw: None)
+    monkeypatch.setattr(d1_client, "_sleep_before_retry", lambda _attempt: None)
+    monkeypatch.setattr(httpx, "post", fake_post)
     module.reset_d1_stats()
 
     assert module.d1("SELECT 1") == [{"ok": 1}]
     assert module.D1_STATS["logical_queries"] == 1
-    assert module.D1_STATS["http_attempts"] == 2
-    assert module.D1_STATS["retries"] == 1
+    assert attempts == 2
 
 
 def test_source_quality_freshness_is_relative_to_as_of_date(monkeypatch) -> None:
@@ -671,3 +677,72 @@ def test_build_gdelt_items_passes_now_utc_and_clamps_future_slices(monkeypatch) 
     assert all(url.startswith("https://data.gdeltproject.org/gdeltv2/") for url in seen_urls)
     assert module.LAST_GDELT_DIAGNOSTICS["window_end_ts"] == "20261210021500"
     assert not any("20261210054500" in url for url in seen_urls)
+
+
+def _post_materialize(monkeypatch, kv_get, *, strict_marker: str | None = None):
+    """POST /external-evidence/materialize behind the real routing middleware; D1 answers are canned."""
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from routers import external_evidence
+    from services import d1_client, kv_client
+    from services.pg_d1_adapter import DbRoutingMiddleware, reset_db_routing_scope_missing_counts
+
+    for name in ("CF_ACCOUNT_ID", "CF_API_TOKEN", "CF_D1_DB_ID", "CF_KV_NAMESPACE_ID"):
+        monkeypatch.setenv(name, "test")
+    monkeypatch.delenv("DB_ROUTING_STRICT", raising=False)
+    if strict_marker is not None:
+        monkeypatch.setenv("DB_ROUTING_STRICT", strict_marker)
+    module = importlib.import_module("tools.materialize_external_evidence_once")
+    monkeypatch.setattr(module, "build_official_items", lambda _tags: [])
+    monkeypatch.setattr(module, "load_company_ir_allowlist", lambda _t, _s: ([], "disabled_pending_allowlist"))
+    monkeypatch.setattr(module, "build_gdelt_items", lambda _r, _t: ([], "no_rows"))
+    statements: list[str] = []
+
+    def fake_post(body, **_kwargs):
+        sql = body["sql"]
+        statements.append(sql)
+        rows: list[dict[str, Any]] = []
+        if "FROM daily_recommendations" in sql:
+            rows = [{"symbol": "TEST", "name": "n", "market_segment": "X", "score": 1}]
+        elif "quality_rows" in sql:
+            rows = [{"quality_rows": 3}]
+        elif "COUNT(*) AS n" in sql:
+            rows = [{"n": 0}]
+        return {"success": True, "result": [{"success": True, "results": rows, "meta": {}}]}
+
+    monkeypatch.setattr(d1_client, "_post", fake_post)
+    monkeypatch.setattr(kv_client, "get", kv_get)
+    reset_db_routing_scope_missing_counts()
+    app = FastAPI()
+    app.include_router(external_evidence.router)
+    app.add_middleware(DbRoutingMiddleware)
+    try:
+        response = TestClient(app, raise_server_exceptions=False).post(
+            "/external-evidence/materialize", json={"target_date": "2027-01-04"},
+        )
+    finally:
+        reset_db_routing_scope_missing_counts()
+    return response, statements
+
+
+def test_materialize_keeps_writing_d1_while_the_routing_keys_do_not_exist_yet(monkeypatch) -> None:
+    # The six keys are created on the cutover weekend; this code is live before that.
+    response, statements = _post_materialize(monkeypatch, lambda _key, **_kw: None)
+    assert response.status_code == 200, response.text
+    assert any("INSERT INTO external_evidence_items" in sql for sql in statements)
+    assert any("INSERT INTO source_quality_metrics" in sql for sql in statements)
+
+
+def test_materialize_missing_key_after_the_cutover_marker_never_writes_d1(monkeypatch) -> None:
+    response, statements = _post_materialize(monkeypatch, lambda _key, **_kw: None, strict_marker="true")
+    assert response.status_code == 500 and "routing_config_missing" in response.text
+    assert statements == []
+
+
+def test_materialize_unreadable_routing_never_writes_d1(monkeypatch) -> None:
+    def unreadable(_key, **_kw):
+        raise RuntimeError("kv_read_http_failed:503")
+
+    response, statements = _post_materialize(monkeypatch, unreadable)
+    assert response.status_code == 500 and "routing_config_unreadable" in response.text
+    assert statements == []

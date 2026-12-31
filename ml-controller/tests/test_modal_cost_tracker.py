@@ -189,17 +189,20 @@ def test_compute_profile_event_json_round_trips_artifact_count_to_contract():
     assert normalized["artifact_count"] == 4
 
 
-def test_ops_d1_url_uses_domain_router(monkeypatch):
-    routed_domains = []
-    monkeypatch.setattr(cost_tracker, "_CF_ACCOUNT_ID", "account-id")
-    monkeypatch.setattr(
-        cost_tracker,
-        "database_id_for_domain",
-        lambda domain: routed_domains.append(domain) or "ops-db-id",
-    )
+def test_ops_telemetry_uses_shared_domain_d1_client(monkeypatch):
+    routed_calls = []
 
-    assert cost_tracker._ops_d1_url() == (
-        "https://api.cloudflare.com/client/v4/accounts/account-id"
-        "/d1/database/ops-db-id/query"
-    )
-    assert routed_domains == [cost_tracker.D1DataDomain.OPS]
+    class FakeClient:
+        def __init__(self, domain):
+            self.domain = domain
+
+        def execute(self, sql, params=None, timeout=60.0, *, max_attempts=None):
+            routed_calls.append((self.domain, sql, params, timeout, max_attempts))
+            return {"success": True, "meta": {"changes": 1}, "results": []}
+
+    monkeypatch.setattr(cost_tracker, "client_for_domain", lambda domain: FakeClient(domain))
+
+    cost_tracker._execute_ops_telemetry("INSERT INTO cost_events (ts) VALUES (?)", ["2026-12-28"], timeout=5.0)
+    assert len(routed_calls) == 1
+    assert routed_calls[0][0] == cost_tracker.D1DataDomain.OPS
+    assert routed_calls[0][4] == 1

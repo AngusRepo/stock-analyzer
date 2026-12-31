@@ -29,7 +29,7 @@
     "insert_or_ignore": 22,
     "insert_or_replace": 3,
     "insert_select": 13,
-    "json_funcs": 24,
+    "json_funcs": 23,
     "multi_row_values": 2,
     "on_conflict": 75,
     "returning": 58,
@@ -579,7 +579,7 @@
     },
     {
       "file": "ml-controller/services/cost_tracker.py",
-      "line": 205,
+      "line": 197,
       "verb": "INSERT INTO",
       "table": "compute_profile_events",
       "context": "C1/C2",
@@ -587,7 +587,7 @@
         "controller"
       ],
       "d1_execution_path": [
-        "controller_direct_rest"
+        "controller_client"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -600,7 +600,7 @@
     },
     {
       "file": "ml-controller/services/cost_tracker.py",
-      "line": 252,
+      "line": 238,
       "verb": "INSERT INTO",
       "table": "cost_events",
       "context": "C1/C2",
@@ -608,7 +608,7 @@
         "controller"
       ],
       "d1_execution_path": [
-        "controller_direct_rest"
+        "controller_client"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -621,7 +621,7 @@
     },
     {
       "file": "ml-controller/services/cost_tracker.py",
-      "line": 396,
+      "line": 355,
       "verb": "INSERT INTO",
       "table": "cost_events",
       "context": "C1/C2",
@@ -629,7 +629,7 @@
         "controller"
       ],
       "d1_execution_path": [
-        "controller_direct_rest"
+        "controller_client"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -642,7 +642,7 @@
     },
     {
       "file": "ml-controller/services/finlab_canonical_materializer.py",
-      "line": 3083,
+      "line": 3127,
       "verb": "INSERT INTO",
       "table": "system_logs",
       "context": "C1/C2",
@@ -667,7 +667,7 @@
     },
     {
       "file": "ml-controller/services/finlab_canonical_materializer.py",
-      "line": 3695,
+      "line": 3739,
       "verb": "INSERT OR IGNORE INTO",
       "table": "finlab_materialization_receipts_v1",
       "context": "C1/C2",
@@ -764,7 +764,7 @@
     },
     {
       "file": "ml-controller/services/modal_app_inventory.py",
-      "line": 101,
+      "line": 96,
       "verb": "INSERT INTO",
       "table": "system_logs",
       "context": "C1/C2",
@@ -772,14 +772,13 @@
         "controller"
       ],
       "d1_execution_path": [
-        "controller_direct_rest"
+        "controller_client"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
       "retention_reason": null,
       "sql_features": [
-        "json_funcs",
         "server_clock"
       ],
       "insert_shape": "single_row_values",
@@ -881,7 +880,7 @@
     },
     {
       "file": "ml-controller/services/recommendation_service.py",
-      "line": 5362,
+      "line": 5385,
       "verb": "DELETE FROM",
       "table": "screener_funnel_items",
       "context": "C1/C2",
@@ -902,7 +901,7 @@
     },
     {
       "file": "ml-controller/services/recommendation_service.py",
-      "line": 5392,
+      "line": 5415,
       "verb": "INSERT INTO",
       "table": "screener_funnel_items",
       "context": "C1/C2",
@@ -923,7 +922,7 @@
     },
     {
       "file": "ml-controller/services/recommendation_service.py",
-      "line": 5455,
+      "line": 5484,
       "verb": "DELETE FROM",
       "table": "screener_funnel_items",
       "context": "C1/C2",
@@ -944,7 +943,7 @@
     },
     {
       "file": "ml-controller/services/recommendation_service.py",
-      "line": 5542,
+      "line": 5571,
       "verb": "INSERT INTO",
       "table": "screener_funnel_items",
       "context": "C1/C2",
@@ -965,7 +964,7 @@
     },
     {
       "file": "ml-controller/services/sector_flow_service.py",
-      "line": 1121,
+      "line": 1144,
       "verb": "INSERT INTO",
       "table": "sector_flow_pit_rebuild_runs_v1",
       "context": "C1/C2",
@@ -988,7 +987,7 @@
     },
     {
       "file": "ml-controller/services/sector_flow_service.py",
-      "line": 1362,
+      "line": 1391,
       "verb": "INSERT INTO",
       "table": "sector_flow_pit_rebuild_runs_v1",
       "context": "C1/C2",
@@ -1012,7 +1011,7 @@
     },
     {
       "file": "ml-controller/services/sector_flow_service.py",
-      "line": 1414,
+      "line": 1443,
       "verb": "DELETE FROM",
       "table": "sector_flow_pit_rebuild_runs_v1",
       "context": "C1/C2",
@@ -1104,7 +1103,7 @@
     },
     {
       "file": "tools/finlab_v4_remote_backfill.py",
-      "line": 3849,
+      "line": 3881,
       "verb": "INSERT OR REPLACE INTO",
       "table": "finlab_backfill_runs",
       "context": "T1",
@@ -1129,7 +1128,7 @@
     },
     {
       "file": "tools/finlab_v4_remote_backfill.py",
-      "line": 3896,
+      "line": 3928,
       "verb": "INSERT INTO",
       "table": "source_diff_report",
       "context": "T1",
@@ -1152,7 +1151,7 @@
     },
     {
       "file": "tools/finlab_v4_remote_backfill.py",
-      "line": 3918,
+      "line": 3950,
       "verb": "INSERT INTO",
       "table": "gap_fill_candidates",
       "context": "T1",
@@ -1175,7 +1174,7 @@
     },
     {
       "file": "tools/finlab_v4_remote_backfill.py",
-      "line": 4016,
+      "line": 4048,
       "verb": "INSERT INTO",
       "table": "source_key_attempts",
       "context": "T1",
@@ -1198,7 +1197,7 @@
     },
     {
       "file": "tools/finlab_v4_remote_backfill.py",
-      "line": 4026,
+      "line": 4058,
       "verb": "INSERT INTO",
       "table": "source_key_report",
       "context": "T1",
@@ -1224,7 +1223,7 @@
     },
     {
       "file": "tools/finlab_v4_remote_backfill.py",
-      "line": 4924,
+      "line": 4974,
       "verb": "INSERT INTO",
       "table": "system_logs",
       "context": "T1",
@@ -1249,7 +1248,7 @@
     },
     {
       "file": "tools/finlab_v4_remote_backfill.py",
-      "line": 4954,
+      "line": 5004,
       "verb": "INSERT INTO",
       "table": "system_logs",
       "context": "T1",
@@ -1274,7 +1273,7 @@
     },
     {
       "file": "tools/finlab_v4_remote_backfill.py",
-      "line": 5146,
+      "line": 5205,
       "verb": "INSERT INTO",
       "table": "canonical_adjusted_rebase_repairs_v1",
       "context": "T1",
@@ -1299,7 +1298,7 @@
     },
     {
       "file": "tools/finlab_v4_remote_backfill.py",
-      "line": 5207,
+      "line": 5266,
       "verb": "UPDATE",
       "table": "canonical_adjusted_rebase_repairs_v1",
       "context": "T1",
@@ -1614,7 +1613,7 @@
     },
     {
       "file": "worker/src/lib/allocatorEvFeatureArchive.ts",
-      "line": 235,
+      "line": 236,
       "verb": "UPDATE",
       "table": "artifact_hard_references",
       "context": "W1",
@@ -1637,7 +1636,7 @@
     },
     {
       "file": "worker/src/lib/allocatorEvFeatureArchive.ts",
-      "line": 237,
+      "line": 238,
       "verb": "UPDATE",
       "table": "run_artifacts",
       "context": "W1",
@@ -1660,7 +1659,7 @@
     },
     {
       "file": "worker/src/lib/artifactExpiry.ts",
-      "line": 45,
+      "line": 51,
       "verb": "INSERT INTO",
       "table": "artifact_deletion_claims_v1",
       "context": "W1+APST",
@@ -1685,7 +1684,7 @@
     },
     {
       "file": "worker/src/lib/artifactExpiry.ts",
-      "line": 51,
+      "line": 57,
       "verb": "UPDATE",
       "table": "artifact_deletion_claims_v1",
       "context": "W1+APST",
@@ -1710,7 +1709,7 @@
     },
     {
       "file": "worker/src/lib/artifactExpiry.ts",
-      "line": 61,
+      "line": 74,
       "verb": "UPDATE",
       "table": "run_artifacts",
       "context": "W1+APST",
@@ -1735,7 +1734,7 @@
     },
     {
       "file": "worker/src/lib/artifactExpiry.ts",
-      "line": 65,
+      "line": 78,
       "verb": "UPDATE",
       "table": "artifact_deletion_claims_v1",
       "context": "W1+APST",
@@ -1758,7 +1757,7 @@
     },
     {
       "file": "worker/src/lib/artifactExpiry.ts",
-      "line": 80,
+      "line": 95,
       "verb": "UPDATE",
       "table": "artifact_deletion_claims_v1",
       "context": "W1+APST",
@@ -1783,7 +1782,7 @@
     },
     {
       "file": "worker/src/lib/artifactLifecycle.ts",
-      "line": 92,
+      "line": 98,
       "verb": "INSERT INTO",
       "table": "artifact_hard_references",
       "context": "W1+APST",
@@ -1809,7 +1808,7 @@
     },
     {
       "file": "worker/src/lib/artifactLifecycle.ts",
-      "line": 100,
+      "line": 106,
       "verb": "UPDATE",
       "table": "run_artifacts",
       "context": "W1+APST",
@@ -1834,7 +1833,7 @@
     },
     {
       "file": "worker/src/lib/artifactLifecycle.ts",
-      "line": 124,
+      "line": 137,
       "verb": "UPDATE",
       "table": "artifact_hard_references",
       "context": "W1+APST",
@@ -1859,7 +1858,7 @@
     },
     {
       "file": "worker/src/lib/artifactLifecycle.ts",
-      "line": 131,
+      "line": 144,
       "verb": "UPDATE",
       "table": "run_artifacts",
       "context": "W1+APST",
@@ -1884,7 +1883,7 @@
     },
     {
       "file": "worker/src/lib/artifactLifecycle.ts",
-      "line": 224,
+      "line": 245,
       "verb": "INSERT INTO",
       "table": "run_artifacts",
       "context": "W1+APST",
@@ -1910,7 +1909,7 @@
     },
     {
       "file": "worker/src/lib/artifactLifecycle.ts",
-      "line": 299,
+      "line": 322,
       "verb": "INSERT INTO",
       "table": "pipeline_runs",
       "context": "W1+APST",
@@ -1936,7 +1935,7 @@
     },
     {
       "file": "worker/src/lib/artifactLifecycle.ts",
-      "line": 367,
+      "line": 398,
       "verb": "UPDATE",
       "table": "pipeline_runs",
       "context": "W1+APST",
@@ -1961,7 +1960,7 @@
     },
     {
       "file": "worker/src/lib/artifactLifecycle.ts",
-      "line": 374,
+      "line": 405,
       "verb": "UPDATE",
       "table": "pipeline_runs",
       "context": "W1+APST",
@@ -1986,7 +1985,7 @@
     },
     {
       "file": "worker/src/lib/artifactLifecycle.ts",
-      "line": 379,
+      "line": 410,
       "verb": "INSERT INTO",
       "table": "canonical_run_heads",
       "context": "W1+APST",
@@ -2012,7 +2011,7 @@
     },
     {
       "file": "worker/src/lib/artifactLifecycle.ts",
-      "line": 388,
+      "line": 419,
       "verb": "INSERT INTO",
       "table": "artifact_hard_references",
       "context": "W1+APST",
@@ -2038,7 +2037,7 @@
     },
     {
       "file": "worker/src/lib/artifactLifecycle.ts",
-      "line": 400,
+      "line": 431,
       "verb": "UPDATE",
       "table": "run_artifacts",
       "context": "W1+APST",
@@ -2063,7 +2062,7 @@
     },
     {
       "file": "worker/src/lib/artifactLifecycle.ts",
-      "line": 412,
+      "line": 443,
       "verb": "UPDATE",
       "table": "artifact_hard_references",
       "context": "W1+APST",
@@ -2088,7 +2087,7 @@
     },
     {
       "file": "worker/src/lib/artifactLifecycle.ts",
-      "line": 418,
+      "line": 449,
       "verb": "UPDATE",
       "table": "run_artifacts",
       "context": "W1+APST",
@@ -2113,7 +2112,7 @@
     },
     {
       "file": "worker/src/lib/artifactLifecycle.ts",
-      "line": 463,
+      "line": 496,
       "verb": "UPDATE",
       "table": "run_artifacts",
       "context": "W1+APST",
@@ -2138,7 +2137,7 @@
     },
     {
       "file": "worker/src/lib/artifactLifecycle.ts",
-      "line": 472,
+      "line": 505,
       "verb": "UPDATE",
       "table": "run_artifacts",
       "context": "W1+APST",
@@ -2163,7 +2162,7 @@
     },
     {
       "file": "worker/src/lib/artifactLifecycle.ts",
-      "line": 479,
+      "line": 512,
       "verb": "UPDATE",
       "table": "run_artifacts",
       "context": "W1+APST",
@@ -2188,7 +2187,7 @@
     },
     {
       "file": "worker/src/lib/artifactLifecycle.ts",
-      "line": 586,
+      "line": 619,
       "verb": "UPDATE",
       "table": "artifact_d1_scrub_queue",
       "context": "W1+APST",
@@ -2213,7 +2212,7 @@
     },
     {
       "file": "worker/src/lib/artifactLifecycle.ts",
-      "line": 602,
+      "line": 635,
       "verb": "UPDATE",
       "table": "artifact_d1_scrub_queue",
       "context": "W1+APST",
@@ -2238,7 +2237,7 @@
     },
     {
       "file": "worker/src/lib/artifactLifecycle.ts",
-      "line": 627,
+      "line": 660,
       "verb": "UPDATE",
       "table": "artifact_d1_scrub_queue",
       "context": "W1+APST",
@@ -2264,7 +2263,7 @@
     },
     {
       "file": "worker/src/lib/artifactLifecycle.ts",
-      "line": 997,
+      "line": 1030,
       "verb": "UPDATE",
       "table": "artifact_cleanup_dlq",
       "context": "W1+APST",
@@ -2289,7 +2288,7 @@
     },
     {
       "file": "worker/src/lib/artifactLifecycle.ts",
-      "line": 1004,
+      "line": 1037,
       "verb": "UPDATE",
       "table": "artifact_cleanup_dlq",
       "context": "W1+APST",
@@ -2338,7 +2337,7 @@
     },
     {
       "file": "worker/src/lib/computeProfileEvents.ts",
-      "line": 130,
+      "line": 127,
       "verb": "INSERT INTO",
       "table": "compute_profile_events",
       "context": "W1",
@@ -2361,7 +2360,7 @@
     },
     {
       "file": "worker/src/lib/computeProfileEvents.ts",
-      "line": 184,
+      "line": 181,
       "verb": "INSERT INTO",
       "table": "compute_efficiency_reports",
       "context": "W1",
@@ -4053,7 +4052,7 @@
     },
     {
       "file": "worker/src/lib/intradayExecutionLease.ts",
-      "line": 14,
+      "line": 20,
       "verb": "INSERT INTO",
       "table": "scheduler_locks",
       "context": "W1+P",
@@ -4076,7 +4075,7 @@
     },
     {
       "file": "worker/src/lib/intradayExecutionLease.ts",
-      "line": 42,
+      "line": 50,
       "verb": "UPDATE",
       "table": "scheduler_locks",
       "context": "W1+P",
@@ -4097,7 +4096,7 @@
     },
     {
       "file": "worker/src/lib/intradayExecutionLease.ts",
-      "line": 61,
+      "line": 69,
       "verb": "DELETE FROM",
       "table": "scheduler_locks",
       "context": "W1+P",
@@ -4142,7 +4141,7 @@
     },
     {
       "file": "worker/src/lib/l4PortfolioPlan.ts",
-      "line": 104,
+      "line": 105,
       "verb": "INSERT INTO",
       "table": "system_logs",
       "context": "W1+P",
@@ -4357,7 +4356,7 @@
     },
     {
       "file": "worker/src/lib/localMaintenance.ts",
-      "line": 172,
+      "line": 176,
       "verb": "DELETE FROM",
       "table": "scheduler_execution_tickets_v1",
       "context": "W1",
@@ -4381,7 +4380,7 @@
     },
     {
       "file": "worker/src/lib/localMaintenance.ts",
-      "line": 258,
+      "line": 278,
       "verb": "DELETE FROM",
       "table": "data_retention_run_items",
       "context": "W1",
@@ -4402,7 +4401,7 @@
     },
     {
       "file": "worker/src/lib/localMaintenance.ts",
-      "line": 283,
+      "line": 312,
       "verb": "DELETE FROM",
       "table": "data_retention_runs",
       "context": "W1",
@@ -4423,7 +4422,7 @@
     },
     {
       "file": "worker/src/lib/localMaintenance.ts",
-      "line": 342,
+      "line": 391,
       "verb": "DELETE FROM",
       "table": "scheduler_execution_tickets_v1",
       "context": "W1",
@@ -4492,7 +4491,7 @@
     },
     {
       "file": "worker/src/lib/maintenanceLease.ts",
-      "line": 28,
+      "line": 34,
       "verb": "INSERT INTO",
       "table": "maintenance_task_leases",
       "context": "W1+P",
@@ -4517,7 +4516,7 @@
     },
     {
       "file": "worker/src/lib/maintenanceLease.ts",
-      "line": 63,
+      "line": 78,
       "verb": "DELETE FROM",
       "table": "maintenance_task_leases",
       "context": "W1+P",
@@ -4653,7 +4652,7 @@
     },
     {
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 1248,
+      "line": 1249,
       "verb": "INSERT INTO",
       "table": "screener_funnel_runs",
       "context": "W1+S",
@@ -4678,7 +4677,7 @@
     },
     {
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 1275,
+      "line": 1276,
       "verb": "INSERT INTO",
       "table": "screener_funnel_items",
       "context": "W1+S",
@@ -4701,7 +4700,7 @@
     },
     {
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 1309,
+      "line": 1310,
       "verb": "INSERT INTO",
       "table": "screener_funnel_runs",
       "context": "W1+S",
@@ -4726,7 +4725,7 @@
     },
     {
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 1333,
+      "line": 1334,
       "verb": "UPDATE",
       "table": "pipeline_runs",
       "context": "W1+S",
@@ -4751,7 +4750,7 @@
     },
     {
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 1341,
+      "line": 1342,
       "verb": "INSERT INTO",
       "table": "screener_funnel_runs",
       "context": "W1+S",
@@ -4776,7 +4775,7 @@
     },
     {
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 1366,
+      "line": 1367,
       "verb": "UPDATE",
       "table": "pipeline_runs",
       "context": "W1+S",
@@ -4826,7 +4825,7 @@
     },
     {
       "file": "worker/src/lib/observabilityEvents.ts",
-      "line": 1534,
+      "line": 1540,
       "verb": "INSERT INTO",
       "table": "observability_events",
       "context": "W1",
@@ -4935,7 +4934,7 @@
     },
     {
       "file": "worker/src/lib/pipelineBatchProgress.ts",
-      "line": 10,
+      "line": 16,
       "verb": "INSERT INTO",
       "table": "pipeline_stage_runs",
       "context": "W1",
@@ -4961,7 +4960,7 @@
     },
     {
       "file": "worker/src/lib/pipelineL3SealAcceptance.ts",
-      "line": 26,
+      "line": 32,
       "verb": "UPDATE",
       "table": "pipeline_stage_runs",
       "context": "W1",
@@ -4985,7 +4984,7 @@
     },
     {
       "file": "worker/src/lib/pipelineL3SealAcceptance.ts",
-      "line": 43,
+      "line": 54,
       "verb": "UPDATE",
       "table": "scheduler_execution_tickets_v1",
       "context": "W1",
@@ -5010,7 +5009,7 @@
     },
     {
       "file": "worker/src/lib/pipelineProgress.ts",
-      "line": 37,
+      "line": 42,
       "verb": "INSERT INTO",
       "table": "pipeline_stage_runs",
       "context": "W1+S",
@@ -5038,7 +5037,7 @@
     },
     {
       "file": "worker/src/lib/pipelineStageLease.ts",
-      "line": 96,
+      "line": 97,
       "verb": "INSERT INTO",
       "table": "pipeline_stage_runs",
       "context": "W1",
@@ -5063,7 +5062,7 @@
     },
     {
       "file": "worker/src/lib/pipelineStageLease.ts",
-      "line": 141,
+      "line": 142,
       "verb": "UPDATE",
       "table": "pipeline_stage_runs",
       "context": "W1",
@@ -5087,7 +5086,7 @@
     },
     {
       "file": "worker/src/lib/pipelineStageLease.ts",
-      "line": 170,
+      "line": 171,
       "verb": "UPDATE",
       "table": "pipeline_stage_runs",
       "context": "W1",
@@ -5110,31 +5109,7 @@
     },
     {
       "file": "worker/src/lib/pipelineStageLease.ts",
-      "line": 193,
-      "verb": "UPDATE",
-      "table": "pipeline_stage_runs",
-      "context": "W1",
-      "runtimes": [
-        "worker"
-      ],
-      "d1_execution_path": [
-        "worker_binding"
-      ],
-      "writes_domain_db": true,
-      "non_domain_reason": null,
-      "is_retention": false,
-      "retention_reason": null,
-      "sql_features": [
-        "returning",
-        "server_clock"
-      ],
-      "insert_shape": "non_insert",
-      "is_multi_row_insert": false,
-      "omits_rowid_alias_pk": false
-    },
-    {
-      "file": "worker/src/lib/pipelineStageLease.ts",
-      "line": 220,
+      "line": 194,
       "verb": "UPDATE",
       "table": "pipeline_stage_runs",
       "context": "W1",
@@ -5158,7 +5133,7 @@
     },
     {
       "file": "worker/src/lib/pipelineStageLease.ts",
-      "line": 238,
+      "line": 221,
       "verb": "UPDATE",
       "table": "pipeline_stage_runs",
       "context": "W1",
@@ -5182,7 +5157,7 @@
     },
     {
       "file": "worker/src/lib/pipelineStageLease.ts",
-      "line": 258,
+      "line": 239,
       "verb": "UPDATE",
       "table": "pipeline_stage_runs",
       "context": "W1",
@@ -5206,7 +5181,7 @@
     },
     {
       "file": "worker/src/lib/pipelineStageLease.ts",
-      "line": 303,
+      "line": 259,
       "verb": "UPDATE",
       "table": "pipeline_stage_runs",
       "context": "W1",
@@ -5230,7 +5205,31 @@
     },
     {
       "file": "worker/src/lib/pipelineStageLease.ts",
-      "line": 432,
+      "line": 304,
+      "verb": "UPDATE",
+      "table": "pipeline_stage_runs",
+      "context": "W1",
+      "runtimes": [
+        "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "returning",
+        "server_clock"
+      ],
+      "insert_shape": "non_insert",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "worker/src/lib/pipelineStageLease.ts",
+      "line": 437,
       "verb": "INSERT INTO",
       "table": "pipeline_stage_runs",
       "context": "W1",
@@ -5256,7 +5255,7 @@
     },
     {
       "file": "worker/src/lib/pipelineStageLease.ts",
-      "line": 452,
+      "line": 457,
       "verb": "UPDATE",
       "table": "pipeline_stage_runs",
       "context": "W1",
@@ -5280,7 +5279,7 @@
     },
     {
       "file": "worker/src/lib/pipelineStageLease.ts",
-      "line": 484,
+      "line": 489,
       "verb": "UPDATE",
       "table": "pipeline_stage_runs",
       "context": "W1",
@@ -5304,7 +5303,7 @@
     },
     {
       "file": "worker/src/lib/pipelineStageLease.ts",
-      "line": 502,
+      "line": 507,
       "verb": "UPDATE",
       "table": "pipeline_stage_runs",
       "context": "W1",
@@ -5328,7 +5327,7 @@
     },
     {
       "file": "worker/src/lib/pipelineStageLease.ts",
-      "line": 620,
+      "line": 630,
       "verb": "INSERT INTO",
       "table": "pipeline_stage_runs",
       "context": "W1",
@@ -5354,7 +5353,7 @@
     },
     {
       "file": "worker/src/lib/pipelineStageLease.ts",
-      "line": 640,
+      "line": 650,
       "verb": "UPDATE",
       "table": "pipeline_stage_runs",
       "context": "W1",
@@ -5378,7 +5377,7 @@
     },
     {
       "file": "worker/src/lib/pipelineStageLease.ts",
-      "line": 706,
+      "line": 717,
       "verb": "UPDATE",
       "table": "pipeline_stage_runs",
       "context": "W1",
@@ -5402,7 +5401,7 @@
     },
     {
       "file": "worker/src/lib/pipelineStageLease.ts",
-      "line": 742,
+      "line": 753,
       "verb": "UPDATE",
       "table": "pipeline_stage_runs",
       "context": "W1",
@@ -5427,7 +5426,7 @@
     },
     {
       "file": "worker/src/lib/pipelineStageLease.ts",
-      "line": 772,
+      "line": 783,
       "verb": "UPDATE",
       "table": "pipeline_stage_runs",
       "context": "W1",
@@ -5451,7 +5450,7 @@
     },
     {
       "file": "worker/src/lib/pipelineStageLease.ts",
-      "line": 800,
+      "line": 811,
       "verb": "UPDATE",
       "table": "pipeline_stage_runs",
       "context": "W1",
@@ -5474,7 +5473,7 @@
     },
     {
       "file": "worker/src/lib/pipelineStageLease.ts",
-      "line": 830,
+      "line": 841,
       "verb": "UPDATE",
       "table": "pipeline_stage_runs",
       "context": "W1",
@@ -5498,7 +5497,7 @@
     },
     {
       "file": "worker/src/lib/pitResidualFunnelEnrichment.ts",
-      "line": 118,
+      "line": 119,
       "verb": "INSERT INTO",
       "table": "pit_residual_funnel_enrichment_runs_v1",
       "context": "W1",
@@ -5522,7 +5521,7 @@
     },
     {
       "file": "worker/src/lib/pitResidualFunnelEnrichment.ts",
-      "line": 197,
+      "line": 198,
       "verb": "DELETE FROM",
       "table": "screener_funnel_items",
       "context": "W1",
@@ -5543,7 +5542,7 @@
     },
     {
       "file": "worker/src/lib/pitResidualFunnelEnrichment.ts",
-      "line": 274,
+      "line": 275,
       "verb": "INSERT INTO",
       "table": "screener_funnel_items",
       "context": "W1",
@@ -5638,7 +5637,7 @@
     },
     {
       "file": "worker/src/lib/postVerifyTaskCheckpoint.ts",
-      "line": 191,
+      "line": 196,
       "verb": "UPDATE",
       "table": "post_verify_task_receipts_v1",
       "context": "W1",
@@ -5662,7 +5661,7 @@
     },
     {
       "file": "worker/src/lib/postVerifyTaskCheckpoint.ts",
-      "line": 235,
+      "line": 246,
       "verb": "INSERT OR IGNORE INTO",
       "table": "post_verify_task_receipts_v1",
       "context": "W1",
@@ -5686,7 +5685,7 @@
     },
     {
       "file": "worker/src/lib/postVerifyTaskCheckpoint.ts",
-      "line": 237,
+      "line": 248,
       "verb": "UPDATE",
       "table": "post_verify_task_receipts_v1",
       "context": "W1",
@@ -5709,7 +5708,7 @@
     },
     {
       "file": "worker/src/lib/postVerifyTaskCheckpoint.ts",
-      "line": 251,
+      "line": 268,
       "verb": "INSERT INTO",
       "table": "post_verify_task_receipts_v1",
       "context": "W1",
@@ -5735,7 +5734,7 @@
     },
     {
       "file": "worker/src/lib/postVerifyTaskCheckpoint.ts",
-      "line": 284,
+      "line": 307,
       "verb": "UPDATE",
       "table": "post_verify_task_receipts_v1",
       "context": "W1",
@@ -5759,7 +5758,7 @@
     },
     {
       "file": "worker/src/lib/premarketEventChain.ts",
-      "line": 215,
+      "line": 226,
       "verb": "INSERT INTO",
       "table": "pipeline_stage_runs",
       "context": "W1",
@@ -5783,7 +5782,7 @@
     },
     {
       "file": "worker/src/lib/premarketEventChain.ts",
-      "line": 218,
+      "line": 229,
       "verb": "UPDATE",
       "table": "pipeline_stage_runs",
       "context": "W1",
@@ -5807,7 +5806,7 @@
     },
     {
       "file": "worker/src/lib/premarketEventChain.ts",
-      "line": 247,
+      "line": 260,
       "verb": "UPDATE",
       "table": "pipeline_stage_runs",
       "context": "W1",
@@ -5830,7 +5829,7 @@
     },
     {
       "file": "worker/src/lib/premarketEventChain.ts",
-      "line": 266,
+      "line": 279,
       "verb": "UPDATE",
       "table": "pipeline_stage_runs",
       "context": "W1",
@@ -5853,7 +5852,7 @@
     },
     {
       "file": "worker/src/lib/premarketEventChain.ts",
-      "line": 273,
+      "line": 286,
       "verb": "UPDATE",
       "table": "pipeline_stage_runs",
       "context": "W1",
@@ -5877,7 +5876,7 @@
     },
     {
       "file": "worker/src/lib/premarketEventChain.ts",
-      "line": 296,
+      "line": 309,
       "verb": "UPDATE",
       "table": "pipeline_stage_runs",
       "context": "W1",
@@ -5900,7 +5899,7 @@
     },
     {
       "file": "worker/src/lib/premarketEventChain.ts",
-      "line": 300,
+      "line": 313,
       "verb": "INSERT INTO",
       "table": "pipeline_stage_runs",
       "context": "W1",
@@ -5925,7 +5924,7 @@
     },
     {
       "file": "worker/src/lib/premarketEventChain.ts",
-      "line": 333,
+      "line": 353,
       "verb": "UPDATE",
       "table": "pipeline_stage_runs",
       "context": "W1",
@@ -5948,7 +5947,7 @@
     },
     {
       "file": "worker/src/lib/premarketEvidenceStage.ts",
-      "line": 15,
+      "line": 21,
       "verb": "INSERT INTO",
       "table": "pipeline_stage_runs",
       "context": "W1+P",
@@ -5973,7 +5972,7 @@
     },
     {
       "file": "worker/src/lib/premarketEvidenceStage.ts",
-      "line": 34,
+      "line": 40,
       "verb": "UPDATE",
       "table": "pipeline_stage_runs",
       "context": "W1+P",
@@ -5996,7 +5995,7 @@
     },
     {
       "file": "worker/src/lib/premarketEvidenceStage.ts",
-      "line": 50,
+      "line": 65,
       "verb": "UPDATE",
       "table": "pipeline_stage_runs",
       "context": "W1+P",
@@ -6020,7 +6019,7 @@
     },
     {
       "file": "worker/src/lib/premarketEvidenceStage.ts",
-      "line": 57,
+      "line": 72,
       "verb": "UPDATE",
       "table": "pipeline_stage_runs",
       "context": "W1+P",
@@ -6066,7 +6065,7 @@
     },
     {
       "file": "worker/src/lib/premarketReadinessTickets.ts",
-      "line": 6,
+      "line": 13,
       "verb": "UPDATE",
       "table": "scheduler_execution_tickets_v1",
       "context": "W1",
@@ -6501,7 +6500,7 @@
     },
     {
       "file": "worker/src/lib/retentionRunLedger.ts",
-      "line": 21,
+      "line": 23,
       "verb": "INSERT INTO",
       "table": "data_retention_runs",
       "context": "W1",
@@ -6524,7 +6523,7 @@
     },
     {
       "file": "worker/src/lib/retentionRunLedger.ts",
-      "line": 87,
+      "line": 89,
       "verb": "INSERT INTO",
       "table": "data_retention_run_items",
       "context": "W1",
@@ -6548,7 +6547,7 @@
     },
     {
       "file": "worker/src/lib/retentionRunLedger.ts",
-      "line": 105,
+      "line": 107,
       "verb": "INSERT INTO",
       "table": "data_retention_cursors",
       "context": "W1",
@@ -6572,7 +6571,7 @@
     },
     {
       "file": "worker/src/lib/retentionRunLedger.ts",
-      "line": 145,
+      "line": 154,
       "verb": "UPDATE",
       "table": "data_retention_runs",
       "context": "W1",
@@ -6666,7 +6665,7 @@
     },
     {
       "file": "worker/src/lib/schedulerExecutionTickets.ts",
-      "line": 91,
+      "line": 92,
       "verb": "UPDATE",
       "table": "scheduler_execution_tickets_v1",
       "context": "W1+S",
@@ -6691,7 +6690,7 @@
     },
     {
       "file": "worker/src/lib/schedulerExecutionTickets.ts",
-      "line": 106,
+      "line": 107,
       "verb": "UPDATE",
       "table": "scheduler_execution_tickets_v1",
       "context": "W1+S",
@@ -6716,7 +6715,7 @@
     },
     {
       "file": "worker/src/lib/schedulerExecutionTickets.ts",
-      "line": 120,
+      "line": 121,
       "verb": "UPDATE",
       "table": "scheduler_execution_tickets_v1",
       "context": "W1+S",
@@ -6741,7 +6740,7 @@
     },
     {
       "file": "worker/src/lib/schedulerExecutionTickets.ts",
-      "line": 133,
+      "line": 134,
       "verb": "UPDATE",
       "table": "scheduler_execution_tickets_v1",
       "context": "W1+S",
@@ -6766,7 +6765,7 @@
     },
     {
       "file": "worker/src/lib/schedulerExecutionTickets.ts",
-      "line": 261,
+      "line": 267,
       "verb": "INSERT OR IGNORE INTO",
       "table": "scheduler_execution_tickets_v1",
       "context": "W1+S",
@@ -6791,7 +6790,7 @@
     },
     {
       "file": "worker/src/lib/schedulerExecutionTickets.ts",
-      "line": 305,
+      "line": 312,
       "verb": "UPDATE",
       "table": "scheduler_execution_tickets_v1",
       "context": "W1+S",
@@ -6816,7 +6815,7 @@
     },
     {
       "file": "worker/src/lib/schedulerExecutionTickets.ts",
-      "line": 317,
+      "line": 324,
       "verb": "UPDATE",
       "table": "scheduler_execution_tickets_v1",
       "context": "W1+S",
@@ -6841,7 +6840,7 @@
     },
     {
       "file": "worker/src/lib/schedulerExecutionTickets.ts",
-      "line": 333,
+      "line": 340,
       "verb": "UPDATE",
       "table": "scheduler_execution_tickets_v1",
       "context": "W1+S",
@@ -6866,7 +6865,7 @@
     },
     {
       "file": "worker/src/lib/schedulerExecutionTickets.ts",
-      "line": 345,
+      "line": 352,
       "verb": "UPDATE",
       "table": "scheduler_execution_tickets_v1",
       "context": "W1+S",
@@ -6891,7 +6890,7 @@
     },
     {
       "file": "worker/src/lib/schedulerExecutionTickets.ts",
-      "line": 356,
+      "line": 363,
       "verb": "UPDATE",
       "table": "scheduler_execution_tickets_v1",
       "context": "W1+S",
@@ -6916,7 +6915,7 @@
     },
     {
       "file": "worker/src/lib/schedulerExecutionTickets.ts",
-      "line": 430,
+      "line": 437,
       "verb": "UPDATE",
       "table": "scheduler_execution_tickets_v1",
       "context": "W1+S",
@@ -6941,7 +6940,7 @@
     },
     {
       "file": "worker/src/lib/schedulerExecutionTickets.ts",
-      "line": 531,
+      "line": 538,
       "verb": "INSERT OR IGNORE INTO",
       "table": "scheduler_execution_tickets_v1",
       "context": "W1+S",
@@ -6966,7 +6965,7 @@
     },
     {
       "file": "worker/src/lib/schedulerExecutionTickets.ts",
-      "line": 567,
+      "line": 579,
       "verb": "UPDATE",
       "table": "scheduler_execution_tickets_v1",
       "context": "W1+S",
@@ -6991,7 +6990,7 @@
     },
     {
       "file": "worker/src/lib/schedulerExecutionTickets.ts",
-      "line": 581,
+      "line": 593,
       "verb": "UPDATE",
       "table": "scheduler_execution_tickets_v1",
       "context": "W1+S",
@@ -7016,7 +7015,7 @@
     },
     {
       "file": "worker/src/lib/schedulerExecutionTickets.ts",
-      "line": 616,
+      "line": 630,
       "verb": "UPDATE",
       "table": "scheduler_execution_tickets_v1",
       "context": "W1+S",
@@ -7162,7 +7161,7 @@
     },
     {
       "file": "worker/src/lib/strategyLearningRunState.ts",
-      "line": 46,
+      "line": 52,
       "verb": "UPDATE",
       "table": "pipeline_stage_runs",
       "context": "W1",
@@ -7186,7 +7185,7 @@
     },
     {
       "file": "worker/src/lib/strategyLearningRunState.ts",
-      "line": 180,
+      "line": 192,
       "verb": "INSERT INTO",
       "table": "strategy_learning_runs",
       "context": "W1",
@@ -7210,7 +7209,7 @@
     },
     {
       "file": "worker/src/lib/strategyLearningRunState.ts",
-      "line": 294,
+      "line": 313,
       "verb": "UPDATE",
       "table": "strategy_learning_runs",
       "context": "W1",
@@ -7233,7 +7232,7 @@
     },
     {
       "file": "worker/src/lib/strategyLearningRunState.ts",
-      "line": 315,
+      "line": 334,
       "verb": "UPDATE",
       "table": "pipeline_stage_runs",
       "context": "W1",
@@ -7256,7 +7255,7 @@
     },
     {
       "file": "worker/src/lib/strategyLearningRunState.ts",
-      "line": 335,
+      "line": 356,
       "verb": "UPDATE",
       "table": "strategy_learning_runs",
       "context": "W1",
@@ -7280,7 +7279,7 @@
     },
     {
       "file": "worker/src/lib/strategyLearningRunState.ts",
-      "line": 368,
+      "line": 389,
       "verb": "UPDATE",
       "table": "strategy_learning_runs",
       "context": "W1",
@@ -7304,7 +7303,7 @@
     },
     {
       "file": "worker/src/lib/strategyLearningRunState.ts",
-      "line": 474,
+      "line": 495,
       "verb": "UPDATE",
       "table": "strategy_learning_runs",
       "context": "W1",
@@ -7328,7 +7327,7 @@
     },
     {
       "file": "worker/src/lib/strategyLearningRunState.ts",
-      "line": 534,
+      "line": 555,
       "verb": "UPDATE",
       "table": "strategy_learning_runs",
       "context": "W1",
@@ -7352,7 +7351,7 @@
     },
     {
       "file": "worker/src/lib/strategyLearningRunState.ts",
-      "line": 554,
+      "line": 579,
       "verb": "UPDATE",
       "table": "strategy_learning_runs",
       "context": "W1",
@@ -7376,7 +7375,7 @@
     },
     {
       "file": "worker/src/lib/strategyLearningRunState.ts",
-      "line": 588,
+      "line": 614,
       "verb": "UPDATE",
       "table": "strategy_learning_runs",
       "context": "W1",
@@ -7400,7 +7399,7 @@
     },
     {
       "file": "worker/src/lib/strategyLearningRunState.ts",
-      "line": 677,
+      "line": 708,
       "verb": "UPDATE",
       "table": "pipeline_stage_runs",
       "context": "W1",
@@ -7424,7 +7423,7 @@
     },
     {
       "file": "worker/src/lib/strategyLearningRunState.ts",
-      "line": 717,
+      "line": 754,
       "verb": "UPDATE",
       "table": "strategy_learning_runs",
       "context": "W1",
@@ -7449,7 +7448,7 @@
     },
     {
       "file": "worker/src/lib/strategyLearningRunState.ts",
-      "line": 752,
+      "line": 794,
       "verb": "UPDATE",
       "table": "strategy_learning_runs",
       "context": "W1",
@@ -7473,7 +7472,7 @@
     },
     {
       "file": "worker/src/lib/strategyLearningRunState.ts",
-      "line": 782,
+      "line": 829,
       "verb": "UPDATE",
       "table": "strategy_learning_runs",
       "context": "W1",
@@ -7497,7 +7496,7 @@
     },
     {
       "file": "worker/src/lib/strategyLearningRunState.ts",
-      "line": 805,
+      "line": 853,
       "verb": "UPDATE",
       "table": "strategy_learning_runs",
       "context": "W1",
@@ -7521,7 +7520,7 @@
     },
     {
       "file": "worker/src/lib/strategyLearningRunState.ts",
-      "line": 830,
+      "line": 878,
       "verb": "UPDATE",
       "table": "strategy_learning_runs",
       "context": "W1",
@@ -7545,7 +7544,7 @@
     },
     {
       "file": "worker/src/lib/strategyLearningRunState.ts",
-      "line": 848,
+      "line": 896,
       "verb": "UPDATE",
       "table": "strategy_learning_runs",
       "context": "W1",
@@ -7595,7 +7594,7 @@
     },
     {
       "file": "worker/src/lib/updateOrchestrator.ts",
-      "line": 2560,
+      "line": 2611,
       "verb": "INSERT INTO",
       "table": "scheduler_locks",
       "context": "W1",
@@ -7618,7 +7617,7 @@
     },
     {
       "file": "worker/src/lib/updateOrchestrator.ts",
-      "line": 2596,
+      "line": 2647,
       "verb": "UPDATE",
       "table": "scheduler_locks",
       "context": "W1",
@@ -7639,7 +7638,7 @@
     },
     {
       "file": "worker/src/lib/updateOrchestrator.ts",
-      "line": 2629,
+      "line": 2680,
       "verb": "UPDATE",
       "table": "scheduler_locks",
       "context": "W1",
@@ -7660,7 +7659,7 @@
     },
     {
       "file": "worker/src/lib/updateOrchestrator.ts",
-      "line": 4434,
+      "line": 4491,
       "verb": "UPDATE",
       "table": "scheduler_execution_tickets_v1",
       "context": "W1",
@@ -7683,7 +7682,7 @@
     },
     {
       "file": "worker/src/lib/updateOrchestrator.ts",
-      "line": 6059,
+      "line": 6116,
       "verb": "UPDATE",
       "table": "pipeline_stage_runs",
       "context": "W1",
@@ -9148,7 +9147,7 @@
     },
     {
       "file": "worker/src/lib/artifactLifecycle.ts",
-      "line": 598,
+      "line": 631,
       "verb": "UPDATE",
       "expr": "${row.target_table}",
       "context": "W1+APST",
@@ -9382,7 +9381,7 @@
     },
     {
       "file": "worker/src/lib/opsChainStageState.ts",
-      "line": 58,
+      "line": 59,
       "verb": "INSERT INTO",
       "expr": "${STATE}",
       "context": "W1+S",
@@ -9412,7 +9411,7 @@
     },
     {
       "file": "worker/src/lib/opsChainStageState.ts",
-      "line": 80,
+      "line": 81,
       "verb": "INSERT OR IGNORE INTO",
       "expr": "${TRANSITIONS}",
       "context": "W1+S",
@@ -9439,7 +9438,7 @@
     },
     {
       "file": "worker/src/lib/opsChainStageState.ts",
-      "line": 83,
+      "line": 84,
       "verb": "UPDATE",
       "expr": "${STATE}",
       "context": "W1+S",
@@ -9464,7 +9463,7 @@
     },
     {
       "file": "worker/src/lib/opsChainStageState.ts",
-      "line": 87,
+      "line": 88,
       "verb": "UPDATE",
       "expr": "${STATE}",
       "context": "W1+S",
@@ -9489,7 +9488,7 @@
     },
     {
       "file": "worker/src/lib/opsChainStageState.ts",
-      "line": 92,
+      "line": 93,
       "verb": "UPDATE",
       "expr": "${STATE}",
       "context": "W1+S",
@@ -9514,7 +9513,7 @@
     },
     {
       "file": "worker/src/lib/opsChainStageState.ts",
-      "line": 94,
+      "line": 95,
       "verb": "UPDATE",
       "expr": "${STATE}",
       "context": "W1+S",
@@ -9539,7 +9538,7 @@
     },
     {
       "file": "worker/src/lib/opsChainStageState.ts",
-      "line": 101,
+      "line": 102,
       "verb": "UPDATE",
       "expr": "${STATE}",
       "context": "W1+S",
@@ -9564,7 +9563,7 @@
     },
     {
       "file": "worker/src/lib/opsChainStageState.ts",
-      "line": 103,
+      "line": 104,
       "verb": "INSERT OR IGNORE INTO",
       "expr": "${STATE}",
       "context": "W1+S",
@@ -9591,7 +9590,7 @@
     },
     {
       "file": "worker/src/lib/opsChainStageState.ts",
-      "line": 108,
+      "line": 109,
       "verb": "DELETE FROM",
       "expr": "${STATE}",
       "context": "W1+S",
@@ -9616,7 +9615,7 @@
     },
     {
       "file": "worker/src/lib/opsChainStageState.ts",
-      "line": 110,
+      "line": 111,
       "verb": "DELETE FROM",
       "expr": "${TRANSITIONS}",
       "context": "W1+S",
@@ -9716,7 +9715,7 @@
     {
       "kind": "static",
       "file": "worker/src/lib/artifactLifecycle.ts",
-      "line": 586,
+      "line": 619,
       "verb": "UPDATE",
       "tables": [
         "artifact_d1_scrub_queue"
@@ -9726,7 +9725,7 @@
     {
       "kind": "static",
       "file": "worker/src/lib/artifactLifecycle.ts",
-      "line": 602,
+      "line": 635,
       "verb": "UPDATE",
       "tables": [
         "artifact_d1_scrub_queue"
@@ -9736,7 +9735,7 @@
     {
       "kind": "static",
       "file": "worker/src/lib/artifactLifecycle.ts",
-      "line": 627,
+      "line": 660,
       "verb": "UPDATE",
       "tables": [
         "artifact_d1_scrub_queue"
@@ -9746,7 +9745,7 @@
     {
       "kind": "static",
       "file": "worker/src/lib/artifactLifecycle.ts",
-      "line": 997,
+      "line": 1030,
       "verb": "UPDATE",
       "tables": [
         "artifact_cleanup_dlq"
@@ -9756,7 +9755,7 @@
     {
       "kind": "static",
       "file": "worker/src/lib/artifactLifecycle.ts",
-      "line": 1004,
+      "line": 1037,
       "verb": "UPDATE",
       "tables": [
         "artifact_cleanup_dlq"
@@ -9766,7 +9765,7 @@
     {
       "kind": "static",
       "file": "worker/src/lib/retentionRunLedger.ts",
-      "line": 21,
+      "line": 23,
       "verb": "INSERT INTO",
       "tables": [
         "data_retention_runs"
@@ -9776,7 +9775,7 @@
     {
       "kind": "static",
       "file": "worker/src/lib/retentionRunLedger.ts",
-      "line": 87,
+      "line": 89,
       "verb": "INSERT INTO",
       "tables": [
         "data_retention_run_items"
@@ -9786,7 +9785,7 @@
     {
       "kind": "static",
       "file": "worker/src/lib/retentionRunLedger.ts",
-      "line": 105,
+      "line": 107,
       "verb": "INSERT INTO",
       "tables": [
         "data_retention_cursors"
@@ -9796,7 +9795,7 @@
     {
       "kind": "static",
       "file": "worker/src/lib/retentionRunLedger.ts",
-      "line": 145,
+      "line": 154,
       "verb": "UPDATE",
       "tables": [
         "data_retention_runs"
@@ -9806,7 +9805,7 @@
     {
       "kind": "dynamic",
       "file": "worker/src/lib/artifactLifecycle.ts",
-      "line": 598,
+      "line": 631,
       "verb": "UPDATE",
       "expr": "${row.target_table}",
       "tables": [
@@ -9829,7 +9828,7 @@
     {
       "kind": "dynamic",
       "file": "worker/src/lib/opsChainStageState.ts",
-      "line": 108,
+      "line": 109,
       "verb": "DELETE FROM",
       "expr": "${STATE}",
       "tables": [
@@ -9840,7 +9839,7 @@
     {
       "kind": "dynamic",
       "file": "worker/src/lib/opsChainStageState.ts",
-      "line": 110,
+      "line": 111,
       "verb": "DELETE FROM",
       "expr": "${TRANSITIONS}",
       "tables": [
@@ -10067,8 +10066,7 @@
       "entrypoint": "ml-controller/main.py",
       "runtime": "controller",
       "d1_execution_path": [
-        "controller_client",
-        "controller_direct_rest"
+        "controller_client"
       ],
       "context": "C1",
       "runtime_domain_writes_possible": true,
@@ -10093,8 +10091,7 @@
       "entrypoint": "ml-controller/pipeline_job_main.py",
       "runtime": "controller",
       "d1_execution_path": [
-        "controller_client",
-        "controller_direct_rest"
+        "controller_client"
       ],
       "context": "C2",
       "runtime_domain_writes_possible": true,
@@ -10115,8 +10112,7 @@
       "entrypoint": "ml-controller/verify_job_main.py",
       "runtime": "controller",
       "d1_execution_path": [
-        "controller_client",
-        "controller_direct_rest"
+        "controller_client"
       ],
       "context": "C2",
       "runtime_domain_writes_possible": true,
@@ -10137,8 +10133,7 @@
       "entrypoint": "ml-controller/oof_materialize_job_main.py",
       "runtime": "controller",
       "d1_execution_path": [
-        "controller_client",
-        "controller_direct_rest"
+        "controller_client"
       ],
       "context": "C2",
       "runtime_domain_writes_possible": true,
@@ -10159,8 +10154,7 @@
       "entrypoint": "ml-controller/scripts/l4_distribution_refresh_job.py",
       "runtime": "controller",
       "d1_execution_path": [
-        "controller_client",
-        "controller_direct_rest"
+        "controller_client"
       ],
       "context": "C2",
       "runtime_domain_writes_possible": true,
@@ -10181,8 +10175,7 @@
       "entrypoint": "ml-controller/dataset_snapshot_job_main.py",
       "runtime": "controller",
       "d1_execution_path": [
-        "controller_client",
-        "controller_direct_rest"
+        "controller_client"
       ],
       "context": "C2",
       "runtime_domain_writes_possible": true,
@@ -10203,8 +10196,7 @@
       "entrypoint": "ml-controller/optuna_job_main.py",
       "runtime": "controller",
       "d1_execution_path": [
-        "controller_client",
-        "controller_direct_rest"
+        "controller_client"
       ],
       "context": "C2",
       "runtime_domain_writes_possible": true,
@@ -10227,8 +10219,7 @@
       "entrypoint": "ml-controller/optuna_job_main.py",
       "runtime": "controller",
       "d1_execution_path": [
-        "controller_client",
-        "controller_direct_rest"
+        "controller_client"
       ],
       "context": "C2",
       "runtime_domain_writes_possible": true,
@@ -10251,8 +10242,7 @@
       "entrypoint": "ml-controller/screener_job_main.py",
       "runtime": "controller",
       "d1_execution_path": [
-        "controller_client",
-        "controller_direct_rest"
+        "controller_client"
       ],
       "context": "C2",
       "runtime_domain_writes_possible": true,
@@ -10299,8 +10289,7 @@
       "entrypoint": "ml-controller/s12_structure_job_main.py",
       "runtime": "controller",
       "d1_execution_path": [
-        "controller_client",
-        "controller_direct_rest"
+        "controller_client"
       ],
       "context": "C2",
       "runtime_domain_writes_possible": true,
@@ -10408,7 +10397,7 @@
     "rowid_alias_multi_row_idless_sites": [
       {
         "file": "worker/src/lib/pitResidualFunnelEnrichment.ts",
-        "line": 274,
+        "line": 275,
         "verb": "INSERT INTO",
         "table": "screener_funnel_items",
         "rowid_alias_pk": "id",

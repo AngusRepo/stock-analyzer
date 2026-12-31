@@ -1569,7 +1569,7 @@
     },
     {
       "file": "worker/src/lib/paperExitTasks.ts",
-      "line": 937,
+      "line": 991,
       "verb": "DELETE FROM",
       "table": "paper_positions",
       "context": "W1+P",
@@ -1590,7 +1590,7 @@
     },
     {
       "file": "worker/src/lib/paperExitTasks.ts",
-      "line": 939,
+      "line": 993,
       "verb": "INSERT INTO",
       "table": "paper_orders",
       "context": "W1+P",
@@ -1611,7 +1611,7 @@
     },
     {
       "file": "worker/src/lib/paperExitTasks.ts",
-      "line": 1371,
+      "line": 1431,
       "verb": "DELETE FROM",
       "table": "paper_positions",
       "context": "W1+P",
@@ -1632,7 +1632,7 @@
     },
     {
       "file": "worker/src/lib/paperExitTasks.ts",
-      "line": 1373,
+      "line": 1433,
       "verb": "INSERT INTO",
       "table": "paper_orders",
       "context": "W1+P",
@@ -1653,7 +1653,7 @@
     },
     {
       "file": "worker/src/lib/paperExitTasks.ts",
-      "line": 1491,
+      "line": 1555,
       "verb": "UPDATE",
       "table": "paper_positions",
       "context": "W1+P",
@@ -1676,7 +1676,7 @@
     },
     {
       "file": "worker/src/lib/paperExitTasks.ts",
-      "line": 1498,
+      "line": 1562,
       "verb": "INSERT INTO",
       "table": "paper_orders",
       "context": "W1+P",
@@ -1697,7 +1697,7 @@
     },
     {
       "file": "worker/src/lib/paperExitTasks.ts",
-      "line": 2224,
+      "line": 2299,
       "verb": "DELETE FROM",
       "table": "paper_positions",
       "context": "W1+P",
@@ -1718,7 +1718,7 @@
     },
     {
       "file": "worker/src/lib/paperExitTasks.ts",
-      "line": 2225,
+      "line": 2300,
       "verb": "UPDATE",
       "table": "paper_positions",
       "context": "W1+P",
@@ -1741,7 +1741,7 @@
     },
     {
       "file": "worker/src/lib/paperExitTasks.ts",
-      "line": 2232,
+      "line": 2307,
       "verb": "INSERT INTO",
       "table": "paper_orders",
       "context": "W1+P",
@@ -1762,7 +1762,7 @@
     },
     {
       "file": "worker/src/lib/paperExitTasks.ts",
-      "line": 2460,
+      "line": 2537,
       "verb": "UPDATE",
       "table": "paper_positions",
       "context": "W1+P",
@@ -1785,7 +1785,7 @@
     },
     {
       "file": "worker/src/lib/paperExitTasks.ts",
-      "line": 2467,
+      "line": 2544,
       "verb": "INSERT INTO",
       "table": "paper_orders",
       "context": "W1+P",
@@ -1806,7 +1806,7 @@
     },
     {
       "file": "worker/src/lib/paperKellyCalibration.ts",
-      "line": 387,
+      "line": 390,
       "verb": "INSERT OR IGNORE INTO",
       "table": "paper_kelly_calibration_runs_v1",
       "context": "W1+P",
@@ -1829,7 +1829,7 @@
     },
     {
       "file": "worker/src/lib/paperKellyCalibration.ts",
-      "line": 410,
+      "line": 413,
       "verb": "INSERT OR IGNORE INTO",
       "table": "paper_kelly_calibration_artifacts_v1",
       "context": "W1+P",
@@ -1852,7 +1852,7 @@
     },
     {
       "file": "worker/src/lib/paperKellyCalibration.ts",
-      "line": 433,
+      "line": 436,
       "verb": "INSERT INTO",
       "table": "paper_kelly_calibration_head_v1",
       "context": "W1+P",

@@ -175,7 +175,7 @@ def test_daily_backfill_function_keeps_its_settings_and_ignores_training_keys():
         assert setting in decorator
     for training_only in ("training_capture", "--training-capture-start-date", "--fundamental-training-fields-only"):
         assert training_only not in body
-    assert "_post_worker_scheduler_callback(payload, result, status, summary, duration_ms)" in body
+    assert "_post_worker_scheduler_callback(payload, result, status, summary, duration_ms, error=writeback_error)" in body
 
 
 def test_k15_lanes_are_tool_lanes_and_bad_lanes_fail_before_any_write():

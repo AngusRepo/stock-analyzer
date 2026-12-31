@@ -18,7 +18,10 @@ def test_external_evidence_materializer_uses_dynamic_recommendation_date() -> No
     assert "daily_recommendations" in source
     assert 'domain="core"' in source
     assert 'domain="market"' in source
-    assert 'CF_D1_{normalized.upper()}_DB_ID' in source
+    assert "client_for_domain" in source
+    assert "with_domain_transaction" in source
+    assert 'EXTERNAL_EVIDENCE_ADVISORY_LOCK_KEY = "market:external_evidence_items:upsert"' in source
+    assert "/d1/database/" not in source
     assert '"2026-05-15"' not in source
     assert '"2026-05-18"' not in source
 

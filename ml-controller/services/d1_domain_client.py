@@ -221,9 +221,11 @@ class DomainD1Client:
         sql: str,
         params: list[Any] | None = None,
         timeout: float = 60.0,
+        *,
+        max_attempts: int | None = None,
     ) -> dict:
         if self._uses_mining_gateway():
-            return d1_client.execute(sql, params, timeout=timeout)
+            return d1_client.execute(sql, params, timeout=timeout, max_attempts=max_attempts)
         if allocator_contract_guard_enabled():
             return {"success": True, "meta": d1_client._noop_write_meta(1), "results": []}
         from services.pg_d1_adapter import pg_execute, resolve_pg_domain_if_routed
@@ -233,7 +235,10 @@ class DomainD1Client:
         body: dict[str, Any] = {"sql": sql}
         if params:
             body["params"] = params
-        data = d1_client._post(body, timeout=timeout, database_id=self.database_id)
+        post_kwargs: dict[str, Any] = {"timeout": timeout, "database_id": self.database_id}
+        if max_attempts is not None:
+            post_kwargs["max_attempts"] = max_attempts
+        data = d1_client._post(body, **post_kwargs)
         results = data.get("result") or []
         if not results:
             return {"success": True, "meta": {}, "results": []}

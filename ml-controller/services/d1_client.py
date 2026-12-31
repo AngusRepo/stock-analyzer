@@ -515,6 +515,7 @@ def execute(
     *,
     database_id: str | None = None,
     domain: str | None = None,
+    max_attempts: int | None = None,
 ) -> dict:
     """
     Write statement (INSERT/UPDATE/DELETE) — returns meta dict.
@@ -548,7 +549,12 @@ def execute(
     body: dict = {"sql": sql}
     if params:
         body["params"] = params
-    data = _post(body, timeout=timeout) if database_id is None else _post(body, timeout=timeout, database_id=database_id)
+    post_kwargs: dict[str, Any] = {"timeout": timeout}
+    if database_id is not None:
+        post_kwargs["database_id"] = database_id
+    if max_attempts is not None:
+        post_kwargs["max_attempts"] = max_attempts
+    data = _post(body, **post_kwargs)
     result_list = data.get("result", [])
     if not result_list:
         return {"success": True, "meta": {}}

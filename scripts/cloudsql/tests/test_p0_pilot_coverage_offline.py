@@ -365,6 +365,68 @@ class TestP0PilotCoverageAndGuardsOffline(unittest.TestCase):
         errs = verify_parity_sha_lockfile(lock_path, pairs)
         self.assertEqual(errs, [], f"Live parity SHA lockfile drift: {errs}")
 
+    def _assert_declared_write_lock_rule(
+        self,
+        rule: dict[str, object],
+        tx_helper_src: str,
+    ) -> None:
+        lock_expr = str(rule.get("lock") or "").strip()
+        rel_file = str(rule["file"])
+        src = (REPO_ROOT / rel_file).read_text(encoding="utf-8-sig")
+        lock_timeout = str(rule.get("lock_timeout") or "").strip()
+        markers = list(rule.get("code_lock_markers") or [])
+        self.assertTrue(markers, f"Non-single_row lock rule for {rel_file} must declare code_lock_markers")
+
+        if "withDomainTransaction" in markers:
+            # Card #1027 CR r3 #2: withDomainTransaction delegates the raw PG advisory lock SQL
+            # and SET LOCAL lock_timeout to worker/src/lib/pgDomainTransaction.ts. Verify:
+            #   1) declared lock key literal appears in the caller file
+            #   2) caller file invokes advisoryLock(...)
+            #   3) pgDomainTransaction.ts executes pg_advisory_xact_lock(hashtextextended($1::text, 0))
+            #      and the declared 5s lock_timeout.
+            m = re.search(r"hashtextextended\('([^']+)'", lock_expr)
+            self.assertIsNotNone(
+                m,
+                f"withDomainTransaction lock rule for {rel_file} must specify hashtextextended('<key>', 0), got {lock_expr!r}",
+            )
+            lock_key = m.group(1)
+            self.assertIn(
+                lock_key,
+                src,
+                f"Declared lock key {lock_key!r} missing from production file {rel_file}!",
+            )
+            self.assertIn(
+                "advisoryLock(",
+                src,
+                f"withDomainTransaction caller {rel_file} must acquire lock via advisoryLock(...)",
+            )
+            self.assertIn(
+                "pg_advisory_xact_lock(hashtextextended($1::text, 0))",
+                tx_helper_src,
+                "worker/src/lib/pgDomainTransaction.ts missing pg_advisory_xact_lock(hashtextextended($1::text, 0))",
+            )
+            self.assertTrue(
+                lock_timeout and lock_timeout in tx_helper_src,
+                f"Declared lock_timeout {lock_timeout!r} missing from worker/src/lib/pgDomainTransaction.ts!",
+            )
+        else:
+            self.assertIn(
+                lock_expr,
+                src,
+                f"Declared lock {lock_expr!r} missing from production file {rel_file}!",
+            )
+            self.assertTrue(
+                lock_timeout and lock_timeout in src,
+                f"Declared lock_timeout {lock_timeout!r} missing from production file {rel_file}!",
+            )
+
+        for marker in markers:
+            self.assertIn(
+                str(marker),
+                src,
+                f"Lock execution marker {marker!r} missing from production file {rel_file}!",
+            )
+
     def test_f6_declared_write_locks_exist_in_production_code(self) -> None:
         """CR r3 F6 offline guard: every non-single_row lock declared in sql_write_locks.json
         MUST actually appear and be executed in the target production file (never a JSON-only promise!).
@@ -372,38 +434,30 @@ class TestP0PilotCoverageAndGuardsOffline(unittest.TestCase):
         import json
 
         locks_doc = json.loads((CLOUDSQL_DIR / "sql_write_locks.json").read_text(encoding="utf-8"))
+        tx_helper_src = (REPO_ROOT / "worker/src/lib/pgDomainTransaction.ts").read_text(encoding="utf-8-sig")
         rules = locks_doc.get("rules") or []
         checked_non_single = 0
+        sample_tx_rule: dict[str, object] | None = None
         for rule in rules:
             lock_expr = str(rule.get("lock") or "").strip()
             if not lock_expr or lock_expr == "single_row":
                 continue
             checked_non_single += 1
-            rel_file = str(rule["file"])
-            src = (REPO_ROOT / rel_file).read_text(encoding="utf-8-sig")
-            self.assertIn(
-                lock_expr,
-                src,
-                f"Declared lock {lock_expr!r} missing from production file {rel_file}!",
-            )
-            lock_timeout = str(rule.get("lock_timeout") or "").strip()
-            self.assertTrue(
-                lock_timeout and lock_timeout in src,
-                f"Declared lock_timeout {lock_timeout!r} missing from production file {rel_file}!",
-            )
-            markers = rule.get("code_lock_markers") or []
-            self.assertTrue(markers, f"Non-single_row lock rule for {rel_file} must declare code_lock_markers")
-            for marker in markers:
-                self.assertIn(
-                    marker,
-                    src,
-                    f"Lock execution marker {marker!r} missing from production file {rel_file}!",
-                )
+            self._assert_declared_write_lock_rule(rule, tx_helper_src)
+            if sample_tx_rule is None and "withDomainTransaction" in (rule.get("code_lock_markers") or []):
+                sample_tx_rule = dict(rule)
         self.assertGreaterEqual(
             checked_non_single,
             1,
             "Expected at least 1 non-single_row PG lock rule verified in production code",
         )
+        # Card #1027 CR r3 #2 mutation RED guard: mutating the lock key name in a
+        # withDomainTransaction rule MUST fail verification.
+        self.assertIsNotNone(sample_tx_rule, "Expected at least 1 withDomainTransaction lock rule")
+        mutated_rule = dict(sample_tx_rule)
+        mutated_rule["lock"] = "pg_advisory_xact_lock(hashtextextended('ops:mutated_wrong_lock_key', 0))"
+        with self.assertRaises(AssertionError):
+            self._assert_declared_write_lock_rule(mutated_rule, tx_helper_src)
 
 
 if __name__ == "__main__":

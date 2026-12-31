@@ -27,7 +27,9 @@ from typing import Any
 
 import pytest
 
-if importlib.util.find_spec("polars") is None:
+try:
+    import polars  # noqa: F401
+except ImportError:
     _stub_pl = types.ModuleType("polars")
     _stub_pl.DataFrame = Any  # type: ignore[attr-defined]
     sys.modules.setdefault("polars", _stub_pl)
@@ -648,7 +650,7 @@ def test_repo_wide_direct_d1_audit_ratchet_zero_active_post_jan11_writers():
         "freqtrade/scripts/import_results.py",
         "freqtrade/scripts/validate_vs_paper.py",
     }
-    skip_dirs = {"node_modules", ".git", "__pycache__", ".venv", "dist", "build", "generated", "output", "docs", "data"}
+    skip_dirs = {"node_modules", ".git", "__pycache__", ".venv", "dist", "worker-dist", "build", "generated", "output", "docs", "data"}
     code_exts = {".py", ".ts", ".tsx", ".js", ".mjs", ".cjs", ".sh", ".ps1"}
     url_re = re.compile(r"/d1/database/|d1/database/")
 

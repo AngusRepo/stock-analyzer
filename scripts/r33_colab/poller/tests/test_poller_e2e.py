@@ -1321,7 +1321,8 @@ def test_r4_f2_and_s1_e2e_stage_preflight_blocks_empty_and_cross_cohort_without_
         "cohort_id": cohort_a,
         "producer": "colab",
         "models": FIFTEEN_MODELS,
-        "challenger_models": SEVEN_CHALLENGERS,
+        "challenger_models": [],
+        "challenger_models_disabled": True,
         "prep_gcs_prefix": prep_prefix_a,
         "producer_source_sha": "1" * 40,
     }

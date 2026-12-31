@@ -419,7 +419,7 @@ def run_shadow_readback(
     for model_name in ordered_models:
         entry = regs[model_name]
         meta_rel = str(entry.get("metadata_path") or "").strip()
-        art_rel = str(entry.get("artifact_path") or "").strip()
+        art_rel = str(entry.get("artifact_path") or entry.get("gcs_path") or "").strip()
         meta_doc: dict[str, Any] = {}
         if meta_rel:
             mblob = ro_bucket.blob(meta_rel)
@@ -473,7 +473,7 @@ def run_shadow_readback(
         file_sha_map = {str(k): str(v) for k, v in raw_map.items()}
     else:
         for entry in regs.values():
-            art = str(entry.get("artifact_path") or "").strip()
+            art = str(entry.get("artifact_path") or entry.get("gcs_path") or "").strip()
             ck = str(entry.get("checksum") or "").strip().lower().removeprefix("sha256:")
             if art and len(ck) == 64:
                 file_sha_map[art] = ck

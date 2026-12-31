@@ -913,14 +913,63 @@ RUNTIME_SAMPLED_STATEMENTS: dict[str, str] = {
     "paper.native_bootstrap.integer_page_cursor": "native_paper_bootstrap.py reads every paper table of the live schema",
     "paper.native_bootstrap.offset_page": "native_paper_bootstrap.py reads every paper table of the live schema",
     "market:read:acae36d77bdf2022": "entryModelReplay.ts writes startDate/endDate into date('YYYY-MM-DD', ...) SQL text",
-    # Card #1044 CR r1 Mandatory #3: runtime table-swapping queries that only registered one sample table
-    "multi_domain:read:72219b82333d7394": "retentionExactRows.ts runs across 6 domains/tables, only paper_execution_events is sampled",
-    "multi_domain:read:ee2228931b5d584c": "retentionExactRows.ts runs across 6 domains/tables, only paper_execution_events is sampled",
-    "multi_domain:write:37ecd834b9e17495": "retentionExactRows.ts runs across 6 domains/tables, only paper_execution_events is sampled",
-    "multi_domain:read:77c0d8996c54cf83": "retentionExactRows.ts runs across 6 domains/tables, only paper_execution_events is sampled",
-    "multi_domain:read:7e660e637a6eaf9a": "retentionExactRows.ts runs across 6 domains/tables, only paper_execution_events is sampled",
-    "multi_domain:read:ffe4146265d50cba": "retentionReleaseReconciliation.ts runs across all 7 domain release tables, only ops_retention_releases_v1 is sampled",
 }
+
+# Runtime table-swapping statements whose callers dispatch directly to PG-native builders
+# (`pgExecutorForDatabase(...)` + dedicated PG builder) instead of the D1->PG adapter lookup table.
+# Dynamically verified against `repo_root` on every `build_registry()` run:
+# - When the caller file in `repo_root` contains `pgExecutorForDatabase(` AND the PG builder symbol
+#   AND the live PG16 proof test file exists, the statement is marked `pg_native_direct` (exempt from
+#   D1->PG adapter lookup, NOT `adapter_unservable`).
+# - Otherwise (before the PG-native caller PR merges, or if PG wiring regresses), it fails closed
+#   into `result.unservable` and blocks `--require-zero-missing`.
+PG_NATIVE_DIRECT_CALLER_PROOFS: dict[str, dict[str, Any]] = {
+    "multi_domain:read:72219b82333d7394": {
+        "caller_file": "worker/src/lib/retentionHotWindowDrain.ts",
+        "required_markers": ("pgExecutorForDatabase(", "buildBoundedRetentionSelectPg("),
+        "live_test_file": "worker/src/lib/retentionPgWiringLivePg16.test.ts",
+        "reason": "retentionExactRows.ts runs across 6 domains/tables, only paper_execution_events is sampled",
+    },
+    "multi_domain:read:ee2228931b5d584c": {
+        "caller_file": "worker/src/lib/retentionHotWindowDrain.ts",
+        "required_markers": ("pgExecutorForDatabase(", "buildBoundedRetentionSelectPg("),
+        "live_test_file": "worker/src/lib/retentionPgWiringLivePg16.test.ts",
+        "reason": "retentionExactRows.ts runs across 6 domains/tables, only paper_execution_events is sampled",
+    },
+    "multi_domain:write:37ecd834b9e17495": {
+        "caller_file": "worker/src/lib/retentionSourceRelease.ts",
+        "required_markers": ("pgExecutorForDatabase(", "releaseArchivedRowsPg("),
+        "live_test_file": "worker/src/lib/retentionPgWiringLivePg16.test.ts",
+        "reason": "retentionExactRows.ts runs across 6 domains/tables, only paper_execution_events is sampled",
+    },
+    "multi_domain:read:77c0d8996c54cf83": {
+        "caller_file": "worker/src/lib/retentionHotWindowDrain.ts",
+        "required_markers": ("pgExecutorForDatabase(", "buildRetentionBacklogProbePg("),
+        "live_test_file": "worker/src/lib/retentionPgWiringLivePg16.test.ts",
+        "reason": "retentionExactRows.ts runs across 6 domains/tables, only paper_execution_events is sampled",
+    },
+    "multi_domain:read:7e660e637a6eaf9a": {
+        "caller_file": "worker/src/lib/retentionHotWindowDrain.ts",
+        "required_markers": ("pgExecutorForDatabase(", "buildRetentionBacklogProbePg("),
+        "live_test_file": "worker/src/lib/retentionPgWiringLivePg16.test.ts",
+        "reason": "retentionExactRows.ts runs across 6 domains/tables, only paper_execution_events is sampled",
+    },
+    "multi_domain:read:ffe4146265d50cba": {
+        "caller_file": "worker/src/lib/retentionReleaseReconciliation.ts",
+        "required_markers": ("pgExecutorForDatabase(", "buildReadSourceReleaseReceiptsPgSql("),
+        "live_test_file": "worker/src/lib/retentionPgWiringLivePg16.test.ts",
+        "reason": "retentionReleaseReconciliation.ts runs across all 7 domain release tables, only ops_retention_releases_v1 is sampled",
+    },
+}
+
+
+def _verify_pg_native_direct_caller_proof(repo_root: Path, proof: Mapping[str, Any]) -> bool:
+    caller_path = repo_root / str(proof["caller_file"])
+    test_path = repo_root / str(proof["live_test_file"])
+    if not caller_path.is_file() or not test_path.is_file():
+        return False
+    src = caller_path.read_text(encoding="utf-8", errors="ignore")
+    return all(str(marker) in src for marker in proof["required_markers"])
 
 _PG_READ_ROW_LOCK_RE = re.compile(
     r"\bFOR\s+(?:NO\s+KEY\s+UPDATE|KEY\s+SHARE|UPDATE|SHARE)\b",
@@ -1140,6 +1189,24 @@ def build_registry(
         if pair.statement_id in CTE_FRAGMENT_HARNESS_STATEMENTS:
             if pair.inventory_key:
                 exempt_keys.setdefault(pair.inventory_key, CTE_FRAGMENT_HARNESS_STATEMENTS[pair.statement_id])
+            continue
+
+        if pair.statement_id in PG_NATIVE_DIRECT_CALLER_PROOFS:
+            proof = PG_NATIVE_DIRECT_CALLER_PROOFS[pair.statement_id]
+            if _verify_pg_native_direct_caller_proof(repo_root, proof):
+                if pair.inventory_key:
+                    exempt_keys.setdefault(
+                        pair.inventory_key,
+                        f"pg_native_direct:{proof['caller_file']}",
+                    )
+                continue
+            unservable.append({
+                "statement_id": pair.statement_id,
+                "inventory_key": pair.inventory_key,
+                "domains": list(pair.domains or (pair.domain,)),
+                "file": pair.file,
+                "reason": f"text_built_at_run_time:{proof['reason']}",
+            })
             continue
 
         if pair.statement_id in RUNTIME_SAMPLED_STATEMENTS:

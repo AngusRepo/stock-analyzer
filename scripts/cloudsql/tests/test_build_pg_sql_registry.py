@@ -913,6 +913,39 @@ def q(where):
         res = reg.build_registry(REPO_ROOT)
         self.assertEqual(reg.validate_exempt_configuration(REPO_ROOT, res), [])
 
+        # Card #1044 CR r2 SA #3 (N8 mutation guard): live deployed tool statements MUST appear in
+        # `missing` (NOT silently exempted by OFFLINE_TOOL_PREFIXES).
+        acc = reg.compute_inventory_accounting(REPO_ROOT, res)
+        learning_bucket = acc["by_domain"].get("learning", {})
+        learning_missing_keys = {s["statement_key"] for s in learning_bucket.get("missing_statements", ())}
+        learning_exempt_keys = {s["statement_key"] for s in learning_bucket.get("exempt_statements", ())}
+        self.assertIn(
+            "learning:read:1c253391be6d15b7",
+            learning_missing_keys,
+            "l4_distribution_refresh_job.py (live deployed tool) MUST remain in missing, never exempt",
+        )
+        self.assertNotIn("learning:read:1c253391be6d15b7", learning_exempt_keys)
+
+        # Card #1044 CR r2: PG_NATIVE_DIRECT_CALLER_PROOFS dynamically verifies pgExecutorForDatabase
+        # wiring + live PG16 test file, failing closed to unservable when absent.
+        self.assertEqual(len(reg.PG_NATIVE_DIRECT_CALLER_PROOFS), 6)
+        sample_proof = reg.PG_NATIVE_DIRECT_CALLER_PROOFS["multi_domain:read:72219b82333d7394"]
+        with tempfile.TemporaryDirectory(prefix="sv_1044_pg_direct_") as tmp_s:
+            tmp = Path(tmp_s)
+            self.assertFalse(reg._verify_pg_native_direct_caller_proof(tmp, sample_proof))
+            caller_f = tmp / sample_proof["caller_file"]
+            caller_f.parent.mkdir(parents=True, exist_ok=True)
+            caller_f.write_text("const pg = pgExecutorForDatabase(db)\nbuildBoundedRetentionSelectPg(src, cols)\n", encoding="utf-8")
+            # Missing live test file -> still fail-closed False
+            self.assertFalse(reg._verify_pg_native_direct_caller_proof(tmp, sample_proof))
+            test_f = tmp / sample_proof["live_test_file"]
+            test_f.parent.mkdir(parents=True, exist_ok=True)
+            test_f.write_text("// live PG16 proof\n", encoding="utf-8")
+            self.assertTrue(reg._verify_pg_native_direct_caller_proof(tmp, sample_proof))
+            # Removing pgExecutorForDatabase -> back to fail-closed False
+            caller_f.write_text("buildBoundedRetentionSelectPg(src, cols)\n", encoding="utf-8")
+            self.assertFalse(reg._verify_pg_native_direct_caller_proof(tmp, sample_proof))
+
         # M4: adding ml-controller/services/ to OFFLINE_TOOL_PREFIXES must turn RED
         orig_prefixes = reg.OFFLINE_TOOL_PREFIXES
         try:

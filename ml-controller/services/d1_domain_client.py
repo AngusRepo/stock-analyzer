@@ -347,7 +347,7 @@ def client_for_domain(domain: D1DataDomain | str) -> DomainD1Client:
 
 
 def d1_mirror_outbox_client() -> DomainD1Client:
-    """SPEC §8.1 #6 / Card #1044 SA #1: OPS D1 client permanently pinned to D1 for pg_mirror_outbox_v1."""
+    """SPEC §8.1 #6 / Card #1044 SA #1: OPS D1 client permanently pinned to D1 for the learning mirror outbox table."""
     return DomainD1Client(D1DataDomain.OPS, pin_d1=True)
 
 

@@ -442,6 +442,8 @@ export function createNodeSpoolMirrorSink(options: NodeSpoolMirrorSinkOptions): 
 export interface WithNodeSpoolLearningMirrorOptions {
   source: 'node:screener' | 'node:s12' | string
   runId?: string
+  /** Required OPS D1 over direct REST for the outbox: under ops=pg_only the job's `OPS_DB` is the PG proxy (SPEC §8.1 #6). */
+  outboxDb: D1Database
   jobTables: readonly string[]
   spoolPath?: string | null
   atomicCheckpointDir?: string | null
@@ -450,14 +452,6 @@ export interface WithNodeSpoolLearningMirrorOptions {
   now?: () => number
   logger?: LearningMirrorLogger
   metrics?: LearningMirrorMetrics
-}
-
-function resolveOpsDbForNode(env: LearningMirrorEnv): D1Database | null {
-  try {
-    return databaseForDataDomain(env as Pick<Bindings, 'DB'> & Partial<Bindings>, 'ops')
-  } catch {
-    return env.OPS_DB ?? null
-  }
 }
 
 /**
@@ -473,6 +467,9 @@ export async function withNodeSpoolLearningMirror<TEnv extends LearningMirrorEnv
   options: WithNodeSpoolLearningMirrorOptions,
   fn: (effectiveEnv: TEnv) => Promise<TResult>,
 ): Promise<TResult> {
+  if (!options?.outboxDb) {
+    throw new Error('pg_mirror_outbox_db_required')
+  }
   // SPEC §2.5 #2 & #8:
   // - When `learning` is routed to PG (via frozen routing scope), NEVER write to the D1 mirror
   //   spool or inflight marker (prevents duplicating PG writes into the D1 mirror spool).
@@ -521,7 +518,7 @@ export async function withNodeSpoolLearningMirror<TEnv extends LearningMirrorEnv
     source: options.source,
     spoolPath,
     jobTables: options.jobTables,
-    opsDb: resolveOpsDbForNode(baseEnv),
+    opsDb: options.outboxDb,
     kv: baseEnv.KV ?? null,
     atomicCheckpointDir,
     maxSpoolBytes: options.maxSpoolBytes,

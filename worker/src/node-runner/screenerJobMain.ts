@@ -147,6 +147,7 @@ async function main(): Promise<void> {
       source: 'node:screener',
       runId,
       jobTables: NODE_SCREENER_LEARNING_WRITE_TABLES,
+      outboxDb: RestD1Database.fromEnv('CF_D1_OPS_DB_ID'),
     },
     async (env) => {
       const evidenceMode = await screenerEvidenceMode(env, runDate, observedTaipeiDate)

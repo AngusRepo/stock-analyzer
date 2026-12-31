@@ -57,23 +57,26 @@ def test_controller_outbox_default_executor_stays_pinned_to_ops_d1_when_ops_is_p
         "db:routing:v1:research": json.dumps({"mode": "d1_only"}),
     }
 
-    with pg_d1_adapter.controller_db_routing_scope(
-        "test:sa1-outbox-d1-pin",
-        kv_reader=lambda key: kv_values.get(key),
-    ):
-        # Sanity check: regular client_for_domain('ops') DOES route to PG under ops=pg_only
-        with pytest.raises(AssertionError, match="PG query must NOT be called"):
-            d1_domain_client.client_for_domain("ops").query("SELECT 1")
-        pg_calls.clear()
+    try:
+        with pg_d1_adapter.controller_db_routing_scope(
+            "test:sa1-outbox-d1-pin",
+            kv_reader=lambda key: kv_values.get(key),
+        ):
+            # Sanity check: regular client_for_domain('ops') DOES route to PG under ops=pg_only
+            with pytest.raises(AssertionError, match="PG query must NOT be called"):
+                d1_domain_client.client_for_domain("ops").query("SELECT 1")
+            pg_calls.clear()
 
-        executor = outbox._default_ops_d1_executor()
-        assert getattr(executor, "pin_d1", False) is True
-        executor.execute(
-            "INSERT OR IGNORE INTO pg_mirror_outbox_v1 (flush_id) VALUES (?)",
-            ["flush:controller:20261230:sa1pin01"],
-        )
-        rows = executor.query("SELECT flush_id FROM pg_mirror_outbox_v1 WHERE state = ?", ["pending"])
-        assert rows == []
+            executor = outbox._default_ops_d1_executor()
+            assert getattr(executor, "pin_d1", False) is True
+            executor.execute(
+                "INSERT OR IGNORE INTO pg_mirror_outbox_v1 (flush_id) VALUES (?)",
+                ["flush:controller:20261230:sa1pin01"],
+            )
+            rows = executor.query("SELECT flush_id FROM pg_mirror_outbox_v1 WHERE state = ?", ["pending"])
+            assert rows == []
+    finally:
+        pg_d1_adapter.reset_db_routing_scope_missing_counts()
 
     assert pg_calls == []
     assert len(d1_posts) == 2

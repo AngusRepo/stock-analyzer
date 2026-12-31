@@ -1106,6 +1106,7 @@ test('node-runner spool writes inflight BEFORE first D1 write, enforces 0600 & 2
         runId: 'screener-run-42',
         jobTables: NODE_SCREENER_LEARNING_WRITE_TABLES,
         spoolPath,
+        outboxDb: ops.db,
       },
       async (env) => {
         await env.LEARNING_DB!.prepare('INSERT INTO strategy_decision_log (id, score) VALUES (?, ?)').bind(1, 0.91).run()
@@ -1231,6 +1232,7 @@ test('F3: atomic read-only detection guard throws atomic_population_read_only, e
 
     const detection = createAtomicReadOnlyDetectionD1(ops.db, {
       source: 'node:atomic',
+      outboxDb: ops.db,
       logger,
       onAlert: (line) => { alerts.push(line) },
     })
@@ -1398,6 +1400,7 @@ test('sentinel log test: zero SQL text, zero bind params, zero response body, ze
   // Atomic read-only detection violation must not leak SQL/sentinel into stderr/alerts/KV
   const atomicDet = createAtomicReadOnlyDetectionD1(ops.db, {
     source: 'node:atomic',
+    outboxDb: ops.db,
     kv: kv.kv,
     logger,
     onAlert: (line) => { capturedAlerts.push(line) },
@@ -2038,6 +2041,7 @@ test('SPEC 12/23: node-runner spool sink writes d1_commit_unknown on D1 timeout/
         runId: 'd1-unknown-node-test',
         jobTables: NODE_SCREENER_LEARNING_WRITE_TABLES,
         spoolPath,
+        outboxDb: ops.db,
         metrics,
         logger,
       },
@@ -2273,6 +2277,7 @@ test('CR r4 F1 & S2: real RestD1Database prior-attempt-unknown & chunked batch p
           runId: `f1-${label}`,
           jobTables: NODE_SCREENER_LEARNING_WRITE_TABLES,
           spoolPath,
+          outboxDb: ops0036.db,
           logger: createCapturingLogger().logger,
         },
         async (env) => {
@@ -2585,6 +2590,7 @@ test('CR r4 F3: Worker & node-runner enforce single total marker deadline across
           {
             source: 'node:screener',
             runId: 'f3-429',
+            outboxDb: makeDefaultRestOps(),
             jobTables: ['strategy_decision_log'],
             spoolPath: path.join(tmpDir, 'f3-429.jsonl'),
             markerTimeoutMs: 150,
@@ -2639,6 +2645,7 @@ test('CR r4 F3: Worker & node-runner enforce single total marker deadline across
           {
             source: 'node:screener',
             runId: 'f3-ops-hang',
+            outboxDb: makeDefaultRestOps(),
             jobTables: ['strategy_decision_log'],
             spoolPath: path.join(tmpDir, 'f3-ops-hang.jsonl'),
             markerTimeoutMs: 120,
@@ -2694,6 +2701,7 @@ test('CR r4 F3: Worker & node-runner enforce single total marker deadline across
           {
             source: 'node:screener',
             runId: 'f3-kv-hang',
+            outboxDb: makeDefaultRestOps(),
             jobTables: ['strategy_decision_log'],
             spoolPath: path.join(tmpDir, 'f3-kv-hang.jsonl'),
             markerTimeoutMs: 120,
@@ -3073,6 +3081,7 @@ test('CR r5 F2 (S4): node-runner inflight outboxOpts.totalTimeoutMs & RestD1Data
         runId: 's4-inflight-timeout',
         jobTables: ['strategy_decision_log'],
         spoolPath: path.join(tmpDir, 's4-inflight.jsonl'),
+        outboxDb: rawHangOps,
         markerTimeoutMs: 120,
         logger: logs.logger,
       },
@@ -3126,6 +3135,7 @@ test('CR r5 F2 (S4): node-runner inflight outboxOpts.totalTimeoutMs & RestD1Data
             runId: 's4b-raw',
             jobTables: ['strategy_decision_log'],
             spoolPath: path.join(dir, 's4b.jsonl'),
+            outboxDb: ops0036.db,
             logger: createCapturingLogger().logger,
           },
           async (env) => {
@@ -3814,6 +3824,7 @@ test('Card #935 (SPEC 12/24 補六): foreground keeps r7 budget accounting; d1_o
         runId: 'card935-node-healthy-ops',
         jobTables: ['strategy_decision_log'],
         spoolPath: path.join(tmpDir, 'node-healthy.jsonl'),
+        outboxDb: timedOpsDb,
         now: () => nodeNowMs,
         metrics: nodeMetrics,
         logger: createCapturingLogger().logger,
@@ -5074,10 +5085,8 @@ test('Card #1044 SA #1: learningMirrorRecorder outbox writer stays pinned to OPS
         const res = await sink.sendFlush(
           {
             flush_id: 'flush:worker:20261230:sa1pin01',
-            domain: 'learning',
             source: 'worker',
-            entries: [{ seq: 1, type: 'sql', sql: 'INSERT INTO predictions (id) VALUES (?)', params: [1], tables: ['predictions'] }],
-            tables: ['predictions'],
+            entries: [{ seq: 1, group: 0, type: 'sql', sql: 'INSERT INTO predictions (id) VALUES (?)', params: [1], d1_meta: { changes: 1, last_row_id: 1 } }],
           },
           { tables: ['predictions'], useBudgetMarker: false },
         )

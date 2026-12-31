@@ -119,6 +119,7 @@ async function main(): Promise<void> {
       source: 'node:s12',
       runId,
       jobTables: NODE_S12_LEARNING_WRITE_TABLES,
+      outboxDb: RestD1Database.fromEnv('CF_D1_OPS_DB_ID'),
     },
     (bindings) =>
       runS12ResearchStructureSnapshots(bindings, runDate, {

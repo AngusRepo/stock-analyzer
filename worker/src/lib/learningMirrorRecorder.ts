@@ -3468,6 +3468,8 @@ export async function withWorkerLearningMirror<TEnv extends LearningMirrorEnv, T
 
 export interface AtomicReadOnlyDetectionOptions {
   source?: string
+  /** Required OPS D1 over direct REST for outbox markers (SPEC §8.1 #6). */
+  outboxDb: D1Database
   kv?: KVNamespace | null
   markerTimeoutMs?: number
   now?: () => number
@@ -3497,8 +3499,11 @@ export interface AtomicReadOnlyDetectionHandle {
  */
 export function createAtomicReadOnlyDetectionD1(
   opsDb: D1Database,
-  options: AtomicReadOnlyDetectionOptions = {},
+  options: AtomicReadOnlyDetectionOptions,
 ): AtomicReadOnlyDetectionHandle {
+  if (!options?.outboxDb) {
+    throw new Error('pg_mirror_outbox_db_required')
+  }
   const source = options.source ?? 'node:atomic'
   const logger = options.logger ?? console
   const metrics = options.metrics ?? createEmptyLearningMirrorMetrics()
@@ -3509,7 +3514,7 @@ export function createAtomicReadOnlyDetectionD1(
   const pendingMarkers: Promise<void>[] = []
 
   const outboxOpts: OpsOutboxWriterOptions = {
-    opsDb: applyMarkerBudgetClient(opsDb, opsMarkerTimeoutMs),
+    opsDb: applyMarkerBudgetClient(options.outboxDb, opsMarkerTimeoutMs),
     kv: applyMarkerBudgetClient(options.kv ?? null, Math.max(1, markerTimeoutMs - opsMarkerTimeoutMs)),
     hmacKey: null, // Atomic node never holds HMAC key and never writes payloads.
     fallbackContextTables: NODE_ATOMIC_LEARNING_WRITE_TABLES, // SPEC §11-11: S1-0 inventory (atomic = 0 tables)

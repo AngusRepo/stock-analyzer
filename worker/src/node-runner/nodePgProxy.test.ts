@@ -16,6 +16,7 @@ import { withPaperExecutionScope, type PaperExecutionPorts } from '../lib/paperE
 import { createFrozenFlowRouting, freezeFlowRouting, routedQueryAll } from '../lib/pgNativeRouting'
 import {
   classifyD1WriteErrorOutcome,
+  createAtomicReadOnlyDetectionD1,
 } from '../lib/learningMirrorRecorder'
 import { withNodeSpoolLearningMirror } from '../lib/learningMirrorNodeSpool'
 import {
@@ -658,6 +659,7 @@ test('SPEC §2.5 #8: learning=pg suppresses learningMirrorNodeSpool writes, infl
           runId: 'run-spool-guard',
           jobTables: ['predictions'],
           spoolPath,
+          outboxDb: fakeOpsDb,
         },
         async (effectiveEnv) => {
           // LEARNING_DB must NOT be wrapped with LearningMirrorRecorder proxy
@@ -769,4 +771,228 @@ test('SPEC §2.5 #10: native-paper.cjs NEVER touches RestD1Database; atomic-popu
   assert.ok(atomicSrc.includes("RestD1Database.fromEnvForDomain('CF_D1_OPS_DB_ID', 'ops', frozenRouting)"))
   assert.ok(atomicSrc.includes('atomic_population_read_only'))
   assert.equal(atomicSrc.includes('LEARNING_DB'), false)
+})
+
+test('Card #1044 CR r2 SA #1/#2: screener, s12, and atomic outbox markers ALWAYS write to D1 (0 PG calls) when ops=pg_only, and omitting outboxDb fails closed', async () => {
+  const prevEnv = {
+    CF_ACCOUNT_ID: process.env.CF_ACCOUNT_ID,
+    CF_API_TOKEN: process.env.CF_API_TOKEN,
+    CF_D1_OPS_DB_ID: process.env.CF_D1_OPS_DB_ID,
+    CF_D1_LEARNING_DB_ID: process.env.CF_D1_LEARNING_DB_ID,
+    [NODE_D1_PROXY_URL_ENV]: process.env[NODE_D1_PROXY_URL_ENV],
+    [NODE_D1_PROXY_TOKEN_ENV]: process.env[NODE_D1_PROXY_TOKEN_ENV],
+    [NODE_DB_ROUTING_JSON_ENV]: process.env[NODE_DB_ROUTING_JSON_ENV],
+  }
+  const origFetch = globalThis.fetch
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sv-1044-r2-outbox-'))
+
+  let pgProxyCalls = 0
+  const d1OutboxSqls: string[] = []
+  let d1LearningCalls = 0
+
+  // Start a loopback HTTP server acting as the PG proxy so any stray call is captured cleanly
+  const pgServer = http.createServer((_req, res) => {
+    pgProxyCalls += 1
+    res.writeHead(500, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ ok: false, error: 'unexpected_pg_proxy_call_for_outbox' }))
+  })
+  await new Promise<void>((resolve) => pgServer.listen(0, '127.0.0.1', resolve))
+  const port = (pgServer.address() as { port: number }).port
+  const proxyUrl = `http://127.0.0.1:${port}`
+
+  try {
+    process.env.CF_ACCOUNT_ID = 'acct-test-1044'
+    process.env.CF_API_TOKEN = 'tok-test-1044'
+    process.env.CF_D1_OPS_DB_ID = 'ops-d1-uuid-1044'
+    process.env.CF_D1_LEARNING_DB_ID = 'learning-d1-uuid-1044'
+    process.env[NODE_D1_PROXY_URL_ENV] = proxyUrl
+    process.env[NODE_D1_PROXY_TOKEN_ENV] = 'proxy-tok-1044'
+    process.env[NODE_DB_ROUTING_JSON_ENV] = JSON.stringify({
+      strict: true,
+      domains: {
+        core: { engine: 'pg', raw_mode: 'pg_only' },
+        market: { engine: 'pg', raw_mode: 'pg_only' },
+        ops: { engine: 'pg', raw_mode: 'pg_only' },
+        paper: { engine: 'pg', raw_mode: 'pg_only' },
+        execution: { engine: 'pg', raw_mode: 'pg_only' },
+        research: { engine: 'pg', raw_mode: 'pg_only' },
+        learning: { engine: 'd1', raw_mode: 'dual_write_read_d1' },
+      },
+    })
+
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url.startsWith(proxyUrl)) {
+        pgProxyCalls += 1
+        return new Response(JSON.stringify({ ok: false, error: 'unexpected_pg_call' }), {
+          status: 500,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      if (url.includes('/d1/database/ops-d1-uuid-1044/query')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { sql?: string }
+        d1OutboxSqls.push(String(body.sql ?? ''))
+        return new Response(
+          JSON.stringify({
+            success: true,
+            result: [{ success: true, results: [], meta: { changes: 1, rows_written: 1 } }],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      if (url.includes('/d1/database/learning-d1-uuid-1044/query')) {
+        d1LearningCalls += 1
+        return new Response(
+          JSON.stringify({
+            success: true,
+            result: [{ success: true, results: [], meta: { changes: 1, rows_written: 1 } }],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      throw new Error(`unexpected_fetch_url:${url}`)
+    }) as typeof fetch
+
+    const frozen = readFrozenNodeProxyRouting()
+    assert.ok(frozen)
+    assert.equal(frozen.domains.ops.engine, 'pg')
+    assert.equal(frozen.domains.learning.engine, 'd1')
+
+    const pgRoutedOps = RestD1Database.fromEnvForDomain('CF_D1_OPS_DB_ID', 'ops', frozen)
+    const d1OutboxOps = RestD1Database.fromEnv('CF_D1_OPS_DB_ID')
+    const d1Learning = RestD1Database.fromEnvForDomain('CF_D1_LEARNING_DB_ID', 'learning', frozen)
+
+    const fakeKv = {
+      async get(key: string) {
+        if (key === 'db:routing:learning') return JSON.stringify({ mode: 'dual_write_read_d1' })
+        return null
+      },
+      async put() {},
+    } as unknown as KVNamespace
+
+    const baseEnv = {
+      DB: pgRoutedOps,
+      OPS_DB: pgRoutedOps,
+      LEARNING_DB: d1Learning,
+      KV: fakeKv,
+      MULTI_D1_ACTIVE_DOMAINS: 'learning,ops',
+      MULTI_D1_STRICT: 'true',
+    } as unknown as Bindings
+
+    // 1. Screener Node job: inflight + committed outbox markers go ONLY to D1, 0 PG calls
+    const beforeScreener = d1OutboxSqls.length
+    await runWithDbRouting(
+      baseEnv,
+      'job:node-screener',
+      () => withNodeSpoolLearningMirror(
+        baseEnv,
+        {
+          source: 'node:screener',
+          runId: 'sa2-screener-ops-pg',
+          jobTables: ['predictions'],
+          spoolPath: path.join(tmpDir, 'screener.jsonl'),
+          outboxDb: d1OutboxOps,
+        },
+        async (effectiveEnv) => {
+          await effectiveEnv.LEARNING_DB!.prepare('INSERT INTO predictions (id) VALUES (?)').bind(1).run()
+        },
+      ),
+      { frozenNodeProxyRouting: { strict: frozen.strict, domains: frozen.domains } },
+    )
+    assert.equal(pgProxyCalls, 0, 'screener outbox markers MUST NOT call PG proxy when ops=pg_only')
+    assert.ok(
+      d1OutboxSqls.slice(beforeScreener).some((sql) => sql.includes('pg_mirror_outbox_v1')),
+      'screener MUST write pg_mirror_outbox_v1 markers to OPS D1',
+    )
+
+    // 2. S12 Node job: inflight + committed outbox markers go ONLY to D1, 0 PG calls
+    const beforeS12 = d1OutboxSqls.length
+    await runWithDbRouting(
+      baseEnv,
+      'job:node-s12-structure',
+      () => withNodeSpoolLearningMirror(
+        baseEnv,
+        {
+          source: 'node:s12',
+          runId: 'sa2-s12-ops-pg',
+          jobTables: ['s12_replay_trade_outcomes'],
+          spoolPath: path.join(tmpDir, 's12.jsonl'),
+          outboxDb: d1OutboxOps,
+        },
+        async (effectiveEnv) => {
+          await effectiveEnv.LEARNING_DB!.prepare('INSERT INTO s12_replay_trade_outcomes (id) VALUES (?)').bind(2).run()
+        },
+      ),
+      { frozenNodeProxyRouting: { strict: frozen.strict, domains: frozen.domains } },
+    )
+    assert.equal(pgProxyCalls, 0, 's12 outbox markers MUST NOT call PG proxy when ops=pg_only')
+    assert.ok(
+      d1OutboxSqls.slice(beforeS12).some((sql) => sql.includes('pg_mirror_outbox_v1')),
+      's12 MUST write pg_mirror_outbox_v1 markers to OPS D1',
+    )
+    assert.equal(d1LearningCalls, 2)
+
+    // 3. Atomic Node job: read-only violation marker goes ONLY to D1, 0 PG calls
+    const beforeAtomic = d1OutboxSqls.length
+    const detection = createAtomicReadOnlyDetectionD1(pgRoutedOps, {
+      source: 'node:atomic',
+      outboxDb: d1OutboxOps,
+      logger: { warn: () => {}, error: () => {} },
+    })
+    assert.throws(
+      () => detection.db.prepare('INSERT INTO predictions (id) VALUES (1)'),
+      /atomic_population_read_only/,
+    )
+    await detection.flushPendingMarkers()
+    assert.equal(pgProxyCalls, 0, 'atomic outbox violation marker MUST NOT call PG proxy when ops=pg_only')
+    assert.ok(
+      d1OutboxSqls.slice(beforeAtomic).some((sql) => sql.includes('pg_mirror_outbox_v1')),
+      'atomic violation marker MUST write to OPS D1',
+    )
+
+    // 4. Mutation RED: omitting outboxDb MUST fail closed on both helpers
+    await assert.rejects(
+      () => withNodeSpoolLearningMirror(
+        baseEnv,
+        {
+          source: 'node:screener',
+          runId: 'sa2-missing-outbox',
+          jobTables: ['predictions'],
+          spoolPath: path.join(tmpDir, 'missing.jsonl'),
+          outboxDb: undefined as unknown as D1Database,
+        },
+        async () => {},
+      ),
+      /pg_mirror_outbox_db_required/,
+    )
+    assert.throws(
+      () => createAtomicReadOnlyDetectionD1(pgRoutedOps, {
+        source: 'node:atomic',
+        outboxDb: undefined as unknown as D1Database,
+      }),
+      /pg_mirror_outbox_db_required/,
+    )
+
+    // 5. Production entrypoint wiring proof: all 3 Node jobs pass direct D1 outboxDb
+    const workerRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
+    for (const rel of [
+      'src/node-runner/screenerJobMain.ts',
+      'src/node-runner/s12StructureBatchJobMain.ts',
+      'src/node-runner/atomicPopulationJobMain.ts',
+    ]) {
+      const src = fs.readFileSync(path.join(workerRoot, rel), 'utf8')
+      assert.ok(
+        src.includes("outboxDb: RestD1Database.fromEnv('CF_D1_OPS_DB_ID')"),
+        `${rel} MUST pass direct D1 outboxDb`,
+      )
+    }
+  } finally {
+    globalThis.fetch = origFetch
+    pgServer.close()
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+    for (const [k, v] of Object.entries(prevEnv)) {
+      if (v === undefined) delete process.env[k]
+      else process.env[k] = v
+    }
+  }
 })

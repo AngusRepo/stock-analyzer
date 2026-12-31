@@ -26,6 +26,7 @@ async function main() {
   const ops = RestD1Database.fromEnvForDomain('CF_D1_OPS_DB_ID', 'ops', frozenRouting)
   const detection = createAtomicReadOnlyDetectionD1(ops, {
     source: 'node:atomic',
+    outboxDb: RestD1Database.fromEnv('CF_D1_OPS_DB_ID'),
     logger: {
       warn: (msg) => { process.stderr.write(`${msg}\n`) },
       error: (msg) => { process.stderr.write(`${msg}\n`) },

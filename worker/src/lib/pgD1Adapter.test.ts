@@ -1267,9 +1267,57 @@ if (LIVE_PG_DSN) {
       pgSqlRegistry: registry,
     })
 
+    // Card #1044 CR r1 #2 / SPEC §8.1 #6: Monitoring `/v1/pg-mirror/learning` permanently reads
+    // `pg_mirror_outbox_v1` from OPS D1 even when `ops=pg_only` in KV (0 PG outbox queries).
+    let d1OutboxReads = 0
+    const d1OpsWithOutbox = {
+      prepare(sql: string) {
+        return {
+          bind() {
+            return this
+          },
+          async all() {
+            d1OutboxReads += 1
+            if (sql.includes('AS pending_payload')) {
+              return {
+                success: true,
+                results: [{
+                  pending: 1,
+                  poison: 0,
+                  quarantined_unknown_table: 0,
+                  pending_payload: 1,
+                  pending_table_dirty: 0,
+                  pending_key_dirty: 0,
+                  total_payload: 1,
+                  total_table_dirty: 0,
+                  total_key_dirty: 0,
+                }],
+                meta: { rows_read: 1, rows_written: 0, changes: 0 },
+              }
+            }
+            if (sql.includes('ORDER BY created_at ASC')) {
+              return {
+                success: true,
+                results: [{ created_at: '2026-12-27 09:50:00' }],
+                meta: { rows_read: 1, rows_written: 0, changes: 0 },
+              }
+            }
+            return { success: true, results: [], meta: { rows_read: 0, rows_written: 0, changes: 0 } }
+          },
+          async first() {
+            const res = await this.all()
+            return res.results?.[0] ?? null
+          },
+          async run() {
+            return { success: true, meta: { changes: 0 } }
+          },
+        }
+      },
+    } as unknown as D1Database
+
     const env = {
       KV: kv,
-      OPS_DB: makeFakeD1('unused_ops_d1'),
+      OPS_DB: d1OpsWithOutbox,
       MARKET_DB: makeFakeD1('unused_market_d1'),
       LEARNING_DB: makeFakeD1('unused_learning_d1'),
       PAPER_DB: makeFakeD1('unused_paper_d1'),
@@ -1291,6 +1339,7 @@ if (LIVE_PG_DSN) {
     assert.equal(body.outbox.table_present, true)
     assert.equal(body.outbox.pending, 1)
     assert.equal(body.outbox.by_kind.payload, 1)
+    assert.ok(d1OutboxReads >= 2, 'monitoring outbox must read from OPS D1 even under ops=pg_only')
     assert.deepEqual(getDbRoutingScopeMissingCounts(), {})
   })
 }

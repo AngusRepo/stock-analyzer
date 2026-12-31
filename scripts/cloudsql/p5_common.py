@@ -70,8 +70,30 @@ WORKER_RUNNING_TICKETS_WINDOW_MINUTES = 20
 TRIGGER_OVERHEAD_MAX_PER_STMT_MS = 0.2
 TRIGGER_OVERHEAD_MAX_DAILY_BATCH_SEC = 5.0
 
-# SA Decision #9: All originally-enabled jobs must be restored before 2027-01-10 20:00 TW.
+# SA Decision #9 / SPEC §8.6 v3: Default fallback deadline (dynamic per-run deadline is computed via `compute_spec86_deadlines`).
 SCHEDULER_RESTORE_DEADLINE_TW = "2027-01-10T20:00:00+08:00"
+
+# SPEC §8.6 v3 (12/31 04:57): Trading-day freeze/switch/rollback windows & deadlines (Asia/Taipei, UTC+8).
+TAIPEI_TZ = dt.timezone(dt.timedelta(hours=8))
+SPEC86_TRADING_DAY_START_HM: tuple[int, int] = (13, 45)
+SPEC86_TRADING_DAY_END_HM: tuple[int, int] = (18, 0)
+SPEC86_POST_MARKET_ABORT_HM: tuple[int, int] = (19, 30)
+SPEC86_POST_MARKET_UNFREEZE_HM: tuple[int, int] = (20, 0)
+SPEC86_OVERNIGHT_ABORT_HM: tuple[int, int] = (5, 30)
+SPEC86_OVERNIGHT_UNFREEZE_HM: tuple[int, int] = (6, 0)
+SPEC86_EMERGENCY_SELL_RESTORE_HM: tuple[int, int] = (8, 0)
+SPEC86_JAN09_DATE = dt.date(2027, 1, 9)
+SPEC86_JAN09_MIN_START_HM: tuple[int, int] = (7, 0)
+SPEC86_ROLLBACK_LAST_DATE = dt.date(2027, 1, 11)
+EMERGENCY_SELL_PRIORITY_SCHEDULERS: tuple[str, ...] = (
+    "intraday-check",
+    "intraday-check-close-window",
+    "eod-exit",
+)
+
+
+class Spec86WindowViolationError(RuntimeError):
+    """Raised fail-closed when an operation violates SPEC §8.6 v3 trading-day / deadline rules."""
 
 # M1-c Card #991: Wide-table default page sizes for auto-page-shrink D1 export.
 WIDE_TABLE_DEFAULT_PAGE_SIZES: dict[str, int] = {
@@ -727,6 +749,315 @@ def trading_days_in_window(
                 out.append(iso)
         cur += dt.timedelta(days=1)
     return out
+
+
+def is_tw_trading_day(
+    day: dt.date,
+    *,
+    official_closures: Iterable[str] | None = None,
+    read_holiday: Callable[[str], str | None] | None = None,
+) -> bool:
+    """SPEC §8.6 v3 #1/#2: Weekend-first Taiwan trading day check.
+
+    - Saturday/Sunday are ALWAYS non-trading days without querying any holiday table/KV.
+    - Mon-Fri: official closures (`TW_OFFICIAL_CLOSURES_DEFAULT`) are non-trading days;
+      if `read_holiday` is given and returns a truthy non-empty string for `holiday:YYYY-MM-DD`,
+      it is a non-trading day. Any read error or invalid value fails safe to `True` (trading day).
+    """
+    if day.weekday() >= 5:
+        return False
+    closures = (
+        {str(d).strip() for d in official_closures}
+        if official_closures is not None
+        else set(TW_OFFICIAL_CLOSURES_DEFAULT)
+    )
+    iso = day.isoformat()
+    if iso in closures:
+        return False
+    if read_holiday is not None:
+        try:
+            val = read_holiday(f"holiday:{iso}")
+        except Exception:
+            return True
+        if val is not None and not isinstance(val, str):
+            return True
+        if bool(val and val.strip()):
+            return False
+    return True
+
+
+def compute_spec86_deadlines(
+    started_at_utc: dt.datetime,
+    *,
+    official_closures: Iterable[str] | None = None,
+    read_holiday: Callable[[str], str | None] | None = None,
+) -> dict[str, Any]:
+    """SPEC §8.6 v3 #2: Compute dynamic abort & unfreeze deadlines (TW) from operation start time.
+
+    - Started on a trading day (post-market 13:45-18:00 or emergency): abort 19:30 TW, unfreeze 20:00 TW.
+    - Started on a non-trading day:
+      - If next day is a trading day (e.g. Sun 1/10 -> Mon 1/11) and started >= 19:30 TW (overnight):
+        abort next day 05:30 TW, unfreeze next day 06:00 TW.
+      - If started on Sat 1/9 (next day is Sun 1/10 non-trading): default cutover window ends Sun 20:00 TW
+        (abort Sun 19:30 TW), or if started on a non-trading day before 19:30 TW whose next day is a trading
+        day (e.g. Sun 1/10 daytime): abort 19:30 TW, unfreeze 20:00 TW (overnight leg 05:30/06:00 applies once >= 19:30).
+    """
+    if started_at_utc.tzinfo is None:
+        started_at_utc = started_at_utc.replace(tzinfo=dt.timezone.utc)
+    now_tw = started_at_utc.astimezone(TAIPEI_TZ)
+    day = now_tw.date()
+    hm = (now_tw.hour, now_tw.minute)
+    is_trading = is_tw_trading_day(day, official_closures=official_closures, read_holiday=read_holiday)
+    if is_trading:
+        if hm < SPEC86_OVERNIGHT_UNFREEZE_HM:
+            # Overnight run that crossed midnight into a trading day (e.g. 1/10 -> 1/11 00:00..06:00)
+            abort_dt = dt.datetime(day.year, day.month, day.day, *SPEC86_OVERNIGHT_ABORT_HM, tzinfo=TAIPEI_TZ)
+            unfreeze_dt = dt.datetime(day.year, day.month, day.day, *SPEC86_OVERNIGHT_UNFREEZE_HM, tzinfo=TAIPEI_TZ)
+            kind = "overnight"
+        else:
+            abort_dt = dt.datetime(day.year, day.month, day.day, *SPEC86_POST_MARKET_ABORT_HM, tzinfo=TAIPEI_TZ)
+            unfreeze_dt = dt.datetime(day.year, day.month, day.day, *SPEC86_POST_MARKET_UNFREEZE_HM, tzinfo=TAIPEI_TZ)
+            kind = "post_market"
+    else:
+        next_day = day + dt.timedelta(days=1)
+        next_is_trading = is_tw_trading_day(next_day, official_closures=official_closures, read_holiday=read_holiday)
+        if not next_is_trading:
+            # E.g. Saturday 1/9: weekend cutover runs until Sunday 20:00 TW decision window.
+            abort_dt = dt.datetime(next_day.year, next_day.month, next_day.day, *SPEC86_POST_MARKET_ABORT_HM, tzinfo=TAIPEI_TZ)
+            unfreeze_dt = dt.datetime(next_day.year, next_day.month, next_day.day, *SPEC86_POST_MARKET_UNFREEZE_HM, tzinfo=TAIPEI_TZ)
+            kind = "weekend_cutover"
+        elif hm >= SPEC86_POST_MARKET_ABORT_HM:
+            # E.g. Sunday 1/10 >= 19:30 TW overnight rollback into Monday 1/11.
+            abort_dt = dt.datetime(next_day.year, next_day.month, next_day.day, *SPEC86_OVERNIGHT_ABORT_HM, tzinfo=TAIPEI_TZ)
+            unfreeze_dt = dt.datetime(next_day.year, next_day.month, next_day.day, *SPEC86_OVERNIGHT_UNFREEZE_HM, tzinfo=TAIPEI_TZ)
+            kind = "overnight"
+        else:
+            abort_dt = dt.datetime(day.year, day.month, day.day, *SPEC86_POST_MARKET_ABORT_HM, tzinfo=TAIPEI_TZ)
+            unfreeze_dt = dt.datetime(day.year, day.month, day.day, *SPEC86_POST_MARKET_UNFREEZE_HM, tzinfo=TAIPEI_TZ)
+            kind = "weekend_daytime"
+    return {
+        "window_kind": kind,
+        "trading_day": is_trading,
+        "started_at_tw": now_tw.isoformat(),
+        "abort_deadline_tw": abort_dt.isoformat(),
+        "unfreeze_deadline_tw": unfreeze_dt.isoformat(),
+        "abort_deadline_utc": abort_dt.astimezone(dt.timezone.utc),
+        "unfreeze_deadline_utc": unfreeze_dt.astimezone(dt.timezone.utc),
+    }
+
+
+def utc_now_dt() -> dt.datetime:
+    """Return current UTC datetime (single clock entrypoint for SPEC §8.6 v3 window checks)."""
+    return dt.datetime.now(dt.timezone.utc)
+
+
+def assert_operation_start_window_allowed(
+    *,
+    action: str,
+    now_utc: dt.datetime | None = None,
+    official_closures: Iterable[str] | None = None,
+    read_holiday: Callable[[str], str | None] | None = None,
+    emergency_override: bool = False,
+    wei_approval_ref: str | None = None,
+    friday_chain_verified: bool | None = None,
+) -> dict[str, Any]:
+    """SPEC §8.6 v3 #1/#2/#5/#7/#8: Unified start-window guard for freeze, switch, and rollback.
+
+    NEVER called by unfreeze/restore (which are allowed at any time).
+    """
+    cur_utc = now_utc or utc_now_dt()
+    if cur_utc.tzinfo is None:
+        cur_utc = cur_utc.replace(tzinfo=dt.timezone.utc)
+    now_tw = cur_utc.astimezone(TAIPEI_TZ)
+    day = now_tw.date()
+    hm = (now_tw.hour, now_tw.minute)
+    norm_action = str(action or "").strip().lower()
+
+    if norm_action == "rollback" and day > SPEC86_ROLLBACK_LAST_DATE:
+        raise Spec86WindowViolationError(
+            f"REFUSED (SPEC §8.6 v3 #8): rollback permanently closed after {SPEC86_ROLLBACK_LAST_DATE.isoformat()} "
+            f"(now_tw={now_tw.isoformat()})"
+        )
+
+    is_trading = is_tw_trading_day(day, official_closures=official_closures, read_holiday=read_holiday)
+    clean_approval = str(wei_approval_ref or "").strip() or None
+
+    if is_trading:
+        in_window = SPEC86_TRADING_DAY_START_HM <= hm <= SPEC86_TRADING_DAY_END_HM
+        if not in_window:
+            if emergency_override:
+                if not clean_approval:
+                    raise Spec86WindowViolationError(
+                        f"REFUSED (SPEC §8.6 v3 #5): emergency_override for {norm_action} outside 13:45-18:00 TW "
+                        f"requires explicit wei_approval_ref (now_tw={now_tw.isoformat()})"
+                    )
+            else:
+                raise Spec86WindowViolationError(
+                    f"REFUSED (SPEC §8.6 v3 #1): {norm_action} cannot start on trading day {day.isoformat()} "
+                    f"at {now_tw.strftime('%H:%M')} TW (allowed window: 13:45-18:00 TW)"
+                )
+    else:
+        if day == SPEC86_JAN09_DATE and hm < SPEC86_JAN09_MIN_START_HM:
+            raise Spec86WindowViolationError(
+                f"REFUSED (SPEC §8.6 v3 #1): 2027-01-09 {norm_action} cannot start before 07:00 TW "
+                f"(now_tw={now_tw.isoformat()})"
+            )
+        if day == SPEC86_JAN09_DATE and friday_chain_verified is False:
+            raise Spec86WindowViolationError(
+                "REFUSED (SPEC §8.6 v3 #1): 2027-01-09 start requires Friday main chain completion verified"
+            )
+
+    deadlines = compute_spec86_deadlines(
+        cur_utc, official_closures=official_closures, read_holiday=read_holiday
+    )
+    return {
+        "ok": True,
+        "action": norm_action,
+        "now_tw": now_tw.isoformat(),
+        "trading_day": is_trading,
+        "emergency_override": bool(emergency_override),
+        "wei_approval_ref": clean_approval if emergency_override else None,
+        "window_kind": deadlines["window_kind"],
+        "abort_deadline_tw": deadlines["abort_deadline_tw"],
+        "unfreeze_deadline_tw": deadlines["unfreeze_deadline_tw"],
+    }
+
+
+def _parse_cron_field(expr: str, min_val: int, max_val: int, *, dow_mode: bool = False) -> set[int]:
+    out: set[int] = set()
+    for part in str(expr).strip().split(","):
+        part = part.strip()
+        if not part:
+            continue
+        step = 1
+        if "/" in part:
+            base, step_s = part.split("/", 1)
+            step = max(1, int(step_s))
+        else:
+            base = part
+        if base == "*":
+            lo, hi = min_val, max_val
+        elif "-" in base:
+            lo_s, hi_s = base.split("-", 1)
+            lo, hi = int(lo_s), int(hi_s)
+        else:
+            lo = hi = int(base)
+        for v in range(lo, hi + 1, step):
+            if dow_mode and v == 7:
+                out.add(0)
+            elif min_val <= v <= max_val:
+                out.add(v)
+    return out
+
+
+def compute_missed_scheduled_jobs(
+    freeze_started_utc: str | dt.datetime,
+    unfreeze_completed_utc: str | dt.datetime,
+    scheduler_jobs: Sequence[Mapping[str, Any]],
+    *,
+    exclude_do_not_restore: bool = True,
+    original_job_states: Mapping[str, str] | None = None,
+) -> list[dict[str, Any]]:
+    """SPEC §8.6 v3 #9: List jobs that should have fired during `[freeze_started_utc, unfreeze_completed_utc]`.
+
+    Includes weekend & premarket jobs; excludes §8.3 do-not-restore / hold / dormant jobs (e.g. `weekly-cleanup`)
+    and jobs that were already PAUSED before freeze.
+    """
+    start_dt = (
+        parse_utc_iso(freeze_started_utc)
+        if isinstance(freeze_started_utc, str)
+        else freeze_started_utc
+    )
+    end_dt = (
+        parse_utc_iso(unfreeze_completed_utc)
+        if isinstance(unfreeze_completed_utc, str)
+        else unfreeze_completed_utc
+    )
+    if start_dt.tzinfo is None:
+        start_dt = start_dt.replace(tzinfo=dt.timezone.utc)
+    if end_dt.tzinfo is None:
+        end_dt = end_dt.replace(tzinfo=dt.timezone.utc)
+    if end_dt <= start_dt:
+        return []
+
+    # Cap minute scan at 72h to keep deterministic O(minutes) runtime even for synthetic tests.
+    max_end = min(end_dt, start_dt + dt.timedelta(hours=72))
+    excluded_ids: set[str] = set()
+    if exclude_do_not_restore:
+        excluded_ids.update(DO_NOT_RESTORE_AFTER_CUTOVER_JOBS)
+        excluded_ids.update(HOLD_PAUSED_UNTIL_NO_ROLLBACK_JOBS)
+        excluded_ids.update(DORMANT_RETENTION_JOBS_8)
+
+    missed: list[dict[str, Any]] = []
+    # Align first tick to the start minute (inclusive) up to end minute (inclusive).
+    first_tick_utc = start_dt.replace(second=0, microsecond=0)
+    if first_tick_utc < start_dt:
+        first_tick_utc += dt.timedelta(minutes=1)
+    total_minutes = int((max_end - first_tick_utc).total_seconds() // 60) + 1
+    if total_minutes <= 0:
+        return []
+
+    for job in scheduler_jobs:
+        jid = str(job.get("id") or "").strip()
+        if not jid or jid in excluded_ids:
+            continue
+        if original_job_states is not None:
+            st = str(original_job_states.get(jid) or "").upper()
+            if st and st != "ENABLED":
+                continue
+        elif str(job.get("state") or "ENABLED").upper() == "PAUSED":
+            continue
+        sched = str(job.get("schedule") or "").strip()
+        parts = sched.split()
+        if len(parts) != 5:
+            continue
+        tz_name = str(job.get("timeZone") or "Asia/Taipei").strip()
+        tz = dt.timezone.utc if tz_name.upper() in ("UTC", "ETC/UTC") else TAIPEI_TZ
+        try:
+            mins = _parse_cron_field(parts[0], 0, 59)
+            hours = _parse_cron_field(parts[1], 0, 23)
+            doms = _parse_cron_field(parts[2], 1, 31)
+            months = _parse_cron_field(parts[3], 1, 12)
+            dows = _parse_cron_field(parts[4], 0, 7, dow_mode=True)
+        except ValueError:
+            continue
+        dom_star = parts[2].strip() == "*"
+        dow_star = parts[4].strip() == "*"
+
+        first_hit_tw: str | None = None
+        last_hit_tw: str | None = None
+        hit_count = 0
+        for offset in range(total_minutes):
+            t_local = (first_tick_utc + dt.timedelta(minutes=offset)).astimezone(tz)
+            if t_local.minute not in mins or t_local.hour not in hours or t_local.month not in months:
+                continue
+            # Cron dow: Sun=0, Mon=1..Sat=6; Python weekday(): Mon=0..Sun=6
+            cron_dow = (t_local.weekday() + 1) % 7
+            dom_match = t_local.day in doms
+            dow_match = cron_dow in dows
+            if not dom_star and not dow_star:
+                day_ok = dom_match or dow_match
+            else:
+                day_ok = dom_match and dow_match
+            if day_ok:
+                hit_count += 1
+                ts_tw = t_local.astimezone(TAIPEI_TZ).isoformat()
+                if first_hit_tw is None:
+                    first_hit_tw = ts_tw
+                last_hit_tw = ts_tw
+        if hit_count > 0:
+            missed.append(
+                {
+                    "job_id": jid,
+                    "schedule": sched,
+                    "timezone": tz_name,
+                    "missed_count": hit_count,
+                    "first_missed_tw": first_hit_tw,
+                    "last_missed_tw": last_hit_tw,
+                }
+            )
+    missed.sort(key=lambda x: (str(x.get("first_missed_tw") or ""), str(x["job_id"])))
+    return missed
 
 
 def load_r4_required_tables(path: Path | None = None) -> dict[str, tuple[str, ...]]:

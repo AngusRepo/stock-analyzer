@@ -298,6 +298,7 @@ def test_cr22_unfreeze_past_deadline_is_not_unfrozen_ok_and_midway_failure_write
             list_scheduler_states_fn=lambda: dict(states),
             resume_fn=boom_resume,
             queue_delivery_controller=_FakeQCtrl(),
+            verify_cutover_migrations_fn=lambda: {"ok": True, "missing": [], "mismatched": []},
             out_path=inc_out,
         )
     inc = json.loads(inc_out.read_text(encoding="utf-8"))
@@ -316,6 +317,7 @@ def test_cr22_unfreeze_past_deadline_is_not_unfrozen_ok_and_midway_failure_write
             list_scheduler_states_fn=lambda: dict(states),
             resume_fn=lambda j: states.__setitem__(j, "ENABLED"),
             queue_delivery_controller=_FakeQCtrl(),
+            verify_cutover_migrations_fn=lambda: {"ok": True, "missing": [], "mismatched": []},
             now_utc=dt.datetime(2027, 1, 10, 12, 5, tzinfo=dt.timezone.utc),  # 20:05 TW > 20:00 TW!
             out_path=late_out,
         )
@@ -485,7 +487,14 @@ def test_spec82_7_verify_cutover_strictly_rejects_bad_envelope_on_all_6_receipts
         "registry_receipt.json": {
             **env,
             "schema_version": verify_cutover.REGISTRY_AUDIT_SCHEMA_VERSION,
-            "registry_missing_by_domain": {d: 0 for d in common.CUTOVER_DOMAIN_ORDER},
+            "ok": True,
+            "errors": [],
+            "inventory": {
+                "by_domain": {
+                    d: {"effective_missing": 0, "locked_writes": 0}
+                    for d in common.CUTOVER_DOMAIN_ORDER
+                }
+            },
         },
         "w5_parity_receipt.json": {
             **env,
@@ -648,6 +657,7 @@ def test_cr_r2_mut1b_local_rollback_step4_rejects_unpaused_hold_or_pg_retention(
             target="local",
             apply=True,
             pg_dsn="postgresql://postgres@127.0.0.1:5432/sv_test_dummy",
+            pg_readable_check_fn=lambda: True,
             kv_get=kv.get,
             kv_put=kv.put,
             scheduler_state_file=state_file,
@@ -739,6 +749,7 @@ def test_cr_r2_mut4_prod_unfreeze_readback_catches_failed_resume_and_accidental_
             list_scheduler_states_fn=lambda: dict(states),
             resume_fn=lambda _j: None,
             queue_delivery_controller=_FakeQCtrl(),
+            verify_cutover_migrations_fn=lambda: {"ok": True, "missing": [], "mismatched": []},
             out_path=tmp_path / "unf_a.json",
         )
 
@@ -755,6 +766,7 @@ def test_cr_r2_mut4_prod_unfreeze_readback_catches_failed_resume_and_accidental_
             go=True,
             list_scheduler_states_fn=lambda: dict(states),
             resume_fn=resume_and_leak_hold,
+            verify_cutover_migrations_fn=lambda: {"ok": True, "missing": [], "mismatched": []},
             queue_delivery_controller=_FakeQCtrl(),
             out_path=tmp_path / "unf_b.json",
         )
@@ -783,6 +795,7 @@ def test_cr_r2_mut5_prod_rollback_enforces_paper_rollback_guard(tmp_path: Path, 
             target="prod",
             apply=True,
             go=True,
+            pg_readable_check_fn=lambda: True,
             pg_dsn="postgresql://postgres@127.0.0.1:5432/sv_test_dummy",
             d1_backend=backfill.SqliteD1BatchWriter(tmp_path),
             kv_get=kv.get,
@@ -884,3 +897,11 @@ def test_cr19_cr20_runbook_documents_pr_dependencies_and_operator_commands() -> 
     # CR #20: R2 mirror dir, failed-import cleanup, paper privilege restore commands
     for token in ("rclone copy", "DROP SCHEMA IF EXISTS", "grants_w4.sql", "p5_infra_prereqs_probe.py", "--post-flip-audit"):
         assert token in rb_text, f"CR #20 missing operator command: {token}"
+
+@pytest.fixture(autouse=True)
+def _pin_legacy_cutover_saturday_window(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pin wall-clock to 2027-01-09 10:00 TW (planned Sat cutover window) for pre-§8.6 legacy tests."""
+    import datetime as _dt
+    import p5_common as _p5c
+
+    monkeypatch.setattr(_p5c, "utc_now_dt", lambda: _dt.datetime(2027, 1, 9, 2, 0, 0, tzinfo=_dt.timezone.utc))

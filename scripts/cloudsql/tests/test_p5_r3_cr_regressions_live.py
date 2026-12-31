@@ -107,3 +107,11 @@ def test_infra_probe_needs_a_ledger_and_a_trigger_on_every_table(imported: dict[
     finally:
         q("drop table sv_mirror.applied_sql_v1")
         q("select sv_compat.p5_install_table_changelog_triggers('market', 'theme_signals')")
+
+@pytest.fixture(autouse=True)
+def _pin_legacy_cutover_saturday_window(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pin wall-clock to 2027-01-09 10:00 TW (planned Sat cutover window) for pre-§8.6 legacy tests."""
+    import datetime as _dt
+    import p5_common as _p5c
+
+    monkeypatch.setattr(_p5c, "utc_now_dt", lambda: _dt.datetime(2027, 1, 9, 2, 0, 0, tzinfo=_dt.timezone.utc))

@@ -85,8 +85,21 @@ def _build_all_valid_receipts(rdir: Path, *, git_sha: str | None = None) -> None
     sha = git_sha or common.git_head_sha()
     raw_bytes = b'{"ok":true}'
     raw_sha = "sha256:" + hashlib.sha256(raw_bytes).hexdigest()
-    for name in ("scope_audit", "registry", "w5_parity", "prior_day", "w5_prev_day", "premarket_latency", "infra_prereqs"):
+    for name in ("scope_audit", "w5_parity", "prior_day", "w5_prev_day", "premarket_latency", "infra_prereqs"):
         (rdir / f"{name}_raw.json").write_bytes(raw_bytes)
+    reg_raw_obj = {
+        "ok": True,
+        "errors": [],
+        "inventory": {
+            "by_domain": {
+                d: {"effective_missing": 0, "locked_writes": 0, "missing": 0, "shared_missing": 0}
+                for d in common.CUTOVER_DOMAIN_ORDER
+            }
+        },
+    }
+    reg_raw_bytes = json.dumps(reg_raw_obj).encode("utf-8")
+    (rdir / "registry_raw.json").write_bytes(reg_raw_bytes)
+    reg_raw_sha = "sha256:" + hashlib.sha256(reg_raw_bytes).hexdigest()
     env = {
         "git_sha": sha,
         "started_at": now_iso,
@@ -118,8 +131,9 @@ def _build_all_valid_receipts(rdir: Path, *, git_sha: str | None = None) -> None
         },
         "registry_receipt.json": {
             **env,
+            "raw_output_sha256": reg_raw_sha,
             "schema_version": verify_cutover.REGISTRY_AUDIT_SCHEMA_VERSION,
-            "registry_missing_by_domain": {d: 0 for d in common.CUTOVER_DOMAIN_ORDER},
+            **reg_raw_obj,
         },
         "w5_parity_receipt.json": {
             **env,
@@ -431,7 +445,10 @@ def test_d3_all_48_indexed_dated_tables_use_index_search_for_range_and_recent_da
                 f"{dom}.{tname} recent-date seek did not use index: {p_seek}"
             )
         conn.close()
-    assert indexed_checked == 48
+    # CR r7 E8: 47 indexed dated tables on int/cloudsql-1231 (after research.debate_ab_log removal; 48 before merge).
+    research_sql = (common.REPO_ROOT / "worker" / "domain-schemas" / "research.sql").read_text(encoding="utf-8")
+    expected_indexed = 48 if "debate_ab_log" in research_sql else 47
+    assert indexed_checked == expected_indexed
 
 
 def test_d3_iso_date_intervals_merges_contiguous_days() -> None:
@@ -632,3 +649,11 @@ def test_sa8_wrap_receipt_computes_sha_pairs_raw_and_passes_verifier(tmp_path: P
         )
         == 2
     )
+
+@pytest.fixture(autouse=True)
+def _pin_legacy_cutover_saturday_window(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pin wall-clock to 2027-01-09 10:00 TW (planned Sat cutover window) for pre-§8.6 legacy tests."""
+    import datetime as _dt
+    import p5_common as _p5c
+
+    monkeypatch.setattr(_p5c, "utc_now_dt", lambda: _dt.datetime(2027, 1, 9, 2, 0, 0, tzinfo=_dt.timezone.utc))

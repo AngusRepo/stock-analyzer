@@ -178,6 +178,7 @@ def test_spec85_unfreeze_resumes_queues_alerts_on_resume_failure_and_catches_dlq
             list_scheduler_states_fn=lambda: dict(states),
             resume_fn=lambda j: states.__setitem__(j, "ENABLED"),
             queue_delivery_controller=_FailResumeQCtrl(),
+            verify_cutover_migrations_fn=lambda: {"ok": True, "missing": [], "mismatched": []},
             alert_fn=lambda p: alerts_1.append(dict(p)),
             sleeper=lambda _s: None,
             now_utc=common.parse_utc_iso("2027-01-10T04:00:00Z"),
@@ -205,6 +206,7 @@ def test_spec85_unfreeze_resumes_queues_alerts_on_resume_failure_and_catches_dlq
             list_scheduler_states_fn=lambda: dict(states),
             resume_fn=lambda j: states.__setitem__(j, "ENABLED"),
             queue_delivery_controller=_DlqGrowQCtrl(),
+            verify_cutover_migrations_fn=lambda: {"ok": True, "missing": [], "mismatched": []},
             alert_fn=lambda p: alerts_2.append(dict(p)),
             sleeper=lambda _s: None,
             now_utc=common.parse_utc_iso("2027-01-10T04:00:00Z"),
@@ -348,7 +350,7 @@ def test_sa4_r4_receipt_enforces_every_taiwan_trading_day_in_window(tmp_path: Pa
     f = tmp_path / "r4.json"
     # Structured list-of-dicts format with required tables & integer counts passes when all 10 trading days are present.
     f.write_text(
-        json.dumps({"daily_receipts": [{"trading_date": d, "ok": True, "tables": dict(full_tables)} for d in expected]}),
+        json.dumps({"data_source": "d1", "daily_receipts": [{"trading_date": d, "ok": True, "tables": dict(full_tables)} for d in expected]}),
         encoding="utf-8",
     )
     sha = hashlib.sha256(f.read_bytes()).hexdigest()
@@ -364,7 +366,7 @@ def test_sa4_r4_receipt_enforces_every_taiwan_trading_day_in_window(tmp_path: Pa
 
     # Ad-hoc KV holiday closure (`holiday:2026-12-30`) is respected cleanly!
     partial_no_30 = {d: {"trading_date": d, "ok": True, "tables": dict(full_tables)} for d in expected if d != "2026-12-30"}
-    f.write_text(json.dumps({"days": partial_no_30}), encoding="utf-8")
+    f.write_text(json.dumps({"data_source": "d1", "days": partial_no_30}), encoding="utf-8")
     psha30 = hashlib.sha256(f.read_bytes()).hexdigest()
     assert (
         switch_mod.check_r4_d1_receipt(
@@ -535,3 +537,11 @@ def test_sa7_unindexed_cache_invalidates_when_recorded_pks_count_differs(tmp_pat
     assert any(d.get("reason") == "unrecorded_recent_5_trading_days_hash_mismatch" for d in diffs), (
         "Fresh scan MUST detect the real unrecorded value diff on r2!"
     )
+
+@pytest.fixture(autouse=True)
+def _pin_legacy_cutover_saturday_window(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pin wall-clock to 2027-01-09 10:00 TW (planned Sat cutover window) for pre-§8.6 legacy tests."""
+    import datetime as _dt
+    import p5_common as _p5c
+
+    monkeypatch.setattr(_p5c, "utc_now_dt", lambda: _dt.datetime(2027, 1, 9, 2, 0, 0, tzinfo=_dt.timezone.utc))

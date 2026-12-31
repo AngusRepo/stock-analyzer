@@ -62,10 +62,17 @@
       "require_database_name_when_trial": false,
       "max_age_hours": 48,
       "required_fields": {
-        "registry_missing_by_domain": {
+        "ok": {
+          "type": "boolean",
+          "const": true
+        },
+        "errors": {
+          "type": "array",
+          "max_items": 0
+        },
+        "inventory": {
           "type": "object",
-          "required_keys": ["core", "market", "research", "execution", "ops", "paper"],
-          "value_const": 0
+          "description": "Raw build_pg_sql_registry.py --check inventory.by_domain.<domain>.{effective_missing, locked_writes} (CR r7 A3: hand-filled registry_missing_by_domain refused)."
         }
       }
     },

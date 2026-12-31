@@ -251,7 +251,16 @@ def test_p5_full_6_tool_cutover_and_30min_rollback_rehearsal_live(tmp_path: Path
     # ── STEP 3: Tool 3 — Pre-cutover Go/No-Go gate (live SQLite vs PG16 parity + SA #11 precheck) ──
     verify_evidence = {
         "db_routing_scope_missing": 0,
-        "registry_missing_by_domain": {d: 0 for d in common.CUTOVER_DOMAIN_ORDER},
+        "registry_check_raw": {
+            "ok": True,
+            "errors": [],
+            "inventory": {
+                "by_domain": {
+                    d: {"effective_missing": 0, "locked_writes": 0}
+                    for d in common.CUTOVER_DOMAIN_ORDER
+                }
+            },
+        },
         "w5_e2e_parity_3day": {
             "trading_days": ["2026-12-28", "2026-12-29", "2026-12-30"],
             "unexplained_diffs": 0,
@@ -1150,3 +1159,11 @@ def test_backfill_rejects_old_or_short_archive(
             r2_archive_dir=tmp_path / "r2",
             apply=True,
         )
+
+@pytest.fixture(autouse=True)
+def _pin_legacy_cutover_saturday_window(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pin wall-clock to 2027-01-09 10:00 TW (planned Sat cutover window) for pre-§8.6 legacy tests."""
+    import datetime as _dt
+    import p5_common as _p5c
+
+    monkeypatch.setattr(_p5c, "utc_now_dt", lambda: _dt.datetime(2027, 1, 9, 2, 0, 0, tzinfo=_dt.timezone.utc))

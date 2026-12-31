@@ -232,51 +232,78 @@ def test_spec85_pg_watermark_ignores_analyze_and_sees_writes() -> None:
         _drop_temp_db(pg_dsn, db_name)
 
 
-def test_sa3_live_pre_unfreeze_requires_both_0004_and_0005() -> None:
-    """SA #3 (12/28): verify_pre_unfreeze_required_migrations requires BOTH 0004 (ledger SHA) and 0005 (ledger or live objects)."""
+def test_sa3_live_pre_unfreeze_requires_both_0004_and_0005(tmp_path: Path) -> None:
+    """SA #3 (12/28) + CR r7 A2 (12/31): verify_pre_unfreeze_required_migrations requires REAL 0004 (file + ledger SHA + autovacuum_vacuum_scale_factor=0.02) and REAL 0005 (live objects + active triggers)."""
+    import hashlib
+    import shutil
+
     pg_dsn = _live_pg_dsn()
     db_name = "sv_test_r6_sa3_pre_unfreeze"
     dsn = _ensure_temp_db(pg_dsn, db_name)
     try:
-        _, files = health_chk.compute_migration_manifest_sha256()
-        sha_by_file = {m["file"]: m["sha256"] for m in files}
+        mig_dir = tmp_path / "pg_migrations"
+        (mig_dir / "sv_compat").mkdir(parents=True)
         f0004 = "sv_compat/0004_retention_autovacuum_tuning.sql"
         f0005 = "sv_compat/0005_p5_cutover_changelog_triggers.sql"
-        sha_0004 = sha_by_file.get(f0004) or ("a" * 64)
+        sql_0004 = (
+            'ALTER TABLE "learning"."predictions" SET (autovacuum_vacuum_scale_factor = 0.02);\n'
+            'ALTER TABLE "learning"."strategy_decision_log" SET (autovacuum_vacuum_scale_factor = 0.02);\n'
+            'ALTER TABLE "market"."canonical_broker_rank_daily" SET (autovacuum_vacuum_scale_factor = 0.02);\n'
+            'ALTER TABLE "market"."stock_theme_features" SET (autovacuum_vacuum_scale_factor = 0.02);\n'
+            'ALTER TABLE "market"."theme_signals" SET (autovacuum_vacuum_scale_factor = 0.02);\n'
+            'ALTER TABLE "ops"."screener_funnel_items" SET (autovacuum_vacuum_scale_factor = 0.02);\n'
+        )
+        (mig_dir / f0004).write_text(sql_0004, encoding="utf-8")
+        shutil.copyfile(common.CHANGELOG_MIGRATION_PATH, mig_dir / f0005)
+        sha_0004 = hashlib.sha256(sql_0004.encode("utf-8")).hexdigest()
 
         with psycopg.connect(dsn, autocommit=True) as conn:
-            conn.execute("CREATE SCHEMA IF NOT EXISTS sv_mirror")
-            conn.execute("CREATE SCHEMA IF NOT EXISTS sv_compat")
-            conn.execute("CREATE SCHEMA IF NOT EXISTS execution")
+            for s in ("sv_mirror", "sv_compat", "learning", "market", "ops", "execution"):
+                conn.execute(f"CREATE SCHEMA IF NOT EXISTS {s}")
+            conn.execute("CREATE TABLE learning.predictions (id BIGINT PRIMARY KEY)")
+            conn.execute("CREATE TABLE learning.strategy_decision_log (id BIGINT PRIMARY KEY)")
+            conn.execute("CREATE TABLE market.canonical_broker_rank_daily (id BIGINT PRIMARY KEY)")
+            conn.execute("CREATE TABLE market.stock_theme_features (id BIGINT PRIMARY KEY)")
+            conn.execute("CREATE TABLE market.theme_signals (id BIGINT PRIMARY KEY)")
+            conn.execute("CREATE TABLE ops.screener_funnel_items (id BIGINT PRIMARY KEY)")
             conn.execute("CREATE TABLE execution.sample_t (id BIGINT PRIMARY KEY, v TEXT)")
             conn.execute("CREATE TABLE sv_mirror.applied_sql_v1 (filename TEXT PRIMARY KEY, sha256 TEXT NOT NULL, status TEXT NOT NULL)")
 
         # Neither 0004 nor 0005 -> FAIL (both missing)
-        res_empty = health_chk.verify_pre_unfreeze_required_migrations(dsn)
+        res_empty = health_chk.verify_pre_unfreeze_required_migrations(dsn, migrations_dir=mig_dir, domains=("execution",))
         assert res_empty["ok"] is False
         assert set(res_empty["missing"]) == {f0004, f0005}
 
-        # Only 0004 in ledger, 0005 absent -> FAIL (0005 missing)
+        # Only 0004 (ledger + real autovacuum), 0005 absent -> FAIL (0005 missing)
         with psycopg.connect(dsn, autocommit=True) as conn:
+            conn.execute(sql_0004)
             conn.execute(
                 "INSERT INTO sv_mirror.applied_sql_v1 VALUES (%s, %s, 'applied')",
                 (f"pg_migrations/{f0004}", sha_0004),
             )
-        res_only_0004 = health_chk.verify_pre_unfreeze_required_migrations(dsn)
+        res_only_0004 = health_chk.verify_pre_unfreeze_required_migrations(dsn, migrations_dir=mig_dir, domains=("execution",))
         assert res_only_0004["ok"] is False
         assert res_only_0004["missing"] == [f0005]
 
         # Install 0005 via real install_cutover_changelog_triggers (no ledger row) -> PASS!
         export_import.install_cutover_changelog_triggers(pg_dsn=dsn, domains=("execution",), allow_formal=True)
-        res_both = health_chk.verify_pre_unfreeze_required_migrations(dsn)
+        res_both = health_chk.verify_pre_unfreeze_required_migrations(dsn, migrations_dir=mig_dir, domains=("execution",))
         assert res_both["ok"] is True, res_both
         assert res_both["changelog_0005_live_objects"] is True
 
         # Remove 0004 from ledger (0005 still live) -> FAIL (0004 missing)
         with psycopg.connect(dsn, autocommit=True) as conn:
             conn.execute("DELETE FROM sv_mirror.applied_sql_v1 WHERE filename = %s", (f"pg_migrations/{f0004}",))
-        res_only_0005 = health_chk.verify_pre_unfreeze_required_migrations(dsn)
+        res_only_0005 = health_chk.verify_pre_unfreeze_required_migrations(dsn, migrations_dir=mig_dir, domains=("execution",))
         assert res_only_0005["ok"] is False
         assert res_only_0005["missing"] == [f0004]
     finally:
         _drop_temp_db(pg_dsn, db_name)
+
+@pytest.fixture(autouse=True)
+def _pin_legacy_cutover_saturday_window(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pin wall-clock to 2027-01-09 10:00 TW (planned Sat cutover window) for pre-§8.6 legacy tests."""
+    import datetime as _dt
+    import p5_common as _p5c
+
+    monkeypatch.setattr(_p5c, "utc_now_dt", lambda: _dt.datetime(2027, 1, 9, 2, 0, 0, tzinfo=_dt.timezone.utc))

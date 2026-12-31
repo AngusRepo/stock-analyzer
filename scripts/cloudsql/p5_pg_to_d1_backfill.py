@@ -2049,7 +2049,7 @@ def _verify_count_and_recent_5_days_unrecorded_diffs(
 ) -> tuple[list[dict[str, Any]], str]:
     """SPEC §8.2 #4 + CR r4 #16:
     Verify exact unrecorded row count + recent 5 trading days canonical content hash.
-    - Indexed dated tables (48 tables): B-tree index range seeks + keyset pagination (0 full scans, 0 OFFSET).
+    - Indexed dated tables (47 tables): B-tree index range seeks + keyset pagination (0 full scans, 0 OFFSET).
     - Unindexed dated tables: ONE single PK-keyset pass (1.0x rows read!) discovering top-5 dates AND rows
       simultaneously, cached per freeze session by redacted digest so resume executes 0 D1 scans!
     """
@@ -2627,7 +2627,7 @@ def run_pg_to_d1_backfill(
 
                     # SPEC §8.2 #4 + CR r3 D3 + CR r4 #16/#17:
                     # - Batch domain-wide D1 row counts upfront.
-                    # - Indexed dated tables (48 tables): B-tree range seeks + keyset pagination (0 full scans).
+                    # - Indexed dated tables (47 tables): B-tree range seeks + keyset pagination (0 full scans).
                     # - Unindexed dated tables: DO NOT scan here for dates + scan again for rows! Instead enforce
                     #   freeze/once-per-freeze guard here and run ONE single PK-keyset pass (1.0x rows read) per table!
                     d1_table_counts: dict[str, int] = {}

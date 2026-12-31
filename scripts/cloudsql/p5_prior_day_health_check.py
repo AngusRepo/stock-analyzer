@@ -68,34 +68,91 @@ PRE_UNFREEZE_REQUIRED_MIGRATIONS: tuple[str, ...] = (
     "sv_compat/0005_p5_cutover_changelog_triggers.sql",
 )
 
+# Card #958 CR r7 A2: Exact 6 tables tuned by sv_compat/0004_retention_autovacuum_tuning.sql.
+RETENTION_AUTOVACUUM_0004_TABLES: tuple[tuple[str, str], ...] = (
+    ("learning", "predictions"),
+    ("learning", "strategy_decision_log"),
+    ("market", "canonical_broker_rank_daily"),
+    ("market", "stock_theme_features"),
+    ("market", "theme_signals"),
+    ("ops", "screener_funnel_items"),
+)
+RETENTION_AUTOVACUUM_0004_SCALE_FACTOR = 0.02
+
+# Card #958 CR r7 A2: Non-trivial body markers that MUST exist in the installed 0005 PG functions
+# (prevents empty stub functions with matching names from passing).
+CHANGELOG_0005_FUNCTION_BODY_MARKERS: dict[str, tuple[str, ...]] = {
+    "p5_reject_truncate": ("p5_cutover_truncate_forbidden", "55000", "tg_table_schema", "tg_table_name"),
+    "p5_install_table_changelog_triggers": (
+        "p5_cutover_changelog_v1",
+        "p5_chg_trg_",
+        "referencing new table",
+        "referencing old table",
+        "p5_reject_truncate",
+    ),
+    "p5_install_cutover_changelog_triggers": ("p5_install_table_changelog_triggers", "pg_class", "pg_namespace"),
+}
+
+
+def _parse_autovacuum_scale_factor(reloptions: Sequence[str] | None) -> float | None:
+    for item in reloptions or ():
+        s = str(item).strip()
+        if s.lower().startswith("autovacuum_vacuum_scale_factor="):
+            try:
+                return float(s.split("=", 1)[1].strip())
+            except ValueError:
+                return None
+    return None
+
 
 def verify_pre_unfreeze_required_migrations(
     pg_dsn: str,
     *,
     migrations_dir: Path | None = None,
+    domains: Sequence[str] = common.CUTOVER_DOMAIN_ORDER,
 ) -> dict[str, Any]:
-    """SA #3 (12/28): Pre-unfreeze gate requiring BOTH 0004 and 0005 to be applied in sv_mirror.applied_sql_v1.
+    """SA #3 (12/28) + CR r7 A2 (12/31): Pre-unfreeze gate requiring REAL PG objects for BOTH 0004 and 0005.
 
-    Unlike the prior-day health check (Phase 3), unfreeze MUST refuse if either migration is missing or mismatched.
+    Verifies:
+      1. Both migration SQL files exist in the checkout (no arbitrary 64-hex SHA accepted when missing).
+      2. 0004: ledger SHA matches AND all 6 tuned tables actually carry `autovacuum_vacuum_scale_factor = 0.02`
+         in `pg_class.reloptions` (catches `baseline`-only ledger rows where ALTER TABLE never ran).
+      3. 0005: `sv_compat.p5_cutover_changelog_v1` exists, ALL 3 installer/guard functions have real non-stub
+         definitions matching expected PL/pgSQL logic, AND every non-excluded table across the 6 cutover schemas
+         has all 4 enabled (`tgenabled <> 'D'`) `p5_chg_trg_%` triggers (`tables_without_triggers == []`).
     Runs inside a strictly read-only PG session.
     """
     if psycopg is None:
         raise RuntimeError("psycopg is required for pre-unfreeze migration verification")
     root = migrations_dir or MIGRATIONS_DIR
     expected_shas: dict[str, str | None] = {}
+    missing_repo_files: list[str] = []
     for rel in PRE_UNFREEZE_REQUIRED_MIGRATIONS:
         p = root / rel
-        expected_shas[rel] = hashlib.sha256(p.read_bytes()).hexdigest() if p.is_file() else None
+        if p.is_file():
+            expected_shas[rel] = hashlib.sha256(p.read_bytes()).hexdigest()
+        else:
+            expected_shas[rel] = None
+            missing_repo_files.append(rel)
 
+    target_domains = [str(d).strip().lower() for d in domains if str(d).strip()]
     ledger_name = ".".join(infra_probe.MIGRATION_LEDGER)
+    autovacuum_missing: list[str] = []
+    tables_without_triggers: list[str] = []
+    checked_domain_table_count = 0
+    bad_0005_functions: list[str] = []
+    changelog_table_exists = False
+
     with psycopg.connect(pg_dsn, options="-c default_transaction_read_only=on") as conn:
         with conn.cursor() as cur:
             cur.execute("SELECT to_regclass(%s) IS NOT NULL", (ledger_name,))
             if not bool(cur.fetchone()[0]):
                 return {
                     "ok": False,
+                    "required": list(PRE_UNFREEZE_REQUIRED_MIGRATIONS),
                     "missing": list(PRE_UNFREEZE_REQUIRED_MIGRATIONS),
                     "mismatched": [],
+                    "missing_repo_files": missing_repo_files,
                     "error": f"migration_ledger_missing:{ledger_name}",
                 }
             cur.execute(
@@ -109,8 +166,10 @@ def verify_pre_unfreeze_required_migrations(
             if "status" not in cols or not sha_col or not name_col:
                 return {
                     "ok": False,
+                    "required": list(PRE_UNFREEZE_REQUIRED_MIGRATIONS),
                     "missing": list(PRE_UNFREEZE_REQUIRED_MIGRATIONS),
                     "mismatched": [],
+                    "missing_repo_files": missing_repo_files,
                     "error": "migration_ledger_schema_incomplete",
                 }
             cur.execute(
@@ -118,49 +177,123 @@ def verify_pre_unfreeze_required_migrations(
                 f"FROM {ledger_name} WHERE COALESCE(status, '') IN ('applied', 'baseline')"
             )
             applied_rows = [(str(n), str(s).lower().removeprefix("sha256:")) for n, s in cur.fetchall()]
-            # 0005 may be installed directly by p5_export_import.install_cutover_changelog_triggers
-            # without a ledger row; verify the actual PG table + trigger function exist in sv_compat.
+
+            # CR r7 A2 (0004): Verify actual reloptions `autovacuum_vacuum_scale_factor = 0.02` on all 6 tables.
+            for schema_name, tbl_name in RETENTION_AUTOVACUUM_0004_TABLES:
+                cur.execute(
+                    """
+                    SELECT c.reloptions
+                      FROM pg_class c
+                      JOIN pg_namespace n ON n.oid = c.relnamespace
+                     WHERE n.nspname = %s AND c.relname = %s AND c.relkind IN ('r', 'p')
+                    """,
+                    (schema_name, tbl_name),
+                )
+                row = cur.fetchone()
+                if row is None:
+                    autovacuum_missing.append(f"{schema_name}.{tbl_name}:table_missing")
+                else:
+                    scale = _parse_autovacuum_scale_factor(row[0])
+                    if scale is None or abs(scale - RETENTION_AUTOVACUUM_0004_SCALE_FACTOR) > 1e-9:
+                        autovacuum_missing.append(f"{schema_name}.{tbl_name}:scale_factor={scale!r}")
+
+            # CR r7 A2 (0005): Verify changelog table, real function definitions, and active 4-trigger coverage.
+            cur.execute("SELECT to_regclass('sv_compat.p5_cutover_changelog_v1') IS NOT NULL")
+            changelog_table_exists = bool(cur.fetchone()[0])
+
+            for fn_name, markers in CHANGELOG_0005_FUNCTION_BODY_MARKERS.items():
+                cur.execute(
+                    """
+                    SELECT pg_get_functiondef(p.oid)
+                      FROM pg_proc p
+                      JOIN pg_namespace n ON n.oid = p.pronamespace
+                     WHERE n.nspname = 'sv_compat' AND p.proname = %s
+                     ORDER BY p.oid LIMIT 1
+                    """,
+                    (fn_name,),
+                )
+                fn_row = cur.fetchone()
+                if fn_row is None or not fn_row[0]:
+                    bad_0005_functions.append(f"{fn_name}:missing")
+                    continue
+                fn_def_norm = " ".join(str(fn_row[0]).lower().split())
+                missing_markers = [m for m in markers if m not in fn_def_norm]
+                if missing_markers:
+                    bad_0005_functions.append(f"{fn_name}:body_mismatch:{','.join(missing_markers)}")
+
+            # Exact same query as p5_infra_prereqs_probe.py:274 (`tables_without_triggers`),
+            # requiring 4 enabled (`tgenabled <> 'D'`) `p5_chg_trg_%` triggers on every non-excluded table.
             cur.execute(
                 """
-                SELECT to_regclass('sv_compat.p5_cutover_changelog_v1') IS NOT NULL
-                   AND EXISTS (
-                     SELECT 1
-                       FROM pg_proc p
-                       JOIN pg_namespace n ON n.oid = p.pronamespace
-                      WHERE n.nspname = 'sv_compat'
-                        AND p.proname = 'p5_install_cutover_changelog_triggers'
-                   )
-                   AND EXISTS (
-                     SELECT 1
-                       FROM pg_proc p
-                       JOIN pg_namespace n ON n.oid = p.pronamespace
-                      WHERE n.nspname = 'sv_compat'
-                        AND p.proname = 'p5_reject_truncate'
-                   )
-                """
+                SELECT n.nspname, c.relname, COUNT(t.oid) AS active_trgs
+                  FROM pg_class c
+                  JOIN pg_namespace n ON n.oid = c.relnamespace
+                  LEFT JOIN pg_trigger t
+                    ON t.tgrelid = c.oid
+                   AND NOT t.tgisinternal
+                   AND t.tgname LIKE 'p5_chg_trg_%%'
+                   AND t.tgenabled <> 'D'
+                 WHERE c.relkind IN ('r', 'p') AND NOT c.relispartition AND n.nspname = ANY(%s)
+                 GROUP BY 1, 2
+                 ORDER BY 1, 2
+                """,
+                (target_domains,),
             )
-            changelog_0005_installed = bool(cur.fetchone()[0])
+            for dom, tbl, active_trgs in cur.fetchall():
+                if common.is_excluded_backfill_table(str(tbl)):
+                    continue
+                checked_domain_table_count += 1
+                if int(active_trgs or 0) < 4:
+                    tables_without_triggers.append(f"{dom}.{tbl}")
+
+    changelog_0005_live_ok = (
+        changelog_table_exists
+        and not bad_0005_functions
+        and checked_domain_table_count > 0
+        and not tables_without_triggers
+    )
 
     missing: list[str] = []
     mismatched: list[str] = []
     for rel, exp_sha in expected_shas.items():
+        if exp_sha is None:
+            # CR r7 A2: Never accept arbitrary 64-hex SHA when migration SQL file is absent from repo.
+            missing.append(rel)
+            continue
         base = Path(rel).name
         matches = [s for n, s in applied_rows if n == rel or n.endswith("/" + rel) or Path(n).name == base]
         if matches:
-            if exp_sha is not None and exp_sha not in matches:
+            if exp_sha not in matches:
                 mismatched.append(rel)
-            elif exp_sha is None and not any(len(s) == 64 for s in matches):
-                mismatched.append(rel)
-        elif rel == "sv_compat/0005_p5_cutover_changelog_triggers.sql" and changelog_0005_installed:
+        elif rel == "sv_compat/0005_p5_cutover_changelog_triggers.sql" and changelog_0005_live_ok:
             continue
         else:
             missing.append(rel)
+
+    if autovacuum_missing and "sv_compat/0004_retention_autovacuum_tuning.sql" not in mismatched:
+        mismatched.append("sv_compat/0004_retention_autovacuum_tuning.sql")
+    if not changelog_0005_live_ok and "sv_compat/0005_p5_cutover_changelog_triggers.sql" not in missing and "sv_compat/0005_p5_cutover_changelog_triggers.sql" not in mismatched:
+        mismatched.append("sv_compat/0005_p5_cutover_changelog_triggers.sql")
+
+    ok = (
+        not missing
+        and not mismatched
+        and not missing_repo_files
+        and not autovacuum_missing
+        and changelog_0005_live_ok
+    )
     return {
-        "ok": not missing and not mismatched,
+        "ok": ok,
         "required": list(PRE_UNFREEZE_REQUIRED_MIGRATIONS),
         "missing": missing,
         "mismatched": mismatched,
-        "changelog_0005_live_objects": changelog_0005_installed,
+        "missing_repo_files": missing_repo_files,
+        "autovacuum_tuning_missing": autovacuum_missing,
+        "changelog_0005_live_objects": changelog_0005_live_ok,
+        "changelog_0005_table_exists": changelog_table_exists,
+        "changelog_0005_bad_functions": bad_0005_functions,
+        "checked_domain_table_count": checked_domain_table_count,
+        "tables_without_triggers": tables_without_triggers,
     }
 REQUIRED_HEALTH_CHECKS: tuple[str, ...] = (
     "pg_server_settings",

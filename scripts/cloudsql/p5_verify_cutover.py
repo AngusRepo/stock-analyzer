@@ -476,21 +476,152 @@ def check_live_table_parity(
     }
 
 
+def _extract_stmt_key_and_sha(rec: Mapping[str, Any]) -> tuple[str | None, str | None]:
+    key = rec.get("statement_key") or rec.get("statement_id") or rec.get("id")
+    sha = rec.get("sql_sha256") or rec.get("sql_sha") or rec.get("d1_sha256") or rec.get("sha256")
+    clean_key = str(key).strip() if key is not None and str(key).strip() else None
+    clean_sha = str(sha).strip().lower().removeprefix("sha256:") if sha is not None and str(sha).strip() else None
+    if clean_sha and not re.fullmatch(r"[0-9a-f]{64}", clean_sha):
+        clean_sha = None
+    return clean_key, clean_sha
+
+
+def _index_unreachable_proof(proof: Mapping[str, Any] | None) -> dict[tuple[str, str], Mapping[str, Any]]:
+    """Index Card #1060 unreachable-statement proofs by exact `(statement_key, 64-hex sql_sha256)`."""
+    if not isinstance(proof, Mapping):
+        return {}
+    items = proof.get("statements") if isinstance(proof.get("statements"), list) else proof.get("proofs")
+    if not isinstance(items, list):
+        return {}
+    out: dict[tuple[str, str], Mapping[str, Any]] = {}
+    for item in items:
+        if not isinstance(item, Mapping):
+            continue
+        k, s = _extract_stmt_key_and_sha(item)
+        if k and s:
+            out[(k, s)] = item
+    return out
+
+
+def evaluate_registry_check_raw(
+    raw_check: Mapping[str, Any] | None,
+    target_domains: Sequence[str],
+    *,
+    unreachable_proof: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """CR r7 A3: Evaluate raw `build_pg_sql_registry.py --check` JSON directly (NO hand-filled overrides).
+
+    Requires:
+      - `ok is True` and `errors == []`
+      - `inventory.by_domain.<domain>` present for every target domain with integer `effective_missing` & `locked_writes`
+      - Optional Card #1060 proof file may deduct ONLY statements whose BOTH `statement_key`/`id` AND 64-hex `sql_sha` match
+      - Every target domain has `effective_missing_after_proof == 0` and `locked_writes == 0`.
+    """
+    if not isinstance(raw_check, Mapping):
+        return {
+            "ok": False,
+            "reason": "missing_raw_registry_check_json",
+            "failing_domains": {"*": "missing_raw_registry_check_json"},
+            "per_domain": {},
+        }
+    top_ok = raw_check.get("ok") is True
+    errors_val = raw_check.get("errors")
+    errors_empty = isinstance(errors_val, list) and len(errors_val) == 0
+    inv = raw_check.get("inventory")
+    by_dom = inv.get("by_domain") if isinstance(inv, Mapping) else None
+    if not isinstance(by_dom, Mapping):
+        return {
+            "ok": False,
+            "reason": "missing_inventory_by_domain",
+            "top_ok": top_ok,
+            "errors_count": len(errors_val) if isinstance(errors_val, list) else None,
+            "failing_domains": {"*": "missing_inventory_by_domain"},
+            "per_domain": {},
+        }
+
+    proof_index = _index_unreachable_proof(unreachable_proof)
+    failing: dict[str, Any] = {}
+    per_domain: dict[str, Any] = {}
+    for d in target_domains:
+        bucket = by_dom.get(d)
+        if not isinstance(bucket, Mapping):
+            failing[d] = "domain_bucket_missing"
+            continue
+        eff_missing = bucket.get("effective_missing")
+        locked_writes = bucket.get("locked_writes")
+        if type(eff_missing) is not int or eff_missing < 0:
+            failing[d] = {"effective_missing": eff_missing, "reason": "missing_or_invalid_effective_missing"}
+            continue
+        if type(locked_writes) is not int or locked_writes < 0:
+            failing[d] = {"locked_writes": locked_writes, "reason": "missing_or_invalid_locked_writes"}
+            continue
+
+        deducted = 0
+        if eff_missing > 0 and proof_index:
+            seen_deducted: set[tuple[str, str]] = set()
+            stmts = [
+                *(bucket.get("missing_statements") or ()),
+                *(bucket.get("shared_missing_statements") or ()),
+            ]
+            for st in stmts:
+                if not isinstance(st, Mapping):
+                    continue
+                k, s = _extract_stmt_key_and_sha(st)
+                if k and s and (k, s) in proof_index and (k, s) not in seen_deducted:
+                    proof_entry = proof_index[(k, s)]
+                    p_dom = proof_entry.get("domain")
+                    if p_dom is None or str(p_dom).strip().lower() == d:
+                        seen_deducted.add((k, s))
+            deducted = min(eff_missing, len(seen_deducted))
+
+        net_missing = eff_missing - deducted
+        per_domain[d] = {
+            "effective_missing": eff_missing,
+            "proof_deducted": deducted,
+            "effective_missing_after_proof": net_missing,
+            "locked_writes": locked_writes,
+        }
+        if net_missing != 0 or locked_writes != 0:
+            failing[d] = per_domain[d]
+
+    ok = top_ok and errors_empty and len(failing) == 0
+    reason = "ok"
+    if not top_ok:
+        reason = "registry_check_ok_not_true"
+    elif not errors_empty:
+        reason = f"registry_check_errors_nonempty:{len(errors_val) if isinstance(errors_val, list) else 'invalid'}"
+    elif failing:
+        reason = "domain_effective_missing_or_locked_writes_nonzero"
+    return {
+        "ok": ok,
+        "reason": reason,
+        "top_ok": top_ok,
+        "errors_count": len(errors_val) if isinstance(errors_val, list) else None,
+        "failing_domains": failing,
+        "per_domain": per_domain,
+    }
+
+
 def evaluate_paper_cutover_readiness(
     *,
-    registry_missing_by_domain: Mapping[str, Any],
+    registry_raw: Mapping[str, Any] | None = None,
     w5_receipt: Mapping[str, Any],
+    unreachable_proof: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """SA supplement (12/29): Shared paper cutover gate (single standard shared with PR #919 / Card #965).
+    """SA supplement (12/29) + CR r7 A3 (12/31): Shared paper cutover gate (single standard shared with PR #919 / Card #965).
 
-    Paper cutover readiness depends ONLY on:
-      1. `registry_missing_by_domain["paper"] == 0` (zero SQL statements lacking PG equivalents), AND
+    Consumes the EXACT raw `build_pg_sql_registry.py --check` JSON (NEVER hand-filled `registry_missing_by_domain`):
+      1. `ok is True`, `errors == []`, `inventory.by_domain.paper.effective_missing == 0` (after optional verified
+         `(id, sql_sha)` proof deduction) AND `inventory.by_domain.paper.locked_writes == 0`, AND
       2. `w5_receipt` `cutover_verdict == "GO"`, `domain_verdicts["paper"] == "GO"`, and
          `unexplained_diffs_by_domain["paper"] == 0`.
-    Pending SQL rewrite counts are explicitly NOT gated here.
     """
-    paper_missing = registry_missing_by_domain.get("paper")
-    missing_zero = _is_int_zero(paper_missing)
+    reg_eval = evaluate_registry_check_raw(
+        registry_raw,
+        ["paper"],
+        unreachable_proof=unreachable_proof,
+    )
+    paper_reg = reg_eval.get("per_domain", {}).get("paper") or {}
     w5_verdict = w5_receipt.get("cutover_verdict")
     dom_verdicts = w5_receipt.get("domain_verdicts") if isinstance(w5_receipt.get("domain_verdicts"), Mapping) else {}
     paper_dom_verdict = dom_verdicts.get("paper")
@@ -502,8 +633,8 @@ def evaluate_paper_cutover_readiness(
     paper_diffs = dom_diffs.get("paper")
     w5_ok = w5_verdict == "GO" and paper_dom_verdict == "GO" and _is_int_zero(paper_diffs)
     reasons: list[str] = []
-    if not missing_zero:
-        reasons.append(f"paper_missing_pg_sql:{paper_missing!r}")
+    if not reg_eval["ok"]:
+        reasons.append(f"paper_registry_not_ready:{reg_eval.get('reason')}:{reg_eval.get('failing_domains')}")
     if not w5_ok:
         reasons.append(
             f"paper_w5_not_go:verdict={w5_verdict!r}:paper_verdict={paper_dom_verdict!r}:paper_diffs={paper_diffs!r}"
@@ -512,10 +643,42 @@ def evaluate_paper_cutover_readiness(
         "domain": "paper",
         "ready": not reasons,
         "verdict": "GO" if not reasons else "NO_GO",
-        "missing_pg_sql": paper_missing,
+        "effective_missing": paper_reg.get("effective_missing_after_proof"),
+        "locked_writes": paper_reg.get("locked_writes"),
+        "registry_ok": reg_eval["ok"],
         "w5_paper_go": w5_ok,
         "reasons": reasons,
     }
+
+
+def validate_jan09_cutover_prereqs(prereqs: Mapping[str, Any] | None) -> dict[str, Any]:
+    """SPEC §8.6 v3 #6: Validate the 3 mandatory 1/8 20:00 pre-1/9 cutover prerequisites."""
+    if not isinstance(prereqs, Mapping):
+        return {
+            "ok": False,
+            "missing": ["monthly_training_archived", "release_0108_readback", "mid_cutover_abort_drill"],
+        }
+    missing: list[str] = []
+    mt = prereqs.get("monthly_training_archived")
+    mt_ok = (mt is True) or (isinstance(mt, Mapping) and mt.get("ok") is True and mt.get("bundle_readback_ok", True) is True)
+    if not mt_ok:
+        missing.append("monthly_training_archived")
+
+    rel = prereqs.get("release_0108_readback")
+    rel_ok = (rel is True) or (isinstance(rel, Mapping) and rel.get("ok") is True)
+    if not rel_ok:
+        missing.append("release_0108_readback")
+
+    drill = prereqs.get("mid_cutover_abort_drill")
+    drill_ok = (drill is True) or (
+        isinstance(drill, Mapping)
+        and drill.get("ok") is True
+        and bool(drill.get("receipt_sha256") or drill.get("receipt_path") or drill.get("recorded"))
+    )
+    if not drill_ok:
+        missing.append("mid_cutover_abort_drill")
+
+    return {"ok": len(missing) == 0, "missing": missing}
 
 
 def evaluate_cutover_gates(
@@ -683,18 +846,19 @@ def evaluate_cutover_gates(
             },
         )
 
-    # Gate 3: Per-domain SQL registry missing == 0 (SPEC §8.2 #7)
+    # Gate 3 (SPEC §8.2 #7 + CR r7 A3): Raw `build_pg_sql_registry.py --check` JSON gate!
+    # NEVER accepts hand-filled `registry_missing_by_domain`. Requires `ok is True`, `errors == []`,
+    # and per-domain `effective_missing == 0` (after optional verified `(id, sql_sha)` proof deduction)
+    # AND `locked_writes == 0`. Calls `evaluate_paper_cutover_readiness` directly for paper.
     reg_rec = evidence.get("registry_receipt")
+    unreachable_proof = evidence.get("registry_unreachable_proof")
     if isinstance(reg_rec, Mapping):
-        reg_map = reg_rec.get("registry_missing_by_domain")
-        bad_reg: dict[str, Any] = {}
-        if isinstance(reg_map, Mapping):
-            for d in target_domains:
-                v = reg_map.get(d)
-                if not _is_int_zero(v):
-                    bad_reg[d] = v
-        else:
-            bad_reg["*"] = "missing_map"
+        raw_reg_payload = raw_payloads.get("registry_receipt") if raw_mode else (raw_payloads.get("registry_receipt") or reg_rec)
+        reg_eval = evaluate_registry_check_raw(
+            raw_reg_payload if isinstance(raw_reg_payload, Mapping) else None,
+            target_domains,
+            unreachable_proof=unreachable_proof if isinstance(unreachable_proof, Mapping) else None,
+        )
         reg_changed_files: list[str] = []
         reg_problems = (
             validate_external_receipt_envelope(
@@ -710,14 +874,24 @@ def evaluate_cutover_gates(
             if raw_mode
             else ([] if reg_rec.get("schema_version") == REGISTRY_AUDIT_SCHEMA_VERSION else ["schema_version"])
         )
-        ok = not reg_problems and len(bad_reg) == 0
+        paper_readiness: dict[str, Any] | None = None
+        if "paper" in target_domains and isinstance(evidence.get("w5_e2e_parity_3day"), Mapping):
+            paper_readiness = evaluate_paper_cutover_readiness(
+                registry_raw=raw_reg_payload if isinstance(raw_reg_payload, Mapping) else None,
+                w5_receipt=evidence["w5_e2e_parity_3day"],
+                unreachable_proof=unreachable_proof if isinstance(unreachable_proof, Mapping) else None,
+            )
+        ok = not reg_problems and reg_eval["ok"] and (paper_readiness is None or paper_readiness["registry_ok"] is True)
         _record(
             "registry_missing",
             ok,
             {
                 "source": "raw_registry_receipt",
-                "failing_domains": bad_reg,
+                "reason": reg_eval.get("reason"),
+                "per_domain": reg_eval.get("per_domain"),
+                "failing_domains": reg_eval.get("failing_domains"),
                 "checked_domains": target_domains,
+                "paper_cutover_readiness": paper_readiness,
                 "provenance_problems": reg_problems,
                 "changed_relevant_files": reg_changed_files,
             },
@@ -725,19 +899,38 @@ def evaluate_cutover_gates(
     elif raw_mode:
         _record("registry_missing", False, {"reason": "missing_raw_registry_receipt"})
     else:
-        reg_ev = evidence.get("registry_missing_by_domain")
-        if not isinstance(reg_ev, Mapping):
-            _record("registry_missing", False, {"reason": "missing_registry_evidence"})
-        else:
-            bad_reg = {}
-            for d in target_domains:
-                v = reg_ev.get(d)
-                if not _is_int_zero(v):
-                    bad_reg[d] = v
+        raw_reg = evidence.get("registry_check_raw")
+        if not isinstance(raw_reg, Mapping):
             _record(
                 "registry_missing",
-                len(bad_reg) == 0,
-                {"source": "evidence_json", "failing_domains": bad_reg, "checked_domains": target_domains},
+                False,
+                {"reason": "missing_raw_registry_check_json_hand_filled_refused"},
+            )
+        else:
+            reg_eval = evaluate_registry_check_raw(
+                raw_reg,
+                target_domains,
+                unreachable_proof=unreachable_proof if isinstance(unreachable_proof, Mapping) else None,
+            )
+            paper_readiness = None
+            if "paper" in target_domains and isinstance(evidence.get("w5_e2e_parity_3day"), Mapping):
+                paper_readiness = evaluate_paper_cutover_readiness(
+                    registry_raw=raw_reg,
+                    w5_receipt=evidence["w5_e2e_parity_3day"],
+                    unreachable_proof=unreachable_proof if isinstance(unreachable_proof, Mapping) else None,
+                )
+            ok = reg_eval["ok"] and (paper_readiness is None or paper_readiness["registry_ok"] is True)
+            _record(
+                "registry_missing",
+                ok,
+                {
+                    "source": "registry_check_raw",
+                    "reason": reg_eval.get("reason"),
+                    "per_domain": reg_eval.get("per_domain"),
+                    "failing_domains": reg_eval.get("failing_domains"),
+                    "checked_domains": target_domains,
+                    "paper_cutover_readiness": paper_readiness,
+                },
             )
 
     # Gate 4: 3-day W5 E2E parity receipt clean (unexplained_diffs == 0, >= 3 recent trading days; SPEC §8.2 #7)
@@ -1069,6 +1262,16 @@ def evaluate_cutover_gates(
                     infra_missing.append(req_flag)
         else:
             infra_missing.append("missing_infra_prereqs_receipt")
+        # SPEC §8.6 v3 #6: When jan09_prereqs is supplied in evidence or infra_prereqs_receipt, validate all 3 items.
+        jan09_prereqs_obj = evidence.get("jan09_prereqs") or (
+            infra_pre.get("jan09_prereqs") if isinstance(infra_pre, Mapping) else None
+        )
+        jan09_check: dict[str, Any] | None = None
+        if jan09_prereqs_obj is not None:
+            jan09_check = validate_jan09_cutover_prereqs(jan09_prereqs_obj)
+            if not jan09_check["ok"]:
+                for m in jan09_check["missing"]:
+                    infra_missing.append(f"jan09_prereq:{m}")
         gate8_ok = pre_ok and not infra_missing and registry_valid
         _record(
             "db_routing_strict_precheck",
@@ -1082,6 +1285,7 @@ def evaluate_cutover_gates(
                 "changed_relevant_files": sorted(set(pre_changed_files) | set(infra_changed_files)),
                 "infra_provenance_problems": infra_provenance,
                 "infra_prereq_failures": infra_missing,
+                "jan09_prereqs_check": jan09_check,
                 "kv_runtime_registry_valid": registry_valid,
             },
         )

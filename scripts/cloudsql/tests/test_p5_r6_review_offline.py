@@ -83,6 +83,7 @@ def _unfreeze(tmp_path: Path, receipt: dict[str, Any], qctrl: Any, alert_fn: Any
         resume_fn=lambda j: states.__setitem__(j, "ENABLED"),
         queue_delivery_controller=qctrl,
         alert_fn=alert_fn,
+        verify_cutover_migrations_fn=kw.pop("verify_cutover_migrations_fn", lambda: {"ok": True, "missing": [], "mismatched": []}),
         sleeper=lambda s: clock.__setitem__(0, clock[0] + s),
         clock=lambda: clock[0],
         now_utc=NOW,
@@ -253,10 +254,10 @@ def test_sa2_r4_receipt_requires_per_day_table_integer_counts_and_rejects_read_f
         p.write_text(json.dumps(doc), encoding="utf-8")
         return switch_mod.check_r4_d1_receipt(p, hashlib.sha256(p.read_bytes()).hexdigest(), window)
 
-    # 1. Valid per-day objects pass (both qualified `dom.tbl` and nested `{dom: {tbl: int}}`)
-    assert _check({"days": {d: {"status": "ok", "tables": _valid_tables()} for d in expected_days}})
-    nested = {dom: {tbl: 0 for tbl in tbls} for dom, tbls in req.items()}
-    assert _check({"days": {d: {"status": "ok", "tables": nested} for d in expected_days}})
+    # 1. Valid per-day objects pass (both qualified `dom.tbl` and nested `{dom: {tbl: int}}`; CR r7 A4/B5: data_source='d1' & paper_daily_snapshots > 0)
+    assert _check({"data_source": "d1", "days": {d: {"status": "ok", "tables": _valid_tables()} for d in expected_days}})
+    nested = {dom: {tbl: (1 if (dom, tbl) == ("paper", "paper_daily_snapshots") else 0) for tbl in tbls} for dom, tbls in req.items()}
+    assert _check({"data_source": "d1", "days": {d: {"status": "ok", "tables": nested} for d in expected_days}})
 
     # 2. Date-only list MUST fail ("只出現日期不算")
     with pytest.raises(switch_mod.CutoverGateNotGoError, match="missing_days"):
@@ -417,14 +418,24 @@ def test_sa_1229_paper_cutover_readiness_checks_missing_pg_zero_and_w5_only() ->
         "unexplained_diffs_by_domain": {"paper": 0},
         "pending_rewrites": 451,  # Explicitly must NOT block!
     }
-    ok = vc.evaluate_paper_cutover_readiness(registry_missing_by_domain={"paper": 0}, w5_receipt=w5_go)
+    reg_ok = {"ok": True, "errors": [], "inventory": {"by_domain": {"paper": {"effective_missing": 0, "locked_writes": 0}}}}
+    reg_bad = {"ok": True, "errors": [], "inventory": {"by_domain": {"paper": {"effective_missing": 1, "locked_writes": 0}}}}
+    ok = vc.evaluate_paper_cutover_readiness(registry_raw=reg_ok, w5_receipt=w5_go)
     assert ok["ready"] is True and ok["verdict"] == "GO"
 
-    bad_missing = vc.evaluate_paper_cutover_readiness(registry_missing_by_domain={"paper": 1}, w5_receipt=w5_go)
+    bad_missing = vc.evaluate_paper_cutover_readiness(registry_raw=reg_bad, w5_receipt=w5_go)
     assert bad_missing["ready"] is False and bad_missing["verdict"] == "NO_GO"
 
     bad_w5 = vc.evaluate_paper_cutover_readiness(
-        registry_missing_by_domain={"paper": 0},
+        registry_raw=reg_ok,
         w5_receipt={**w5_go, "domain_verdicts": {"paper": "NO_GO"}},
     )
     assert bad_w5["ready"] is False and bad_w5["verdict"] == "NO_GO"
+
+@pytest.fixture(autouse=True)
+def _pin_legacy_cutover_saturday_window(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pin wall-clock to 2027-01-09 10:00 TW (planned Sat cutover window) for pre-§8.6 legacy tests."""
+    import datetime as _dt
+    import p5_common as _p5c
+
+    monkeypatch.setattr(_p5c, "utc_now_dt", lambda: _dt.datetime(2027, 1, 9, 2, 0, 0, tzinfo=_dt.timezone.utc))

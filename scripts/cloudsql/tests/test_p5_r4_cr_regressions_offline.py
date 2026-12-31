@@ -214,6 +214,7 @@ def test_four_d1_cleanup_jobs_stay_paused_after_cutover(tmp_path: Path, kv: dict
         kv_get=None if kv is None else kv.get, kv_put=None if kv is None else kv.__setitem__,
         resume_fn=lambda j: states.__setitem__(j, "ENABLED"), list_scheduler_states_fn=lambda: dict(states),
         queue_delivery_controller=r4._FakeQCtrl(),
+        verify_cutover_migrations_fn=lambda: {"ok": True, "missing": [], "mismatched": []},
         sleeper=lambda _s: None, now_utc=common.parse_utc_iso("2027-01-10T04:00:00Z"), out_path=tmp_path / "u.json",
     )
     assert rec["status"] == "UNFROZEN_OK"
@@ -318,7 +319,7 @@ def test_rollback_hands_its_freeze_check_to_the_switch(tmp_path: Path, monkeypat
     with pytest.raises(Stop):
         rollback_mod.run_rollback_to_d1(
             domains=("core",), t0_utc="2027-01-09T02:00:00Z", target="prod", apply=True, go=True,
-            pg_dsn="host=127.0.0.1 dbname=sv_test_dummy", d1_backend=backfill.SqliteD1BatchWriter(tmp_path),
+            pg_dsn="host=127.0.0.1 dbname=sv_test_dummy", pg_readable_check_fn=lambda: True, d1_backend=backfill.SqliteD1BatchWriter(tmp_path),
             kv_get=kv.get, kv_put=kv.__setitem__, list_scheduler_states_fn=lambda: dict(states),
             pause_fn=lambda j: states.__setitem__(j, "PAUSED"), writer_probes=probes,
             queue_delivery_controller=r4._FakeQCtrl(), write_activity_probe_fn=lambda: "wm:0", quiet_write_window_sec=0.0,
@@ -333,6 +334,7 @@ def test_a_withheld_job_found_running_fails_the_restore() -> None:
             freeze_receipt={"schema_version": fz.SCHEMA_VERSION, "status": "FROZEN_OK",
                             "original_job_states": {"weekly-cleanup": "ENABLED"}, "paused_write_schedulers": ["weekly-cleanup"]},
             target="prod", apply=True, go=True, resume_fn=lambda _j: None,
+            verify_cutover_migrations_fn=lambda: {"ok": True, "missing": [], "mismatched": []},
             list_scheduler_states_fn=lambda: {"weekly-cleanup": "ENABLED"}, sleeper=lambda _s: None,
         )
 
@@ -357,3 +359,11 @@ def test_prod_cutover_command_refuses_without_a_frozen_receipt(
     # A valid receipt gets as far as the endpoints, and an unset URL stops it there.
     assert switch_mod.main([*argv, "--freeze-receipt", str(frz)]) == 2
     assert "SWITCH_INCOMPLETE" in capsys.readouterr().err and kv == {**before, common.ROUTING_STRICT_KEY: "true"}
+
+@pytest.fixture(autouse=True)
+def _pin_legacy_cutover_saturday_window(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pin wall-clock to 2027-01-09 10:00 TW (planned Sat cutover window) for pre-§8.6 legacy tests."""
+    import datetime as _dt
+    import p5_common as _p5c
+
+    monkeypatch.setattr(_p5c, "utc_now_dt", lambda: _dt.datetime(2027, 1, 9, 2, 0, 0, tzinfo=_dt.timezone.utc))

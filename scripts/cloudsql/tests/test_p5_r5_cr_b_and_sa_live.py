@@ -360,3 +360,11 @@ def test_g1_live_24h_advisory_audit_classifies_post_rollback_updates_and_unchang
         c3.execute("DELETE FROM stocks WHERE id IN (880001, 880002)")
         c3.commit()
         c3.close()
+
+@pytest.fixture(autouse=True)
+def _pin_legacy_cutover_saturday_window(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pin wall-clock to 2027-01-09 10:00 TW (planned Sat cutover window) for pre-§8.6 legacy tests."""
+    import datetime as _dt
+    import p5_common as _p5c
+
+    monkeypatch.setattr(_p5c, "utc_now_dt", lambda: _dt.datetime(2027, 1, 9, 2, 0, 0, tzinfo=_dt.timezone.utc))

@@ -340,3 +340,11 @@ def test_sa5_trigger_overhead_benchmark_enforces_ms_and_batch_sec_budgets(import
     # Only assert fail if measured overhead > 0.000001 ms (which is always true on real trigger execution)
     if any(tight["operations"][op]["overhead_per_stmt_ms"] > 0.000001 for op in tight["operations"]):
         assert tight["ok"] is False
+
+@pytest.fixture(autouse=True)
+def _pin_legacy_cutover_saturday_window(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pin wall-clock to 2027-01-09 10:00 TW (planned Sat cutover window) for pre-§8.6 legacy tests."""
+    import datetime as _dt
+    import p5_common as _p5c
+
+    monkeypatch.setattr(_p5c, "utc_now_dt", lambda: _dt.datetime(2027, 1, 9, 2, 0, 0, tzinfo=_dt.timezone.utc))

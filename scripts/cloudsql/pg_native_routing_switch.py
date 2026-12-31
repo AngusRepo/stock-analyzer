@@ -287,66 +287,34 @@ def assert_verify_receipt_is_go(
 
 _ISO_DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
-
-def _extract_r4_covered_dates(doc: Any) -> set[str]:
-    """Extract YYYY-MM-DD trading dates recorded in an R4 D1 receipt JSON object."""
-    found: set[str] = set()
-
-    def _visit(node: Any) -> None:
-        if isinstance(node, str):
-            s = node.strip()
-            if _ISO_DAY_RE.fullmatch(s):
-                found.add(s)
-            elif len(s) >= 10 and _ISO_DAY_RE.fullmatch(s[:10]):
-                found.add(s[:10])
-        elif isinstance(node, list):
-            for item in node:
-                if isinstance(item, str):
-                    _visit(item)
-                elif isinstance(item, Mapping):
-                    for key in ("trading_date", "trade_date", "date", "day", "business_date"):
-                        if key in item:
-                            _visit(item[key])
-        elif isinstance(node, Mapping):
-            for k, v in node.items():
-                ks = str(k).strip()
-                if _ISO_DAY_RE.fullmatch(ks) and v is not None:
-                    found.add(ks)
-                elif ks in (
-                    "days",
-                    "dates",
-                    "trading_days",
-                    "daily_receipts",
-                    "daily_records",
-                    "records",
-                    "sessions",
-                    "entries",
-                    "by_date",
-                    "per_day",
-                ):
-                    _visit(v)
-
-    _visit(doc)
-    return found
-
-
 _R4_FAILED_STATUSES = frozenset({"not_received", "failed", "error", "unreadable", "missing", "incomplete"})
+_R4_OK_COLLECTION_STATUSES = frozenset({"ok", "complete", "completed", "received"})
+# Card #958 CR r7 B5: Required table that MUST have > 0 rows on every trading day.
+_R4_POSITIVE_COUNT_TABLES: frozenset[tuple[str, str]] = frozenset({("paper", "paper_daily_snapshots")})
 
 
-def _extract_r4_day_objects(doc: Mapping[str, Any]) -> dict[str, Mapping[str, Any]]:
-    """SA #2 (12/28): Extract per-trading-day objects from an R4 receipt.
+def _extract_r4_day_objects(doc: Mapping[str, Any]) -> tuple[dict[str, Mapping[str, Any]], list[str]]:
+    """SA #2 (12/28) + CR r7 A4 (12/31): Extract per-trading-day objects and detect duplicate dates.
 
     Date-only arrays (e.g. `{"trading_days": ["2026-12-24"]}`) are explicitly NOT accepted;
-    each trading day must be represented by a JSON object listing required tables and integer counts.
+    duplicate dates (where a later entry could mask an earlier `failed` entry) are recorded and refused!
     """
     out: dict[str, Mapping[str, Any]] = {}
+    duplicates: list[str] = []
+
+    def _add(day: str, entry: Mapping[str, Any]) -> None:
+        if day in out:
+            duplicates.append(day)
+        else:
+            out[day] = entry
+
     for key in ("days", "daily_receipts", "daily_records", "by_date", "per_day", "records", "sessions", "entries"):
         val = doc.get(key)
         if isinstance(val, Mapping):
             for k, entry in val.items():
                 ks = str(k).strip()
                 if _ISO_DAY_RE.fullmatch(ks) and isinstance(entry, Mapping):
-                    out[ks] = entry
+                    _add(ks, entry)
         elif isinstance(val, list):
             for item in val:
                 if not isinstance(item, Mapping):
@@ -354,19 +322,21 @@ def _extract_r4_day_objects(doc: Mapping[str, Any]) -> dict[str, Mapping[str, An
                 for dkey in ("trading_date", "trade_date", "date", "day", "business_date"):
                     dv = item.get(dkey)
                     if isinstance(dv, str) and _ISO_DAY_RE.fullmatch(dv.strip()):
-                        out[dv.strip()] = item
+                        _add(dv.strip(), item)
                         break
     for k, v in doc.items():
         ks = str(k).strip()
         if _ISO_DAY_RE.fullmatch(ks) and isinstance(v, Mapping):
-            out[ks] = v
-    return out
+            _add(ks, v)
+    return out, duplicates
 
 
 def _validate_r4_day_entry(
     day: str,
     entry: Mapping[str, Any],
     required_by_domain: Mapping[str, Sequence[str]],
+    *,
+    top_data_source: str = "",
 ) -> list[str]:
     """Return list of failure reasons for one trading day's R4 receipt entry (empty == valid)."""
     reasons: list[str] = []
@@ -375,17 +345,18 @@ def _validate_r4_day_entry(
     status = str(entry.get("status") or "").strip().lower()
     if status in _R4_FAILED_STATUSES:
         reasons.append(f"status:{status}")
-    data_source = str(entry.get("data_source") or "").strip().lower()
-    if data_source in _R4_FAILED_STATUSES:
-        reasons.append(f"data_source:{data_source}")
+    raw_ds = entry.get("data_source")
+    eff_ds = str(raw_ds if raw_ds is not None else top_data_source).strip().lower()
+    if eff_ds != "d1":
+        reasons.append(f"data_source_not_d1:{eff_ds or 'missing'}")
     if entry.get("error"):
         reasons.append("error_present")
     domain_sources = entry.get("domain_sources")
     if isinstance(domain_sources, Mapping):
         for dom in required_by_domain:
             ds = str(domain_sources.get(dom) or "").strip().lower()
-            if ds in _R4_FAILED_STATUSES:
-                reasons.append(f"domain_source_failed:{dom}:{ds}")
+            if ds and ds != "d1":
+                reasons.append(f"domain_source_not_d1:{dom}:{ds}")
 
     tables_raw = entry.get("tables")
     if not isinstance(tables_raw, Mapping):
@@ -407,6 +378,8 @@ def _validate_r4_day_entry(
                 continue
             if type(cnt) is not int or cnt < 0:
                 reasons.append(f"non_int_count:{fqn}")
+            elif (dom, tbl) in _R4_POSITIVE_COUNT_TABLES and cnt <= 0:
+                reasons.append(f"zero_count_required_positive:{fqn}")
     return reasons
 
 
@@ -419,9 +392,9 @@ def check_r4_d1_receipt(
     official_closures: Sequence[str] | frozenset[str] | None = None,
     required_tables_path: Path | None = None,
 ) -> str:
-    """Card #958 (SA #2 & #4): verify exact sha256 AND day-by-day Taiwan trading calendar coverage,
-    requiring a per-day object with every required table (from shared `docs/live/r4_required_tables.json`)
-    and non-negative integer row counts (date-only lists or read failures are refused)."""
+    """Card #958 (SA #2 & #4 + CR r7 A4 & B5): verify exact sha256, top-level collection_status/data_source,
+    zero duplicate dates, day-by-day Taiwan trading calendar coverage, required table counts, and
+    `paper.paper_daily_snapshots > 0` for every trading day."""
     body = path.read_bytes()
     sha = hashlib.sha256(body).hexdigest()
     if sha != str(expected_sha256 or "").strip().lower().removeprefix("sha256:"):
@@ -432,6 +405,22 @@ def check_r4_d1_receipt(
         raise CutoverGateNotGoError(f"REFUSED: R4 receipt is not valid JSON ({type(exc).__name__})") from exc
     if not isinstance(parsed, dict):
         raise CutoverGateNotGoError("REFUSED: R4 receipt must be a JSON object")
+
+    # CR r7 A4: Reject top-level not_received / failed / non-D1 source!
+    if parsed.get("ok") is False or parsed.get("read_ok") is False or parsed.get("error"):
+        raise CutoverGateNotGoError("REFUSED: R4 receipt top-level error/not_ok")
+    top_coll_status = parsed.get("collection_status")
+    if top_coll_status is not None:
+        norm_coll = str(top_coll_status).strip().lower()
+        if norm_coll not in _R4_OK_COLLECTION_STATUSES:
+            raise CutoverGateNotGoError(f"REFUSED: R4 receipt collection_status={top_coll_status!r} (not received)")
+    top_status = parsed.get("status")
+    if top_status is not None and str(top_status).strip().lower() in _R4_FAILED_STATUSES:
+        raise CutoverGateNotGoError(f"REFUSED: R4 receipt top-level status={top_status!r}")
+    top_data_source = str(parsed.get("data_source") or "").strip().lower()
+    if top_data_source and top_data_source != "d1":
+        raise CutoverGateNotGoError(f"REFUSED: R4 receipt data_source must be 'd1', got {top_data_source!r}")
+
     clean_window = [str(w).strip() for w in window if str(w).strip()]
     if len(clean_window) < 2:
         raise CutoverGateNotGoError(f"REFUSED: R4 window must specify start and end dates; got {clean_window!r}")
@@ -444,7 +433,11 @@ def check_r4_d1_receipt(
     if not expected_days:
         raise CutoverGateNotGoError(f"REFUSED: R4 window {clean_window[0]}..{clean_window[-1]} has 0 trading days")
     required_by_domain = common.load_r4_required_tables(required_tables_path)
-    day_objects = _extract_r4_day_objects(parsed)
+    day_objects, duplicate_days = _extract_r4_day_objects(parsed)
+    if duplicate_days:
+        raise CutoverGateNotGoError(
+            f"REFUSED: R4 receipt contains duplicate dates {sorted(set(duplicate_days))}"
+        )
     missing: list[str] = []
     invalid_days: dict[str, list[str]] = {}
     for d in expected_days:
@@ -452,7 +445,7 @@ def check_r4_d1_receipt(
         if entry is None:
             missing.append(d)
             continue
-        problems = _validate_r4_day_entry(d, entry, required_by_domain)
+        problems = _validate_r4_day_entry(d, entry, required_by_domain, top_data_source=top_data_source)
         if problems:
             invalid_days[d] = problems
     if missing or invalid_days:
@@ -740,9 +733,17 @@ def run_switch_routing(
     readback_retry_interval_sec: float | None = None,
     post_switch_ttl_wait_sec: float | None = None,
     sleeper: Callable[[float], None] = time.sleep,
+    now_utc: dt.datetime | None = None,
+    read_holiday: Callable[[str], str | None] | None = None,
+    official_closures: Sequence[str] | frozenset[str] | None = None,
+    enforce_start_window: bool | None = None,
+    abort_to_pre_freeze: bool = False,
+    freeze_receipt: Mapping[str, Any] | None = None,
+    jan09_prereqs: Mapping[str, Any] | None = None,
+    friday_chain_verified: bool | None = None,
     out_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Atomic multi-domain cutover / rollback switcher (SA #5, #6, #8, #10, #11, CR #13-#15, #24)."""
+    """Atomic multi-domain cutover / rollback switcher (SA #5, #6, #8, #10, #11, CR #13-#15, #24, SPEC §8.6 v3)."""
     common.require_explicit_go(target, apply, go, "pg_native_routing_switch")
 
     norm_mode = str(mode or "").strip().lower()
@@ -759,18 +760,67 @@ def run_switch_routing(
         _assert_registered_kv_key(key)
     _assert_registered_kv_key(common.ROUTING_STRICT_KEY)
 
+    # SPEC §8.6 v3 #1/#2: Enforce start window unless this is an explicit mid-cutover abort back to pre-freeze side.
+    if abort_to_pre_freeze:
+        pre_routing = (
+            freeze_receipt.get("pre_freeze_routing")
+            if isinstance(freeze_receipt, Mapping)
+            else None
+        )
+        if not isinstance(pre_routing, Mapping):
+            raise CutoverGateNotGoError(
+                "REFUSED (SPEC §8.6 v3 #2): abort_to_pre_freeze requires freeze_receipt with pre_freeze_routing"
+            )
+        mismatched_pre = [
+            d for d in target_domains if str(pre_routing.get(d) or "").strip().lower() != norm_mode
+        ]
+        if mismatched_pre:
+            raise CutoverGateNotGoError(
+                f"REFUSED (SPEC §8.6 v3 #2): abort_to_pre_freeze target mode {norm_mode!r} does not match "
+                f"freeze_receipt.pre_freeze_routing for {mismatched_pre}"
+            )
+    else:
+        should_enforce_window = (
+            enforce_start_window
+            if enforce_start_window is not None
+            else (target == "prod" or now_utc is not None)
+        )
+        if should_enforce_window:
+            common.assert_operation_start_window_allowed(
+                action="switch",
+                now_utc=now_utc,
+                official_closures=official_closures,
+                read_holiday=read_holiday or kv_get,
+                friday_chain_verified=friday_chain_verified,
+            )
+
     if norm_mode == "pg_only":
-        if require_verify_go:
-            assert_verify_receipt_is_go(verify_receipt, target_domains, target=target)
-        elif target == "prod":
-            raise CutoverGateNotGoError("REFUSED: the GO receipt check cannot be skipped for --target prod")
+        if not abort_to_pre_freeze:
+            if require_verify_go:
+                assert_verify_receipt_is_go(verify_receipt, target_domains, target=target)
+            elif target == "prod":
+                raise CutoverGateNotGoError("REFUSED: the GO receipt check cannot be skipped for --target prod")
+            if jan09_prereqs is not None:
+                import p5_verify_cutover as verify_mod
+
+                prereq_res = verify_mod.validate_jan09_cutover_prereqs(jan09_prereqs)
+                if not prereq_res["ok"]:
+                    raise CutoverGateNotGoError(
+                        f"REFUSED (SPEC §8.6 v3 #6): pre-1/9 cutover prerequisites incomplete: {prereq_res['missing']}"
+                    )
         if target == "prod" and apply and freeze_check_fn is None:
             raise CutoverGateNotGoError("REFUSED: prod cutover needs the three write-freeze status endpoints")
         if target == "prod" and apply and worker_pg_ready_fn is None:
             raise CutoverGateNotGoError("REFUSED: prod cutover needs both Workers' strict/Hyperdrive status")
         if target == "prod":
             require_strict_true = True  # the Workers' `pg_routing` answer does not replace the KV strict readback
-        if target == "prod" and apply and {"paper", "ops"} & set(target_domains) and r4_d1_receipt_sha256 is None:
+        if (
+            not abort_to_pre_freeze
+            and target == "prod"
+            and apply
+            and {"paper", "ops"} & set(target_domains)
+            and r4_d1_receipt_sha256 is None
+        ):
             raise CutoverGateNotGoError("REFUSED: paper/ops cutover needs the R4 receipt taken from D1 (card #958)")
 
     retry_timeout = (
@@ -1031,8 +1081,23 @@ def switch_domain_routing(
     rollback_readback_payload: Any = None,
     pg_dsn: str | None = None,
     writes_stopped_confirmed: Any = False,
+    now_utc: dt.datetime | None = None,
+    read_holiday: Callable[[str], str | None] | None = None,
+    official_closures: Sequence[str] | frozenset[str] | None = None,
+    enforce_start_window: bool = True,
+    abort_to_pre_freeze: bool = False,
 ) -> dict[str, Any]:
-    """PR #919 backwards-compatible single-domain switch entrypoint with mandatory paper rollback guard."""
+    """PR #919 backwards-compatible single-domain switch entrypoint with mandatory paper rollback guard + SPEC §8.6 v3 window check."""
+    if enforce_start_window and not abort_to_pre_freeze:
+        try:
+            common.assert_operation_start_window_allowed(
+                action="switch",
+                now_utc=now_utc,
+                official_closures=official_closures,
+                read_holiday=read_holiday,
+            )
+        except common.Spec86WindowViolationError as exc:
+            return {"ok": False, "errors": [str(exc)], "switched": False}
     clean_domain = str(domain or "").strip().lower()
     if clean_domain not in VALID_DOMAINS:
         return {"ok": False, "errors": [f"invalid_domain:{clean_domain!r}"], "switched": False}
@@ -1201,6 +1266,8 @@ def main(argv: list[str] | None = None) -> int:
     p_cut.add_argument("--r4-d1-receipt", type=Path, default=None, help="Full R4 receipt read from D1 before the cutover")
     p_cut.add_argument("--r4-d1-receipt-sha256", default=None, help="Its sha256 as written down when it was taken")
     p_cut.add_argument("--r4-window", default="2026-12-24,2027-01-08", help="First and last trading day the R4 receipt must hold")
+    p_cut.add_argument("--jan09-prereqs-json", type=Path, default=None, help="SPEC §8.6 v3 #6: Pre-1/9 3-item prerequisites receipt JSON")
+    p_cut.add_argument("--abort-to-pre-freeze", action="store_true", help="SPEC §8.6 v3 #2: Explicit mid-cutover abort returning domains to freeze_receipt.pre_freeze_routing")
     p_cut.add_argument("--skip-verify-receipt-check", action="store_true")
     p_cut.add_argument("--set-strict", choices=("true", "false"), default=None)
     p_cut.add_argument("--require-strict-true", action="store_true")
@@ -1265,13 +1332,18 @@ def main(argv: list[str] | None = None) -> int:
                 if args.paper_rollback_readback_json is not None
                 else None
             )
+            frz = json.loads(args.freeze_receipt.read_text(encoding="utf-8")) if args.freeze_receipt else None
+            jan09_prereqs = (
+                json.loads(args.jan09_prereqs_json.read_text(encoding="utf-8"))
+                if args.jan09_prereqs_json is not None
+                else None
+            )
             set_strict = None if args.set_strict is None else (args.set_strict == "true")
             freeze_check_fn = worker_pg_ready_fn = None
             if args.target == "prod" and args.apply:
                 import p5_freeze_writes as freeze_mod
 
-                frz = json.loads(args.freeze_receipt.read_text(encoding="utf-8")) if args.freeze_receipt else {}
-                if frz.get("status") != "FROZEN_OK" or not frz.get("write_freeze_version"):
+                if not isinstance(frz, Mapping) or frz.get("status") != "FROZEN_OK" or not frz.get("write_freeze_version"):
                     raise CutoverGateNotGoError("REFUSED: --freeze-receipt must be a FROZEN_OK receipt with its flag version")
                 freeze_check_fn = freeze_mod.build_prod_writer_probes(
                     admin_status_url=args.worker_freeze_status_url,
@@ -1317,6 +1389,9 @@ def main(argv: list[str] | None = None) -> int:
                 ops_sqlite_path=args.ops_sqlite_path,
                 paper_rollback_readback_payload=paper_rb,
                 paper_rollback_trade_date=args.trade_date,
+                abort_to_pre_freeze=bool(args.abort_to_pre_freeze),
+                freeze_receipt=frz,
+                jan09_prereqs=jan09_prereqs,
                 out_path=args.out,
             )
             print(json.dumps(res, indent=2, ensure_ascii=False))

@@ -1285,6 +1285,27 @@ def wait_for_inflight_drain(
         sleeper(poll_interval_sec)
 
 
+def _snapshot_pre_freeze_routing(
+    kv_get: Callable[[str], str | None] | None,
+    domains: Sequence[str] = common.CUTOVER_DOMAIN_ORDER,
+) -> dict[str, str]:
+    """SPEC §8.6 v3 #2: Capture each domain's exact routing mode before freeze for mid-cutover abort."""
+    snapshot: dict[str, str] = {}
+    for dom in domains:
+        mode = "d1_only"
+        if kv_get is not None:
+            raw = kv_get(common.ROUTING_KEY_PREFIX + dom)
+            if raw:
+                try:
+                    parsed = json.loads(raw)
+                    if isinstance(parsed, Mapping) and parsed.get("mode"):
+                        mode = str(parsed["mode"]).strip().lower()
+                except ValueError:
+                    mode = str(raw).strip().lower() or "d1_only"
+        snapshot[dom] = mode
+    return snapshot
+
+
 def run_freeze_writes(
     *,
     domains: Sequence[str] = common.CUTOVER_DOMAIN_ORDER,
@@ -1317,22 +1338,49 @@ def run_freeze_writes(
     kv_put: Callable[[str, str], None] | None = None,
     kv_get: Callable[[str], str | None] | None = None,
     active_freeze_receipt: Mapping[str, Any] | None = None,
+    now_utc: dt.datetime | None = None,
+    read_holiday: Callable[[str], str | None] | None = None,
+    official_closures: Sequence[str] | frozenset[str] | None = None,
+    emergency_override: bool = False,
+    wei_approval_ref: str | None = None,
+    friday_chain_verified: bool | None = None,
+    enforce_start_window: bool | None = None,
     out_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Freeze ALL writers (SA #3 + SPEC §8.2 #2 + SPEC §8.5), preserve original scheduler states (SA #9), and record T0.
-
-    SPEC §8.5 exact sequence:
-      1. Snapshot original scheduler states & persist FREEZE_INCOMPLETE before first mutation.
-      2. Write `db:maintenance:write_freeze` KV flag FIRST & pause enabled schedulers + 10 active retention jobs.
-      3. Pause Cloudflare Queue delivery (`stockvision-update-queue`, `stockvision-news-queue`) & read back
-         `delivery_paused == true` (recording pre/post backlog & pre-freeze DLQ counts); STOP if unreadable!
-      4. Wait `>= 120s` for KV write-freeze propagation.
-      5. Read back scheduler states AND confirm no in-flight work (`cloud_run_jobs == 0`,
-         `worker_running_tickets == 0`, `admin_apis == 0`, AND 60 consecutive seconds with 0 new writes),
-         up to 15 minutes (900s). Queue backlog is NOT required to drain to 0 (messages stay paused in queue).
-         On timeout: stay frozen, keep queues paused, write `FREEZE_INCOMPLETE`, and alert Wei!
-    """
+    """Freeze ALL writers (SA #3 + SPEC §8.2 #2 + SPEC §8.5 + SPEC §8.6 v3), preserve original scheduler states (SA #9), and record T0."""
     common.require_explicit_go(target, apply, go, "p5_freeze_writes")
+
+    freeze_started_dt = now_utc or common.utc_now_dt()
+    if freeze_started_dt.tzinfo is None:
+        freeze_started_dt = freeze_started_dt.replace(tzinfo=dt.timezone.utc)
+    freeze_started_at_utc = freeze_started_dt.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+    should_enforce_window = (
+        enforce_start_window
+        if enforce_start_window is not None
+        else (target == "prod" or now_utc is not None)
+    )
+    start_window_info: dict[str, Any] | None = None
+    if should_enforce_window:
+        start_window_info = common.assert_operation_start_window_allowed(
+            action="freeze",
+            now_utc=freeze_started_dt,
+            official_closures=official_closures,
+            read_holiday=read_holiday or kv_get,
+            emergency_override=emergency_override,
+            wei_approval_ref=wei_approval_ref,
+            friday_chain_verified=friday_chain_verified,
+        )
+    spec86_deadlines = common.compute_spec86_deadlines(
+        freeze_started_dt,
+        official_closures=official_closures,
+        read_holiday=read_holiday or kv_get,
+    )
+    pre_freeze_routing = (
+        dict(active_freeze_receipt["pre_freeze_routing"])
+        if isinstance(active_freeze_receipt, Mapping) and isinstance(active_freeze_receipt.get("pre_freeze_routing"), Mapping)
+        else _snapshot_pre_freeze_routing(kv_get, common.CUTOVER_DOMAIN_ORDER)
+    )
 
     t_start = time.monotonic()
     scheduler_jobs = common.load_scheduler_jobs(scheduler_json)
@@ -1364,6 +1412,14 @@ def run_freeze_writes(
         raise ValueError(
             f"REFUSED (SPEC §8.5): freeze in-flight wait timeout must be in (0, {EMERGENCY_ROLLBACK_QUEUE_DRAIN_TIMEOUT_SEC}]s; got {eff_drain_timeout}"
         )
+    # SPEC §8.6 v3 #2: Cap in-flight drain timeout to min(15 min, remaining time until 19:30 / 05:30 TW abort deadline).
+    if should_enforce_window:
+        sec_to_abort = (spec86_deadlines["abort_deadline_utc"] - freeze_started_dt).total_seconds()
+        if sec_to_abort <= 0:
+            raise common.Spec86WindowViolationError(
+                f"REFUSED (SPEC §8.6 v3 #2): past abort deadline {spec86_deadlines['abort_deadline_tw']}"
+            )
+        eff_drain_timeout = min(eff_drain_timeout, sec_to_abort)
     eff_quiet_window_sec = (
         float(quiet_write_window_sec)
         if quiet_write_window_sec is not None
@@ -1629,6 +1685,12 @@ def run_freeze_writes(
                         "mode": "apply",
                         "target": target,
                         "git_sha": common.git_head_sha(),
+                        "freeze_started_at_utc": freeze_started_at_utc,
+                        "pre_freeze_routing": pre_freeze_routing,
+                        "abort_deadline_tw": spec86_deadlines["abort_deadline_tw"],
+                        "unfreeze_deadline_tw": spec86_deadlines["unfreeze_deadline_tw"],
+                        "emergency_override": bool(emergency_override),
+                        "wei_approval_ref": (str(wei_approval_ref).strip() if emergency_override and wei_approval_ref else None),
                         "original_job_states": original_job_states,
                         "paused_before_failure": paused_so_far,
                         "already_paused_skipped": already_paused_skipped,
@@ -1641,11 +1703,20 @@ def run_freeze_writes(
             # SA #9: on disk before the first mutation, so a crash or Ctrl-C cannot lose the states.
             _write_incomplete("started")
 
-            # SPEC §8.2 #2 Step 1: Write `db:maintenance:write_freeze` KV flag FIRST!
+            # SPEC §8.2 #2 Step 1 + §8.6 v3 #5: Write `db:maintenance:write_freeze` KV flag FIRST!
             if kv_put is not None:
+                wf_payload: dict[str, Any] = {
+                    "frozen": True,
+                    "version": freeze_version,
+                    "at": common.utc_now_iso(),
+                }
+                if emergency_override:
+                    wf_payload["emergency"] = True
+                    if wei_approval_ref:
+                        wf_payload["wei_approval_ref"] = str(wei_approval_ref).strip()
                 kv_put(
                     common.WRITE_FREEZE_KV_KEY,
-                    json.dumps({"frozen": True, "version": freeze_version, "at": common.utc_now_iso()}),
+                    json.dumps(wf_payload),
                 )
                 write_freeze_flag_written_before_probe = True
                 if kv_get is not None:
@@ -1817,8 +1888,16 @@ def run_freeze_writes(
         "mode": mode,
         "target": target,
         "git_sha": common.git_head_sha(),
+        "freeze_started_at_utc": freeze_started_at_utc,
         "t0_utc": t0_utc,
         "domains": list(domains),
+        "pre_freeze_routing": pre_freeze_routing,
+        "window_kind": spec86_deadlines["window_kind"],
+        "abort_deadline_tw": spec86_deadlines["abort_deadline_tw"],
+        "unfreeze_deadline_tw": spec86_deadlines["unfreeze_deadline_tw"],
+        "emergency_override": bool(emergency_override),
+        "wei_approval_ref": (str(wei_approval_ref).strip() if emergency_override and wei_approval_ref else None),
+        "start_window_check": start_window_info,
         "planned_pause_retention_jobs_10": active_ret_10,
         "dormant_retention_jobs_8_verified_paused": dormant_ret_8,
         "planned_pause_write_scheduler_count": len(write_schedulers),
@@ -1878,6 +1957,7 @@ def run_unfreeze_writes(
     go: bool = False,
     include_resumable_retention_8: bool = True,
     scheduler_state_file: Path | None = None,
+    scheduler_json: Path | None = None,
     location: str = "asia-east1",
     list_scheduler_states_fn: Callable[[], Mapping[str, str]] | None = None,
     resume_fn: Callable[[str], None] | None = None,
@@ -1889,9 +1969,13 @@ def run_unfreeze_writes(
     clock: Callable[[], float] = time.monotonic,
     queue_replay_timeout_sec: float = EMERGENCY_ROLLBACK_QUEUE_DRAIN_TIMEOUT_SEC,
     pg_dsn: str | None = None,
+    formal_proxy_port: int | None = None,
     verify_cutover_migrations_fn: Callable[[], Mapping[str, Any]] | None = None,
     now_utc: dt.datetime | None = None,
-    deadline_tw: str = common.SCHEDULER_RESTORE_DEADLINE_TW,
+    deadline_tw: str | None = None,
+    emergency_sell_restore: bool | None = None,
+    read_holiday: Callable[[str], str | None] | None = None,
+    official_closures: Sequence[str] | frozenset[str] | None = None,
     out_path: Path | None = None,
 ) -> dict[str, Any]:
     """SA #9 / CR #17 / SPEC §8.5: Restore ONLY originally-ENABLED jobs, resume Cloudflare Queue delivery
@@ -1949,6 +2033,53 @@ def run_unfreeze_writes(
         if jid in paused_targets:
             jobs_to_restore.append(jid)
 
+    # SPEC §8.6 v3 #2: At/after 08:00 TW on a trading day (or explicit emergency_sell_restore),
+    # restore intraday-check, intraday-check-close-window, eod-exit FIRST before other schedulers!
+    check_now_dt = now_utc or common.utc_now_dt()
+    if check_now_dt.tzinfo is None:
+        check_now_dt = check_now_dt.replace(tzinfo=dt.timezone.utc)
+    check_now_tw = check_now_dt.astimezone(common.TAIPEI_TZ)
+    is_emergency_sell_window = (
+        bool(emergency_sell_restore)
+        if emergency_sell_restore is not None
+        else (
+            common.is_tw_trading_day(
+                check_now_tw.date(),
+                official_closures=official_closures,
+                read_holiday=read_holiday or kv_get,
+            )
+            and (check_now_tw.hour, check_now_tw.minute) >= common.SPEC86_EMERGENCY_SELL_RESTORE_HM
+            and (check_now_tw.hour, check_now_tw.minute) < common.SPEC86_TRADING_DAY_START_HM
+        )
+    )
+    emergency_sell_priority_restored_first: list[str] = []
+    if is_emergency_sell_window:
+        priority_list = [j for j in common.EMERGENCY_SELL_PRIORITY_SCHEDULERS if j in jobs_to_restore]
+        priority_set = set(priority_list)
+        jobs_to_restore = priority_list + [j for j in jobs_to_restore if j not in priority_set]
+        emergency_sell_priority_restored_first = list(priority_list)
+
+    # SPEC §8.6 v3 #2: Compute dynamic restore deadline (no longer hardcoded to 2027-01-10 20:00 TW!).
+    eff_deadline_tw = deadline_tw
+    if eff_deadline_tw is None:
+        saved_dl = freeze_receipt.get("unfreeze_deadline_tw")
+        if isinstance(saved_dl, str) and saved_dl.strip():
+            eff_deadline_tw = saved_dl.strip()
+        else:
+            started_ref = freeze_receipt.get("freeze_started_at_utc") or freeze_receipt.get("t0_utc")
+            if isinstance(started_ref, str) and started_ref.strip():
+                try:
+                    eff_deadline_tw = common.compute_spec86_deadlines(
+                        common.parse_utc_iso(started_ref),
+                        official_closures=official_closures,
+                        read_holiday=read_holiday or kv_get,
+                    )["unfreeze_deadline_tw"]
+                except ValueError:
+                    eff_deadline_tw = common.SCHEDULER_RESTORE_DEADLINE_TW
+            else:
+                eff_deadline_tw = common.SCHEDULER_RESTORE_DEADLINE_TW
+    deadline_tw = eff_deadline_tw
+
     must_stay_paused = kept_paused_hold_and_dormant + kept_paused_originally_paused + originally_enabled_not_restored
     restored_verified: list[str] = []
     resumed_so_far: list[str] = []
@@ -1990,22 +2121,43 @@ def run_unfreeze_writes(
             common.atomic_write_json(out_path, doc)
         return doc
 
-    # SA #3 (12/28): Post-cutover unfreeze MUST verify BOTH sv_compat/0004 and sv_compat/0005 are applied
-    # in PG migration ledger BEFORE unfreezing any writer or queue.
+    # SA #3 (12/28) + CR r7 A1 (12/31): Post-cutover unfreeze MUST verify BOTH sv_compat/0004 and sv_compat/0005
+    # against live PG BEFORE unfreezing any writer or queue. Missing PG connection info in formal mode is REFUSED
+    # (never skipped silently!), and connection failures write a receipt BEFORE raising!
     cutover_migrations_check: dict[str, Any] | None = None
     if apply and after_cutover:
-        if verify_cutover_migrations_fn is not None:
-            cutover_migrations_check = dict(verify_cutover_migrations_fn())
-        else:
-            eff_dsn = (pg_dsn or os.environ.get("PG_DSN") or os.environ.get("CLOUDSQL_PG_DSN") or "").strip()
-            if eff_dsn:
-                import p5_prior_day_health_check as health_mod
+        try:
+            if verify_cutover_migrations_fn is not None:
+                cutover_migrations_check = dict(verify_cutover_migrations_fn())
+            else:
+                eff_dsn = (pg_dsn or os.environ.get("PG_DSN") or os.environ.get("CLOUDSQL_PG_DSN") or "").strip()
+                if not eff_dsn and formal_proxy_port is not None:
+                    import p5_export_import as exp_imp
 
-                cutover_migrations_check = health_mod.verify_pre_unfreeze_required_migrations(eff_dsn)
+                    eff_dsn = exp_imp._build_formal_proxy_dsn(formal_proxy_port, common.PROD_FORMAL_DB_NAME)
+                if eff_dsn:
+                    import p5_prior_day_health_check as health_mod
+
+                    cutover_migrations_check = health_mod.verify_pre_unfreeze_required_migrations(eff_dsn)
+                elif target == "prod":
+                    cutover_migrations_check = {
+                        "ok": False,
+                        "missing": ["sv_compat/0004_retention_autovacuum_tuning.sql", "sv_compat/0005_p5_cutover_changelog_triggers.sql"],
+                        "mismatched": [],
+                        "error": "missing_pg_connection_info_pass_formal_proxy_port",
+                    }
+        except Exception as mig_exc:
+            cutover_migrations_check = {
+                "ok": False,
+                "missing": [],
+                "mismatched": [],
+                "error": f"pg_migration_check_connection_error:{type(mig_exc).__name__}",
+            }
         if cutover_migrations_check is not None and cutover_migrations_check.get("ok") is not True:
             mig_err = (
                 f"UNFREEZE_REQUIRED_MIGRATIONS_MISSING: missing={cutover_migrations_check.get('missing')} "
-                f"mismatched={cutover_migrations_check.get('mismatched')}"
+                f"mismatched={cutover_migrations_check.get('mismatched')} "
+                f"error={cutover_migrations_check.get('error')}"
             )
             _write_unfreeze_incomplete(
                 mig_err,
@@ -2155,7 +2307,7 @@ def run_unfreeze_writes(
                 f"failed={common.sanitize_text(str(exc))[:140]}"
             ) from exc
 
-    completed_dt = now_utc or dt.datetime.now(dt.timezone.utc)
+    completed_dt = now_utc or common.utc_now_dt()
     if completed_dt.tzinfo is None:
         completed_dt = completed_dt.replace(tzinfo=dt.timezone.utc)
     deadline_dt = common.parse_utc_iso(deadline_tw)
@@ -2164,6 +2316,23 @@ def run_unfreeze_writes(
     status = "PLAN_OK"
     if apply:
         status = "UNFROZEN_OK" if before_deadline else "UNFROZEN_DEADLINE_MISSED"
+
+    # SPEC §8.6 v3 #9: Compute every scheduled job missed during [freeze_started, unfreeze_completed],
+    # excluding §8.3 do-not-restore / hold / dormant jobs (e.g. weekly-cleanup).
+    missed_jobs_to_backfill: list[dict[str, Any]] = []
+    freeze_start_ref = freeze_receipt.get("freeze_started_at_utc") or freeze_receipt.get("t0_utc")
+    if isinstance(freeze_start_ref, str) and freeze_start_ref.strip():
+        try:
+            sched_jobs = common.load_scheduler_jobs(scheduler_json)
+            missed_jobs_to_backfill = common.compute_missed_scheduled_jobs(
+                freeze_start_ref,
+                completed_dt,
+                sched_jobs,
+                exclude_do_not_restore=True,
+                original_job_states=orig_states,
+            )
+        except Exception:
+            missed_jobs_to_backfill = []
 
     receipt: dict[str, Any] = {
         "schema_version": UNFREEZE_SCHEMA_VERSION,
@@ -2175,9 +2344,12 @@ def run_unfreeze_writes(
         "completed_before_deadline": before_deadline,
         "planned_restore_jobs": jobs_to_restore,
         "restored_verified_jobs": restored_verified,
+        "emergency_sell_priority_restored_first": emergency_sell_priority_restored_first,
         "kept_paused_originally_paused": kept_paused_originally_paused,
         "kept_paused_hold_and_dormant": kept_paused_hold_and_dormant,
         "originally_enabled_not_restored": originally_enabled_not_restored,
+        "missed_jobs_to_backfill": missed_jobs_to_backfill,
+        "cutover_migrations_check": cutover_migrations_check,
         "queue_delivery_resume": queue_resume_info,
         "elapsed_sec": round(time.monotonic() - t_start, 4),
         "status": status,
@@ -2248,7 +2420,23 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--pg-dsn",
         default=None,
-        help="SA #3: Optional PG DSN for pre-unfreeze verification that both sv_compat/0004 and sv_compat/0005 are applied.",
+        help="SA #3: Local PG DSN for pre-unfreeze verification that both sv_compat/0004 and sv_compat/0005 are applied.",
+    )
+    p.add_argument(
+        "--formal-proxy-port",
+        type=int,
+        default=None,
+        help="CR r7 A1: Formal Cloud SQL Auth Proxy port for pre-unfreeze 0004/0005 verification (no password on CLI).",
+    )
+    p.add_argument(
+        "--emergency-early-freeze",
+        action="store_true",
+        help="SPEC §8.6 v3 #5: Allow freeze outside 13:45-18:00 TW ONLY with explicit --wei-approval-ref (writes emergency:true to KV).",
+    )
+    p.add_argument(
+        "--wei-approval-ref",
+        default=None,
+        help="SPEC §8.6 v3 #5: Wei's explicit approval reference required when --emergency-early-freeze is set.",
     )
     p.add_argument("--out", type=Path, default=None, help="Output redacted receipt JSON path")
     return p
@@ -2279,6 +2467,8 @@ def main(argv: list[str] | None = None) -> int:
                 kv_put=kv_put,
                 kv_get=kv_get,
                 pg_dsn=args.pg_dsn,
+                formal_proxy_port=args.formal_proxy_port,
+                scheduler_json=args.scheduler_json,
                 out_path=args.out,
             )
         else:
@@ -2312,6 +2502,8 @@ def main(argv: list[str] | None = None) -> int:
                 alert_fn=alert_fn,
                 kv_put=kv_put,
                 kv_get=kv_get,
+                emergency_override=bool(args.emergency_early_freeze),
+                wei_approval_ref=args.wei_approval_ref,
                 out_path=args.out,
             )
         print(json.dumps(receipt, indent=2, ensure_ascii=False))

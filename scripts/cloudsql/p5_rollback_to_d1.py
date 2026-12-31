@@ -18,6 +18,7 @@ SPEC & Claude SA Decisions enforced:
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import json
 import os
 import sys
@@ -48,6 +49,148 @@ def _canonicalize_rollback_domains(domains: Sequence[str], *, allow_custom_order
         order_idx = {d: i for i, d in enumerate(common.ROLLBACK_DOMAIN_ORDER)}
         return sorted(norm, key=lambda d: order_idx.get(d, 999))
     return norm
+
+
+def _default_pg_readable_probe(pg_dsn: str) -> None:
+    """SPEC §8.6 v3 #5: Verify PG is reachable/readable BEFORE freezing writes for rollback."""
+    import psycopg  # type: ignore[import-not-found]
+
+    with psycopg.connect(pg_dsn, connect_timeout=10, options="-c default_transaction_read_only=on") as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT 1")
+            if cur.fetchone() != (1,):
+                raise RuntimeError("pg_read_probe_unexpected_result")
+
+
+def run_mid_cutover_abort(
+    *,
+    freeze_receipt: Mapping[str, Any],
+    target: str = "local",
+    apply: bool = False,
+    go: bool = False,
+    kv_get: Callable[[str], str | None],
+    kv_put: Callable[[str, str], None],
+    scheduler_state_file: Path | None = None,
+    scheduler_json: Path | None = None,
+    location: str = "asia-east1",
+    list_scheduler_states_fn: Callable[[], Mapping[str, str]] | None = None,
+    resume_fn: Callable[[str], None] | None = None,
+    queue_delivery_controller: Any = None,
+    freeze_check_fn: Callable[[], Any] | None = None,
+    worker_pg_ready_fn: Callable[[], Any] | None = None,
+    paper_rollback_readback_payload: Any = None,
+    paper_rollback_pg_dsn: str | None = None,
+    paper_rollback_trade_date: str | None = None,
+    require_paper_rollback_guard: bool = False,
+    pg_dsn: str | None = None,
+    formal_proxy_port: int | None = None,
+    verify_cutover_migrations_fn: Callable[[], Mapping[str, Any]] | None = None,
+    post_switch_ttl_wait_sec: float | None = None,
+    readback_retry_timeout_sec: float | None = None,
+    readback_retry_interval_sec: float | None = None,
+    sleeper: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
+    alert_fn: Callable[[Mapping[str, Any]], Any] | None = None,
+    now_utc: dt.datetime | None = None,
+    reason: str = "deadline_abort",
+    out_path: Path | None = None,
+) -> dict[str, Any]:
+    """SPEC §8.6 v3 #2: Mid-cutover / mid-rollback abort ('做到一半回頭').
+
+    Restores ALL 6 cutover domains back to their exact `freeze_receipt.pre_freeze_routing` side
+    (which received zero writes during freeze), waits >= 120s (in prod), unfreezes writers/queues/schedulers,
+    and notifies Wei!
+    """
+    common.require_explicit_go(target, apply, go, "p5_rollback_to_d1:mid_cutover_abort")
+    pre_routing = freeze_receipt.get("pre_freeze_routing")
+    if not isinstance(pre_routing, Mapping):
+        raise ValueError("REFUSED (SPEC §8.6 v3 #2): freeze_receipt missing pre_freeze_routing for mid-cutover abort")
+    missing_doms = [d for d in common.CUTOVER_DOMAIN_ORDER if d not in pre_routing]
+    if missing_doms:
+        raise ValueError(f"REFUSED (SPEC §8.6 v3 #2): pre_freeze_routing missing domains {missing_doms}")
+
+    by_target_mode: dict[str, list[str]] = {}
+    for d in common.ROLLBACK_DOMAIN_ORDER:
+        m = str(pre_routing[d]).strip().lower()
+        by_target_mode.setdefault(m, []).append(d)
+
+    t0 = time.monotonic()
+    switch_results: dict[str, Any] = {}
+    for mode_name, dom_list in by_target_mode.items():
+        switch_results[mode_name] = switch_mod.run_switch_routing(
+            domains=dom_list,
+            mode=mode_name,
+            target=target,
+            apply=apply,
+            go=go,
+            kv_get=kv_get,
+            kv_put=kv_put,
+            freeze_check_fn=freeze_check_fn,
+            worker_pg_ready_fn=worker_pg_ready_fn,
+            require_verify_go=False,
+            abort_to_pre_freeze=True,
+            freeze_receipt=freeze_receipt,
+            paper_rollback_readback_payload=paper_rollback_readback_payload,
+            paper_rollback_pg_dsn=paper_rollback_pg_dsn,
+            paper_rollback_trade_date=paper_rollback_trade_date,
+            writes_stopped_confirmed=bool(apply),
+            require_paper_rollback_guard=(require_paper_rollback_guard if mode_name == "d1_only" else False),
+            post_switch_ttl_wait_sec=post_switch_ttl_wait_sec,
+            readback_retry_timeout_sec=readback_retry_timeout_sec,
+            readback_retry_interval_sec=readback_retry_interval_sec,
+            sleeper=sleeper,
+        )
+
+    unfreeze_res: dict[str, Any] | None = None
+    if apply and freeze_receipt.get("original_job_states"):
+        unfreeze_res = freeze_mod.run_unfreeze_writes(
+            freeze_receipt=freeze_receipt,
+            target=target,
+            apply=True,
+            go=go,
+            include_resumable_retention_8=True,
+            scheduler_state_file=scheduler_state_file,
+            scheduler_json=scheduler_json,
+            location=location,
+            list_scheduler_states_fn=list_scheduler_states_fn,
+            resume_fn=resume_fn,
+            queue_delivery_controller=queue_delivery_controller,
+            alert_fn=alert_fn,
+            kv_put=kv_put,
+            kv_get=kv_get,
+            sleeper=sleeper,
+            clock=clock,
+            pg_dsn=pg_dsn,
+            formal_proxy_port=formal_proxy_port,
+            verify_cutover_migrations_fn=verify_cutover_migrations_fn,
+            now_utc=now_utc,
+            out_path=out_path.with_suffix(".abort_unfreeze.json") if out_path is not None else None,
+        )
+
+    receipt: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "action": "mid_cutover_abort",
+        "mode": "apply" if apply else "plan",
+        "target": target,
+        "git_sha": common.git_head_sha(),
+        "completed_at_utc": common.utc_now_iso(),
+        "reason": reason,
+        "restored_pre_freeze_routing": dict(pre_routing),
+        "domains": list(common.CUTOVER_DOMAIN_ORDER),
+        "switch_results": {k: v.get("status") for k, v in switch_results.items()},
+        "unfreeze_status": (unfreeze_res or {}).get("status"),
+        "missed_jobs_to_backfill": (unfreeze_res or {}).get("missed_jobs_to_backfill", []),
+        "elapsed_sec": round(time.monotonic() - t0, 4),
+        "status": "MID_CUTOVER_ABORTED_OK" if apply else "PLAN_OK",
+    }
+    common.assert_receipt_clean(receipt)
+    if out_path is not None:
+        common.atomic_write_json(out_path, receipt)
+    if apply and alert_fn is not None:
+        receipt["alert_delivery"] = freeze_mod._deliver_alert(alert_fn, receipt)
+        if out_path is not None:
+            common.atomic_write_json(out_path, receipt)
+    return receipt
 
 
 def run_rollback_to_d1(
@@ -90,6 +233,18 @@ def run_rollback_to_d1(
     clock: Callable[[], float] = time.monotonic,
     alert_fn: Callable[[Mapping[str, Any]], Any] | None = None,
     kv_fallback_check_fn: Callable[[], None] | None = None,
+    unfilled_orders_check_fn: Callable[[], Any] | None = None,
+    pg_readable_check_fn: Callable[[], Any] | None = None,
+    worker_pg_ready_fn: Callable[[], Any] | None = None,
+    verify_cutover_migrations_fn: Callable[[], Mapping[str, Any]] | None = None,
+    now_utc: dt.datetime | None = None,
+    now_utc_fn: Callable[[], dt.datetime] | None = None,
+    read_holiday: Callable[[str], str | None] | None = None,
+    official_closures: Sequence[str] | frozenset[str] | None = None,
+    enforce_start_window: bool | None = None,
+    emergency_override: bool = False,
+    wei_approval_ref: str | None = None,
+    auto_abort_on_deadline: bool = True,
     location: str = "asia-east1",
     allow_custom_order: bool = False,
     extrapolate_full_day_rows: int | None = None,
@@ -100,7 +255,80 @@ def run_rollback_to_d1(
 ) -> dict[str, Any]:
     common.require_explicit_go(target, apply, go, "p5_rollback_to_d1")
 
+    def _current_utc() -> dt.datetime:
+        if now_utc_fn is not None:
+            v = now_utc_fn()
+        elif now_utc is not None:
+            v = now_utc
+        else:
+            v = common.utc_now_dt()
+        return v.replace(tzinfo=dt.timezone.utc) if v.tzinfo is None else v
+
+    start_dt_utc = _current_utc()
+    should_enforce_window = (
+        enforce_start_window
+        if enforce_start_window is not None
+        else (target == "prod" or now_utc is not None or now_utc_fn is not None)
+    )
+    start_window_info: dict[str, Any] | None = None
+    if should_enforce_window:
+        start_window_info = common.assert_operation_start_window_allowed(
+            action="rollback",
+            now_utc=start_dt_utc,
+            official_closures=official_closures,
+            read_holiday=read_holiday or kv_get,
+            emergency_override=emergency_override,
+            wei_approval_ref=wei_approval_ref,
+        )
+    spec86_deadlines = common.compute_spec86_deadlines(
+        start_dt_utc,
+        official_closures=official_closures,
+        read_holiday=read_holiday or kv_get,
+    )
+
     ordered_domains = _canonicalize_rollback_domains(domains, allow_custom_order=allow_custom_order)
+
+    # SPEC §8.6 v3 #5 (BEFORE freeze!): Verify PG is readable before freezing anything (changelog lives in PG!).
+    if apply:
+        try:
+            if pg_readable_check_fn is not None:
+                res = pg_readable_check_fn()
+                if res is False:
+                    raise RuntimeError("pg_readable_check_returned_false")
+            else:
+                _default_pg_readable_probe(pg_dsn)
+        except Exception as pg_exc:
+            raise freeze_mod.WriteFreezeProbeUnknownError(
+                f"REFUSED (SPEC §8.6 v3 #5): PG unreadable before rollback freeze; cannot roll back to D1 "
+                f"({type(pg_exc).__name__}: {common.sanitize_text(str(pg_exc))[:140]})"
+            ) from pg_exc
+
+    # SPEC §8.6 v3 #4 (BEFORE kv_fallback_check_fn & freeze!): Verify 0 unfilled orders on trading-day rollback.
+    if unfilled_orders_check_fn is not None:
+        try:
+            unfilled_raw = unfilled_orders_check_fn()
+        except Exception as ord_exc:
+            raise freeze_mod.WriteFreezeProbeUnknownError(
+                f"REFUSED (SPEC §8.6 v3 #4): unfilled orders check unreadable ({type(ord_exc).__name__})"
+            ) from ord_exc
+        if isinstance(unfilled_raw, Mapping):
+            unfilled_cnt = unfilled_raw.get("unfilled_count")
+            unfilled_ok = unfilled_raw.get("ok") is True and type(unfilled_cnt) is int and unfilled_cnt == 0
+        elif type(unfilled_raw) is int:
+            unfilled_cnt = unfilled_raw
+            unfilled_ok = unfilled_raw == 0
+        else:
+            unfilled_cnt = unfilled_raw
+            unfilled_ok = False
+        if not unfilled_ok:
+            raise freeze_mod.WriteFreezeProbeUnknownError(
+                f"REFUSED (SPEC §8.6 v3 #4): cannot start rollback while unfilled orders exist or unknown ({unfilled_cnt!r})"
+            )
+    elif target == "prod" and apply and spec86_deadlines["trading_day"]:
+        raise freeze_mod.WriteFreezeProbeUnknownError(
+            "REFUSED (SPEC §8.6 v3 #4): trading-day prod rollback requires unfilled_orders_check_fn before freeze"
+        )
+
     if target == "prod" and apply:
         if d1_backend is None:
             # Build real D1RestBatchWriter (fails closed if CLOUDFLARE_ACCOUNT_ID / TOKEN missing!).
@@ -152,6 +380,12 @@ def run_rollback_to_d1(
             sleeper=sleeper,
             clock=clock,
             alert_fn=alert_fn,
+            now_utc=start_dt_utc,
+            read_holiday=read_holiday,
+            official_closures=official_closures,
+            enforce_start_window=should_enforce_window,
+            emergency_override=emergency_override,
+            wei_approval_ref=wei_approval_ref,
             out_path=out_path.with_suffix(".freeze.json") if out_path is not None else None,
         )
         if target == "local" and scheduler_state_file is not None:
@@ -173,7 +407,52 @@ def run_rollback_to_d1(
         "writer_probe_counts": (rollback_freeze_receipt or {}).get("writer_probe_counts", {}),
     }
 
+    def _maybe_abort_for_deadline(stage_label: str) -> dict[str, Any] | None:
+        if not (apply and should_enforce_window and auto_abort_on_deadline):
+            return None
+        cur_now = _current_utc()
+        if cur_now < spec86_deadlines["abort_deadline_utc"]:
+            return None
+        src_fz = rollback_freeze_receipt or freeze_receipt
+        if not isinstance(src_fz, Mapping):
+            raise common.Spec86WindowViolationError(
+                f"REFUSED (SPEC §8.6 v3 #2): past abort deadline {spec86_deadlines['abort_deadline_tw']} at {stage_label}"
+            )
+        return run_mid_cutover_abort(
+            freeze_receipt=src_fz,
+            target=target,
+            apply=True,
+            go=go,
+            kv_get=kv_get,
+            kv_put=kv_put,
+            scheduler_state_file=scheduler_state_file,
+            scheduler_json=scheduler_json,
+            location=location,
+            list_scheduler_states_fn=list_scheduler_states_fn,
+            resume_fn=resume_fn,
+            queue_delivery_controller=queue_delivery_controller,
+            freeze_check_fn=(writer_probes or {}).get("admin_apis"),
+            worker_pg_ready_fn=worker_pg_ready_fn,
+            paper_rollback_readback_payload=paper_rollback_readback_payload,
+            paper_rollback_pg_dsn=pg_dsn,
+            paper_rollback_trade_date=paper_rollback_trade_date,
+            pg_dsn=pg_dsn,
+            verify_cutover_migrations_fn=verify_cutover_migrations_fn,
+            post_switch_ttl_wait_sec=post_switch_ttl_wait_sec,
+            readback_retry_timeout_sec=readback_retry_timeout_sec,
+            readback_retry_interval_sec=readback_retry_interval_sec,
+            sleeper=sleeper,
+            clock=clock,
+            alert_fn=alert_fn,
+            now_utc=cur_now,
+            reason=f"deadline_exceeded_before_{stage_label}:{spec86_deadlines['abort_deadline_tw']}",
+            out_path=out_path,
+        )
+
     # ── Step 2 (SA #1 + SA #2): PG -> D1 backfill + #798 §6 reconciliation (diff == 0 hard gate) ──
+    abort_s2 = _maybe_abort_for_deadline("step2_backfill")
+    if abort_s2 is not None:
+        return abort_s2
     s2_t0 = time.monotonic()
     s2_start = common.utc_now_iso()
     backfill_receipt = backfill_mod.run_pg_to_d1_backfill(
@@ -208,6 +487,9 @@ def run_rollback_to_d1(
     }
 
     # ── Step 3 (SA #2 + SA #5 + CR #24): Flip routing back to d1_only ONLY after all 6 domains verified ──
+    abort_s3 = _maybe_abort_for_deadline("step3_flip_routing")
+    if abort_s3 is not None:
+        return abort_s3
     s3_t0 = time.monotonic()
     s3_start = common.utc_now_iso()
     # In prod, paper rollback guard is ALWAYS mandatory; in local tests, enforce if paper is currently on PG
@@ -226,26 +508,61 @@ def run_rollback_to_d1(
         freeze_check_fn = freeze_mod.build_prod_writer_probes(
             expected_freeze_version=(rollback_freeze_receipt or {}).get("write_freeze_version")
         )["admin_apis"]
-    switch_receipt = switch_mod.run_switch_routing(
-        domains=ordered_domains,
-        mode="d1_only",
-        target=target,
-        apply=apply,
-        go=go,
-        kv_get=kv_get,
-        kv_put=kv_put,
-        freeze_check_fn=freeze_check_fn,
-        require_verify_go=False,
-        paper_rollback_readback_payload=paper_rollback_readback_payload,
-        paper_rollback_pg_dsn=(pg_dsn if (paper_rollback_trade_date and paper_rollback_readback_payload is None) else None),
-        paper_rollback_trade_date=paper_rollback_trade_date,
-        writes_stopped_confirmed=bool(apply),
-        require_paper_rollback_guard=enforce_paper_guard,
-        post_switch_ttl_wait_sec=post_switch_ttl_wait_sec,
-        readback_retry_timeout_sec=readback_retry_timeout_sec,
-        readback_retry_interval_sec=readback_retry_interval_sec,
-        sleeper=sleeper,
-    )
+    try:
+        switch_receipt = switch_mod.run_switch_routing(
+            domains=ordered_domains,
+            mode="d1_only",
+            target=target,
+            apply=apply,
+            go=go,
+            kv_get=kv_get,
+            kv_put=kv_put,
+            freeze_check_fn=freeze_check_fn,
+            require_verify_go=False,
+            paper_rollback_readback_payload=paper_rollback_readback_payload,
+            paper_rollback_pg_dsn=(pg_dsn if (paper_rollback_trade_date and paper_rollback_readback_payload is None) else None),
+            paper_rollback_trade_date=paper_rollback_trade_date,
+            writes_stopped_confirmed=bool(apply),
+            require_paper_rollback_guard=enforce_paper_guard,
+            post_switch_ttl_wait_sec=post_switch_ttl_wait_sec,
+            readback_retry_timeout_sec=readback_retry_timeout_sec,
+            readback_retry_interval_sec=readback_retry_interval_sec,
+            sleeper=sleeper,
+            now_utc=start_dt_utc,
+            read_holiday=read_holiday,
+            official_closures=official_closures,
+            enforce_start_window=False,  # Window already verified at Step 0 & deadline checked before Step 3.
+        )
+    except Exception as flip_exc:
+        # CR r7 B1: Write explicit ROLLBACK_INCOMPLETE receipt to --out listing flipped vs remaining domains.
+        if out_path is not None:
+            flipped_d1: list[str] = []
+            remaining_doms: list[str] = []
+            for d in ordered_domains:
+                raw_v = kv_get(switch_mod.routing_key(d))
+                if switch_mod._parse_current_engine(raw_v) == "d1":
+                    flipped_d1.append(d)
+                else:
+                    remaining_doms.append(d)
+            inc_rec: dict[str, Any] = {
+                "schema_version": SCHEMA_VERSION,
+                "action": "apply" if apply else "plan",
+                "target": target,
+                "git_sha": common.git_head_sha(),
+                "started_at_utc": started_at_utc,
+                "completed_at_utc": common.utc_now_iso(),
+                "t0_utc": t0_utc,
+                "domains": ordered_domains,
+                "flipped_to_d1_domains": flipped_d1,
+                "remaining_pg_domains": remaining_doms,
+                "freeze_kept_active": True,
+                "error": common.sanitize_text(str(flip_exc))[:240],
+                "step_timings": step_timings,
+                "status": "ROLLBACK_INCOMPLETE",
+            }
+            common.assert_receipt_clean(inc_rec)
+            common.atomic_write_json(out_path, inc_rec)
+        raise
     step_timings["step3_flip_routing_to_d1_and_readback"] = {
         "start_utc": s3_start,
         "end_utc": common.utc_now_iso(),
@@ -351,6 +668,9 @@ def run_rollback_to_d1(
     }
     # ── Step 4B (CR r3 SA #3): Full-table exact 0-diff compare AFTER write-back finishes,
     #    BEFORE unfreezing / re-enabling schedulers! Must be 0-diff before Step 5 unfreeze! ──
+    abort_s4b = _maybe_abort_for_deadline("step4b_pre_unfreeze_compare")
+    if abort_s4b is not None:
+        return abort_s4b
     pre_unfreeze_compare: dict[str, Any] | None = None
     if apply:
         s4b_t0 = time.monotonic()
@@ -438,6 +758,7 @@ def run_rollback_to_d1(
                 go=go,
                 include_resumable_retention_8=True,
                 scheduler_state_file=scheduler_state_file,
+                scheduler_json=scheduler_json,
                 location=location,
                 list_scheduler_states_fn=list_scheduler_states_fn,
                 resume_fn=resume_fn,
@@ -447,6 +768,7 @@ def run_rollback_to_d1(
                 kv_get=kv_get,
                 sleeper=sleeper,
                 clock=clock,
+                now_utc=_current_utc(),
                 out_path=out_path.with_suffix(".unfreeze.json") if out_path is not None else None,
             )
             ret8_set = set(common.RESUMABLE_RETENTION_JOBS_8)
@@ -564,6 +886,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-rollback-sec", type=float, default=common.ROLLBACK_SLA_MAX_SECONDS)
     p.add_argument("--worker-health-url", default=None, help="Main Worker /api/health URL reporting pg_routing.kv_fallback (SA #5)")
     p.add_argument("--monitoring-status-url", default=None, help="Monitoring Worker /v1/cicd/status URL reporting pg_routing.kv_fallback (SA #5)")
+    p.add_argument("--emergency-early-freeze", action="store_true", help="SPEC §8.6 v3 #5: Allow early rollback freeze ONLY with --wei-approval-ref")
+    p.add_argument("--wei-approval-ref", default=None, help="SPEC §8.6 v3 #5: Wei approval reference for --emergency-early-freeze")
+    p.add_argument("--abort-to-pre-freeze", action="store_true", help="SPEC §8.6 v3 #2: Abort mid-cutover/rollback and return all 6 domains to freeze_receipt.pre_freeze_routing")
     p.add_argument("--rev", default="HEAD")
     p.add_argument("--out", type=Path, default=None)
     return p
@@ -599,6 +924,29 @@ def main(argv: list[str] | None = None) -> int:
             pg_dsn = exp_imp._build_formal_proxy_dsn(args.formal_proxy_port, common.PROD_FORMAL_DB_NAME)
             kv_get, kv_put = switch_mod._build_kv_get_put("prod", None)
 
+        if args.abort_to_pre_freeze:
+            if freeze_receipt is None:
+                raise ValueError("--freeze-receipt is required with --abort-to-pre-freeze")
+            receipt = run_mid_cutover_abort(
+                freeze_receipt=freeze_receipt,
+                target=args.target,
+                apply=bool(args.apply),
+                go=bool(args.go),
+                kv_get=kv_get,
+                kv_put=kv_put,
+                scheduler_state_file=args.scheduler_state_file,
+                scheduler_json=args.scheduler_json,
+                paper_rollback_readback_payload=paper_rb,
+                paper_rollback_pg_dsn=pg_dsn,
+                paper_rollback_trade_date=args.trade_date,
+                pg_dsn=pg_dsn,
+                formal_proxy_port=args.formal_proxy_port,
+                alert_fn=(freeze_mod.send_wei_alert_discord if args.target == "prod" else None),
+                out_path=args.out,
+            )
+            print(json.dumps(receipt, indent=2, ensure_ascii=False))
+            return 0
+
         receipt = run_rollback_to_d1(
             domains=domains,
             t0_utc=args.t0_utc,
@@ -631,6 +979,8 @@ def main(argv: list[str] | None = None) -> int:
                 else None
             ),
             alert_fn=(freeze_mod.send_wei_alert_discord if args.target == "prod" else None),
+            emergency_override=bool(args.emergency_early_freeze),
+            wei_approval_ref=args.wei_approval_ref,
             rev=args.rev,
             out_path=args.out,
         )

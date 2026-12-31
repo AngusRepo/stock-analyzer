@@ -62,7 +62,16 @@ def _make_valid_verify_evidence() -> dict[str, Any]:
             "checksum_verified": True,
         },
         "db_routing_scope_missing": 0,
-        "registry_missing_by_domain": {d: 0 for d in common.CUTOVER_DOMAIN_ORDER},
+        "registry_check_raw": {
+            "ok": True,
+            "errors": [],
+            "inventory": {
+                "by_domain": {
+                    d: {"effective_missing": 0, "locked_writes": 0}
+                    for d in common.CUTOVER_DOMAIN_ORDER
+                }
+            },
+        },
         "w5_e2e_parity_3day": {
             "schema_version": verify_cutover.W5_PARITY_SCHEMA_VERSION,
             "target": "local_replay",
@@ -588,12 +597,25 @@ def test_sa12_verify_cutover_reads_all_8_raw_receipts_directly(tmp_path: Path) -
         ),
         encoding="utf-8",
     )
+    reg_raw_obj = {
+        "ok": True,
+        "errors": [],
+        "inventory": {
+            "by_domain": {
+                d: {"effective_missing": 0, "locked_writes": 0}
+                for d in common.CUTOVER_DOMAIN_ORDER
+            }
+        },
+    }
+    reg_raw_bytes = json.dumps(reg_raw_obj).encode("utf-8")
+    (rdir / "registry_raw.json").write_bytes(reg_raw_bytes)
     (rdir / "registry_receipt.json").write_text(
         json.dumps(
             {
                 **ext_env,
+                "raw_output_sha256": "sha256:" + hashlib.sha256(reg_raw_bytes).hexdigest(),
                 "schema_version": verify_cutover.REGISTRY_AUDIT_SCHEMA_VERSION,
-                "registry_missing_by_domain": {d: 0 for d in common.CUTOVER_DOMAIN_ORDER},
+                **reg_raw_obj,
             }
         ),
         encoding="utf-8",
@@ -779,7 +801,7 @@ def test_verify_cutover_mutation_reds_return_no_go(
     if mutator_name == "scope_missing_1":
         ev["db_routing_scope_missing"] = 1
     elif mutator_name == "registry_missing_1":
-        ev["registry_missing_by_domain"]["ops"] = 1
+        ev["registry_check_raw"]["inventory"]["by_domain"]["ops"]["effective_missing"] = 1
     elif mutator_name == "missing_rollback_receipt":
         ev.pop("rollback_drill_receipt")
     elif mutator_name == "rollback_over_30_min":
@@ -1324,3 +1346,11 @@ def test_freeze_pauses_every_writer_and_takes_t0_after_drain(
         paused = [job for job, state in rb.items() if state == "PAUSED"]
     assert set(classified["write_schedulers"]) <= set(paused)
     assert receipt["t0_utc"] > drained_at[0]
+
+@pytest.fixture(autouse=True)
+def _pin_legacy_cutover_saturday_window(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pin wall-clock to 2027-01-09 10:00 TW (planned Sat cutover window) for pre-§8.6 legacy tests."""
+    import datetime as _dt
+    import p5_common as _p5c
+
+    monkeypatch.setattr(_p5c, "utc_now_dt", lambda: _dt.datetime(2027, 1, 9, 2, 0, 0, tzinfo=_dt.timezone.utc))

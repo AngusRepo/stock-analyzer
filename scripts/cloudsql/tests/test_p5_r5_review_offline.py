@@ -158,6 +158,7 @@ def test_prod_rollback_stops_before_the_freeze_while_the_kv_fallback_is_deployed
     with pytest.raises(fz.WriteFreezeProbeUnknownError, match="(?i)kv_fallback"):
         rollback_mod.run_rollback_to_d1(
             t0_utc="2027-01-09T02:00:00Z", target="prod", apply=True, go=True, pg_dsn="host=127.0.0.1 dbname=sv_test_dummy",
+            pg_readable_check_fn=lambda: True,
             d1_backend=backfill.SqliteD1BatchWriter(tmp_path), kv_get=kv.get, kv_put=kv.__setitem__, writer_probes=r4.QUIET,
             pg_retention_readback_fn=lambda: True, out_path=tmp_path / "rb.json",
             **({"kv_fallback_check_fn": still_there} if given else {}),
@@ -243,3 +244,11 @@ def test_full_compare_sees_a_missing_row_at_either_end(monkeypatch: pytest.Monke
     )
     field = "unrecorded_pg_only_count" if side == "d1" else "unrecorded_d1_only_count"
     assert [d.get(field) for d in diffs] == [1]
+
+@pytest.fixture(autouse=True)
+def _pin_legacy_cutover_saturday_window(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pin wall-clock to 2027-01-09 10:00 TW (planned Sat cutover window) for pre-§8.6 legacy tests."""
+    import datetime as _dt
+    import p5_common as _p5c
+
+    monkeypatch.setattr(_p5c, "utc_now_dt", lambda: _dt.datetime(2027, 1, 9, 2, 0, 0, tzinfo=_dt.timezone.utc))

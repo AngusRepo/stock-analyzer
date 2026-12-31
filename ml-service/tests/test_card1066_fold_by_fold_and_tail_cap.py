@@ -720,6 +720,9 @@ def _install_30model_fakes(
     slow_market_challenger: tuple[str, int, float] | None = None,
     fail_challenger: dict[tuple[str, int], list[str]] | None = None,
     challenger_attempt_counts: dict[tuple[str, int], int] | None = None,
+    fail_core: dict[tuple[str, int], list[BaseException | str]] | None = None,
+    core_attempt_counts: dict[tuple[str, int], int] | None = None,
+    slow_core: tuple[str, int, float] | None = None,
     blocks_behavior: str = "ok",
     fast_delays: bool = True,
 ) -> None:
@@ -772,18 +775,39 @@ def _install_30model_fakes(
             return errors[attempt_idx]
         return None
 
+    def _consume_core_failure(model_key: str, wid: int) -> BaseException | str | None:
+        key = (model_key, wid)
+        if core_attempt_counts is not None:
+            core_attempt_counts[key] = core_attempt_counts.get(key, 0) + 1
+        if not fail_core or key not in fail_core:
+            return None
+        attempt_idx = (core_attempt_counts or {}).get(key, 1) - 1
+        errors = fail_core[key]
+        if attempt_idx < len(errors):
+            return errors[attempt_idx]
+        return None
+
     def _make_family_fn(model_name: str, delay_s: float, *, is_gpu: bool = True):
         async def aio(payload: dict) -> dict:
             wid = int(payload["window_id"])
             alias = str(payload.get("oof_model_alias") or model_name)
             start = time.monotonic() - t0
-            if interrupt_on == (alias, wid):
-                raise RuntimeError(f"simulated_preemption_mid_w{wid}:{alias}")
             if payload.get("oof_challenger"):
                 err_msg = _consume_challenger_failure(alias, wid)
                 if err_msg is not None:
                     raise RuntimeError(err_msg)
-            await asyncio.sleep(delay_s * d_scale)
+            else:
+                core_err = _consume_core_failure(model_name, wid)
+                if core_err is not None:
+                    if isinstance(core_err, BaseException):
+                        raise core_err
+                    raise RuntimeError(core_err)
+            eff_delay = delay_s * d_scale
+            if slow_core and not payload.get("oof_challenger") and slow_core[:2] == (model_name, wid):
+                eff_delay = slow_core[2]
+            await asyncio.sleep(eff_delay)
+            if interrupt_on == (alias, wid):
+                raise KeyboardInterrupt(f"simulated_vm_preemption_mid_w{wid}:{alias}")
             if payload.get("oof_challenger"):
                 out = _write_challenger_fold_artifact(
                     bucket, dataset, alias=alias, window=windows_by_id[wid], cohort_id=cohort_id, use_real_tree=False
@@ -805,7 +829,12 @@ def _install_30model_fakes(
         wid = int(payload["window_id"])
         start = time.monotonic() - t0
         if interrupt_on == ("tree", wid):
-            raise RuntimeError(f"simulated_preemption_mid_w{wid}:tree")
+            raise KeyboardInterrupt(f"simulated_vm_preemption_mid_w{wid}:tree")
+        tree_err = _consume_core_failure("LightGBM", wid) or _consume_core_failure("tree", wid)
+        if tree_err is not None:
+            if isinstance(tree_err, BaseException):
+                raise tree_err
+            raise RuntimeError(tree_err)
         await asyncio.sleep(0.025 * d_scale)
         w = windows_by_id[wid]
         indiv = []
@@ -1050,18 +1079,8 @@ def test_7folds_30models_all_4_interruption_points_real_local_gcs_store_and_mani
     # ── Interruption Point 1: Mid-fold crash in w3 ─────────────────────────────────────────────
     _s1, b1, st1, ob1 = _make_real_shim_bucket(tmp_path / "int_mid_fold", dataset)
     _install_30model_fakes(monkeypatch, bucket=b1, dataset=dataset, trace=[], interrupt_on=("MASTER", 3))
-    import app.oof_forward_source_contract as fwd_contract
-    real_assess = fwd_contract.assess_fold_forward_sources
-
-    def _crash_mid_w3(result: dict, **kw: Any) -> dict:
-        if int(result["window_id"]) == 3:
-            raise RuntimeError("simulated_vm_preemption_mid_w3")
-        return real_assess(result, **kw)
-
-    monkeypatch.setattr(fwd_contract, "assess_fold_forward_sources", _crash_mid_w3)
-    with pytest.raises(RuntimeError, match="simulated_vm_preemption_mid_w3"):
+    with pytest.raises(KeyboardInterrupt, match="simulated_vm_preemption_mid_w3"):
         orch(payload_colab)
-    monkeypatch.setattr(fwd_contract, "assess_fold_forward_sources", real_assess)
 
     int1_files = _collect_combined_outbox_bytes(st1, ob1, set(dataset["base_objects"]))
     int1_outbox = _materialize_dir(tmp_path / "int1_outbox", int1_files)
@@ -2364,3 +2383,244 @@ def test_suggestion_1_colab_single_failure_recovers_on_retry_and_modal_double_fa
     assert w1_tabm["status"] == "failed"
     assert w1_tabm["reason"] == "CUDA out of memory"
     assert w1_tabm["attempts"] == 2
+
+
+def test_cr_r4_colab_core_model_single_failure_retries_once_and_recovers(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """CR r3->r4 Req 2(a): In Colab mode (fold_by_fold=True), transient non-timeout core model
+    failures (ALSTM, TabM, TimeXer, and LightGBM/tree bundle) retry once and seal cleanly."""
+    dataset = _build_small_7fold_dataset(n_folds=3)
+    cohort = "active8-oof-card1066-core-retry-ok"
+    _store, bucket, staged_dir, outbox_dir = _make_real_shim_bucket(
+        tmp_path / "core_retry_ok", dataset, cohort_id=cohort, window_ids=(0, 1, 2)
+    )
+    core_counts: dict[tuple[str, int], int] = {}
+    _install_30model_fakes(
+        monkeypatch,
+        bucket=bucket,
+        dataset=dataset,
+        trace=[],
+        cohort_id=cohort,
+        fail_core={
+            ("ALSTM", 1): ["transient_cuda_error_1"],
+            ("TabM", 1): ["transient_oom_1"],
+            ("TimeXer", 1): ["transient_timexer_1"],
+            ("LightGBM", 1): ["transient_tree_1"],
+        },
+        core_attempt_counts=core_counts,
+    )
+    orch = _raw_orchestrator()
+    payload = _base_payload(
+        dataset,
+        cohort_id=cohort,
+        concurrent_windows=1,
+        fold_by_fold=True,
+        challenger_tail_cap_s=mc.compute_colab_challenger_tail_cap_s(7, 1),
+        challenger_tail_cap_fail_closed=True,
+    )
+    res = orch(payload)
+
+    assert res["aggregate"]["oof_cohort_ready"] is True
+    for model_name in ("ALSTM", "TabM", "TimeXer", "LightGBM"):
+        assert core_counts[(model_name, 1)] == 2, f"Expected 2 attempts for {model_name} on w1"
+    files = _collect_combined_outbox_bytes(staged_dir, outbox_dir, set(dataset["base_objects"]))
+    for wid in (0, 1, 2):
+        assert recovery.fold_completion_record_path(cohort, wid) in files
+    assert f"walk_forward/oof_cohorts/{cohort}/manifest.json" in files
+
+
+@pytest.mark.parametrize("core_model", ["ALSTM", "TabM", "TimeXer", "LightGBM"])
+def test_cr_r4_colab_core_model_fails_twice_stops_immediately_and_resumes_cleanly(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    core_model: str,
+) -> None:
+    """CR r3->r4 Req 2(b): In Colab mode, when ANY core model fails twice (non-timeout),
+    STOP immediately on that fold (cancelling slow peer tasks cleanly), return
+    `core_model_failed_twice:w<N>:<Model>:<reason>` with attempts=2, reject in `run_job`,
+    keep prior folds sealed with NO manifest.json, and resume cleanly from the failed fold."""
+    from scripts.r33_colab.shim.run_job import _verify_oof_orchestrator_result
+
+    dataset = _build_small_7fold_dataset(n_folds=3)
+    cohort = f"active8-oof-card1066-core2-{core_model.lower()}"
+    _store, bucket, staged_dir, outbox_dir = _make_real_shim_bucket(
+        tmp_path / f"core2_{core_model}", dataset, cohort_id=cohort, window_ids=(0, 1, 2)
+    )
+    trace: list[dict[str, Any]] = []
+    core_counts: dict[tuple[str, int], int] = {}
+    slow_peer = "MASTER" if core_model != "MASTER" else "GNN"
+    _install_30model_fakes(
+        monkeypatch,
+        bucket=bucket,
+        dataset=dataset,
+        trace=trace,
+        cohort_id=cohort,
+        fail_core={(core_model, 1): ["CUDA out of memory", "CUDA out of memory"]},
+        core_attempt_counts=core_counts,
+        slow_core=(slow_peer, 1, 5.0),
+    )
+    orch = _raw_orchestrator()
+    payload = _base_payload(
+        dataset,
+        cohort_id=cohort,
+        concurrent_windows=1,
+        fold_by_fold=True,
+        challenger_tail_cap_s=mc.compute_colab_challenger_tail_cap_s(7, 1),
+        challenger_tail_cap_fail_closed=True,
+    )
+    t_start = time.monotonic()
+    res = orch(payload)
+    elapsed_s = time.monotonic() - t_start
+
+    # Must abort immediately without waiting for the 5.0s slow peer task!
+    assert elapsed_s < 3.0, f"Expected immediate cancellation of peer task, took {elapsed_s:.2f}s"
+    assert not any(e["wid"] == 1 and e["model"] == slow_peer for e in trace)
+
+    assert core_counts[(core_model, 1)] == 2
+    assert res["status"] == "failed"
+    assert res["failed_window_id"] == 1
+    assert res["fold_id"] == "w1"
+    assert res["failed_model"] == core_model
+    assert res["failure_reason"] == "CUDA out of memory"
+    assert res["attempts"] == 2
+    assert res["error"] == f"core_model_failed_twice:w1:{core_model}:CUDA out of memory"
+    assert res["required_action"] == "resume_oof_cohort_to_recompute_failed_fold"
+
+    # run_job fail-closed check MUST reject this non-ok result
+    oof_ok, oof_err, oof_status = _verify_oof_orchestrator_result(res)
+    assert oof_ok is False
+    assert oof_status == "failed"
+    assert oof_err is not None and f"core_model_failed_twice:w1:{core_model}:CUDA out of memory" in oof_err
+
+    # w2 must NEVER start; NO manifest.json written; w0 stays sealed, w1 NOT sealed
+    assert 2 not in {e["wid"] for e in trace}, f"w2 must not run after w1 core failure: {trace}"
+    files = _collect_combined_outbox_bytes(staged_dir, outbox_dir, set(dataset["base_objects"]))
+    assert f"walk_forward/oof_cohorts/{cohort}/manifest.json" not in files
+    assert recovery.fold_completion_record_path(cohort, 0) in files
+    assert recovery.fold_completion_record_path(cohort, 1) not in files
+
+    # Resume reuses w0 with 0 recomputation and finishes w1 + w2 cleanly
+    _sr, br, str_, obr = _make_real_shim_bucket(
+        tmp_path / f"core2_resume_{core_model}",
+        dataset,
+        cohort_id=cohort,
+        window_ids=(0, 1, 2),
+        staged_resume_files=files,
+    )
+    trace_r: list[dict[str, Any]] = []
+    _install_30model_fakes(monkeypatch, bucket=br, dataset=dataset, trace=trace_r, cohort_id=cohort)
+    res_r = orch(payload)
+    assert res_r["aggregate"]["oof_cohort_ready"] is True
+    assert res_r["aggregate"]["reused_fold_ids"] == [0]
+    assert res_r["aggregate"]["new_fold_ids"] == [1, 2]
+    assert [e for e in trace_r if e["wid"] == 0] == []
+    assert {e["wid"] for e in trace_r} == {1, 2}
+
+
+def test_cr_r4_colab_core_timeout_does_not_retry_and_modal_core_failure_untouched(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """CR r3->r4 Req 2(c):
+    1. In Colab mode, TimeoutError on a core model stops immediately with attempts==1 (no retry).
+    2. In Modal mode (fold_by_fold=False), core model failure is 100% untouched (attempts==1,
+       no extra retry, continues remaining folds and writes manifest.json)."""
+    dataset = _build_small_7fold_dataset(n_folds=3)
+    orch = _raw_orchestrator()
+
+    # Part 1: Colab TimeoutError -> no retry (attempts == 1)
+    cohort_to = "active8-oof-card1066-core-timeout"
+    _st, bt, _stt, _obt = _make_real_shim_bucket(tmp_path / "colab_to", dataset, cohort_id=cohort_to, window_ids=(0, 1, 2))
+    to_counts: dict[tuple[str, int], int] = {}
+    _install_30model_fakes(
+        monkeypatch,
+        bucket=bt,
+        dataset=dataset,
+        trace=[],
+        cohort_id=cohort_to,
+        fail_core={("ALSTM", 1): [TimeoutError("trainer_timeout_1800s")]},
+        core_attempt_counts=to_counts,
+    )
+    payload_colab = _base_payload(
+        dataset,
+        cohort_id=cohort_to,
+        concurrent_windows=1,
+        fold_by_fold=True,
+        challenger_tail_cap_s=mc.compute_colab_challenger_tail_cap_s(7, 1),
+        challenger_tail_cap_fail_closed=True,
+    )
+    res_to = orch(payload_colab)
+    assert to_counts[("ALSTM", 1)] == 1
+    assert res_to["status"] == "failed"
+    assert res_to["attempts"] == 1
+    assert res_to["error"] == "core_model_timeout:w1:ALSTM:trainer_timeout_1800s"
+
+    # Part 2: Modal mode (fold_by_fold=False) core failure stays 100% untouched!
+    cohort_modal = "active8-oof-card1066-modal-core-untouched"
+    _sm, bm, stm, obm = _make_real_shim_bucket(tmp_path / "modal_core", dataset, cohort_id=cohort_modal, window_ids=(0, 1, 2))
+    modal_counts: dict[tuple[str, int], int] = {}
+    modal_trace: list[dict[str, Any]] = []
+    _install_30model_fakes(
+        monkeypatch,
+        bucket=bm,
+        dataset=dataset,
+        trace=modal_trace,
+        cohort_id=cohort_modal,
+        fail_core={("ALSTM", 1): ["CUDA out of memory", "CUDA out of memory"]},
+        core_attempt_counts=modal_counts,
+    )
+    payload_modal = _base_payload(dataset, cohort_id=cohort_modal, concurrent_windows=3)
+    res_m = orch(payload_modal)
+    # Modal must NOT retry core models (attempts == 1) and must still run all 3 folds & write manifest.json!
+    assert modal_counts[("ALSTM", 1)] == 1
+    assert {e["wid"] for e in modal_trace} == {0, 1, 2}
+    files_m = _collect_combined_outbox_bytes(stm, obm, set(dataset["base_objects"]))
+    assert f"walk_forward/oof_cohorts/{cohort_modal}/manifest.json" in files_m
+    manifest_m = json.loads(files_m[f"walk_forward/oof_cohorts/{cohort_modal}/manifest.json"].decode("utf-8"))
+    assert manifest_m["windows"][1]["model_metrics"]["ALSTM"]["status"] == "failed"
+    assert "CUDA out of memory" in str(manifest_m["windows"][1]["model_metrics"]["ALSTM"]["reason"])
+
+
+def test_cr_r4_forward_extension_rejects_colab_oof_cohort_fail_closed() -> None:
+    """CR r3->r4 Req 4: Manual forward-extension fails closed on Colab-produced OOF cohorts
+    (detected via manifest producer_runtime OR sibling execution_receipt.json)."""
+    from app.oof_forward_extension import _verify_base_manifest
+
+    class _MemBlob:
+        def __init__(self, store: dict[str, bytes], name: str) -> None:
+            self._store = store
+            self._name = name
+
+        def exists(self) -> bool:
+            return self._name in self._store
+
+        def download_as_text(self) -> str:
+            return self._store[self._name].decode("utf-8")
+
+    class _MemBucket:
+        def __init__(self, store: dict[str, bytes]) -> None:
+            self._store = store
+
+        def blob(self, name: str) -> _MemBlob:
+            return _MemBlob(self._store, name)
+
+    manifest_path = "walk_forward/oof_cohorts/c-colab/manifest.json"
+
+    # Case 1: manifest carries producer_runtime='colab-a100-py311'
+    b1 = _MemBucket({
+        manifest_path: json.dumps({"schema_version": "active8-oof-cohort-manifest-v5", "producer_runtime": "colab-a100-py311"}).encode(),
+    })
+    with pytest.raises(ValueError, match="forward_extension_unsupported_for_colab_oof_cohort"):
+        _verify_base_manifest(b1, manifest_path)
+
+    # Case 2: manifest omits producer_runtime, sibling execution_receipt.json carries colab runtime
+    b2 = _MemBucket({
+        manifest_path: json.dumps({"schema_version": "active8-oof-cohort-manifest-v5"}).encode(),
+        "walk_forward/oof_cohorts/c-colab/execution_receipt.json": json.dumps(
+            {"producer_runtime": "colab-l4-py311", "producer": "colab"}
+        ).encode(),
+    })
+    with pytest.raises(ValueError, match="forward_extension_unsupported_for_colab_oof_cohort"):
+        _verify_base_manifest(b2, manifest_path)

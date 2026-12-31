@@ -742,13 +742,17 @@ def test_n2_publisher_rejects_upload_time_toctou_valid_npz_replacement_m15(tmp_p
     # Locate the very first file-backed item in upload order so failure occurs before ANY GCS write.
     _, plan = build_publish_plan(verified)
     first_file_item = next(item for item in plan if item.inline_bytes is None and item.local_path is not None)
-    assert first_file_item.rel_path.endswith(".npz")
     assert first_file_item.local_path is not None
 
-    # Swap disk file AFTER verification with a completely format-valid .npz (passes M7 gate, different sha256).
-    swapped_npz = make_valid_extratrees_npz_bytes("TOCTOU_Swapped", "v2")
-    assert sha256_bytes(swapped_npz) != first_file_item.sha256
-    first_file_item.local_path.write_bytes(swapped_npz)
+    # Swap disk file AFTER verification with completely format-valid bytes (passes M7 gate, different sha256).
+    if first_file_item.rel_path.endswith(".npz"):
+        swapped_bytes = make_valid_extratrees_npz_bytes("TOCTOU_Swapped", "v2")
+    elif first_file_item.rel_path.endswith(".json"):
+        swapped_bytes = json.dumps({"model_name": "TOCTOU_Swapped", "version": "v2"}, sort_keys=True).encode("utf-8")
+    else:
+        swapped_bytes = make_valid_pt_bytes()
+    assert sha256_bytes(swapped_bytes) != first_file_item.sha256
+    first_file_item.local_path.write_bytes(swapped_bytes)
 
     bucket = FakeGcsBucket()
     with pytest.raises(VerificationError) as exc_info:
@@ -757,6 +761,29 @@ def test_n2_publisher_rejects_upload_time_toctou_valid_npz_replacement_m15(tmp_p
     assert exc_info.value.details["rel_path"] == first_file_item.rel_path
     assert bucket.write_calls == []
     assert bucket.store == {}
+
+    # Also prove format-valid .npz TOCTOU replacement is rejected at upload time.
+    npz_item = next(
+        item for item in plan if item.inline_bytes is None and item.local_path is not None and item.rel_path.endswith(".npz")
+    )
+    assert npz_item.local_path is not None
+    # Restore first_file_item first by re-building a fresh fixture.
+    fx2 = build_oof_outbox_fixture(tmp_path / "npz_toctou")
+    verified2 = _verify_oof(fx2)
+    _, plan2 = build_publish_plan(verified2)
+    npz_item2 = next(
+        item for item in plan2 if item.inline_bytes is None and item.local_path is not None and item.rel_path.endswith(".npz")
+    )
+    assert npz_item2.local_path is not None
+    swapped_npz = make_valid_extratrees_npz_bytes("TOCTOU_Swapped", "v2")
+    assert sha256_bytes(swapped_npz) != npz_item2.sha256
+    npz_item2.local_path.write_bytes(swapped_npz)
+    bucket2 = FakeGcsBucket()
+    with pytest.raises(VerificationError) as exc_info2:
+        publish_verified_outbox(verified2, bucket=bucket2, upload=True)
+    assert exc_info2.value.code == "publish_local_file_mutated"
+    assert exc_info2.value.details["rel_path"] == npz_item2.rel_path
+    assert npz_item2.rel_path not in bucket2.store
 
 
 # S8 (CR r5): contract test ensuring common.normalize_producer_runtime agrees with C6 _normalize_producer.

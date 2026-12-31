@@ -683,7 +683,11 @@ class OofForwardExtensionRequest(BaseModel):
 
 @router.post("/walk_forward/oof/forward-extension")
 async def build_walk_forward_oof_forward_extension(req: OofForwardExtensionRequest):
-    """Build frozen forward OOS evidence without retraining or promotion."""
+    """Build frozen forward OOS evidence without retraining or promotion.
+
+    Colab-produced OOF cohorts are not supported by manual forward-extension
+    (fail closed with `forward_extension_unsupported_for_colab_oof_cohort`).
+    """
     if not req.confirm:
         raise HTTPException(
             status_code=400,

@@ -4393,6 +4393,167 @@ def walk_forward_orchestrator(payload: dict) -> dict:
                 f"challenger_failed_twice:w{self.window_id}:{self.model_name}:{self.reason}"
             )
 
+    class _ColabCoreModelFailedError(RuntimeError):
+        def __init__(
+            self,
+            *,
+            window_id: int,
+            model_name: str,
+            reason: str,
+            attempts: int,
+            is_timeout: bool = False,
+        ) -> None:
+            self.window_id = int(window_id)
+            self.model_name = str(model_name)
+            self.reason = str(reason)
+            self.attempts = int(attempts)
+            self.is_timeout = bool(is_timeout)
+            if self.is_timeout:
+                prefix = "core_model_timeout"
+            elif self.attempts >= 2:
+                prefix = "core_model_failed_twice"
+            else:
+                prefix = "core_model_failed"
+            self.error_code = f"{prefix}:w{self.window_id}:{self.model_name}:{self.reason}"
+            super().__init__(self.error_code)
+
+    def _core_family_failure_reason(model_name: str, res: object) -> str | None:
+        if not isinstance(res, dict):
+            return f"invalid_result_type:{type(res).__name__}"
+        if res.get("error"):
+            return str(res.get("error")).strip() or "core_model_error"
+        tracking = (res.get("ic_tracking") or {}).get(model_name) or {}
+        oof_artifact = res.get("oof_artifact") or {}
+        if not oof_artifact.get("path"):
+            return "oof_artifact_missing"
+        if not _oof_coverage_contract(tracking.get("model_cpcv")):
+            return "oof_coverage_evidence_missing"
+        return None
+
+    async def _run_colab_core_family_model(
+        model_name: str,
+        fn,
+        model_payload: dict,
+        *,
+        wid: int,
+    ) -> dict:
+        """Colab fold-by-fold only: retry a failed core model once (non-timeout), fail-closed on 2nd failure."""
+        from app.market_conditioner import CHALLENGER_ATTEMPTS
+
+        attempts = 0
+        while True:
+            attempts += 1
+            try:
+                res = await fn.remote.aio(dict(model_payload))
+            except (TimeoutError, asyncio.TimeoutError) as exc:
+                reason = str(exc).strip() or type(exc).__name__
+                print(
+                    f"[ColabCore] {model_name} w{wid} timed out on attempt {attempts}: {reason}; "
+                    "stopping immediately (Colab fail-closed)"
+                )
+                raise _ColabCoreModelFailedError(
+                    window_id=wid,
+                    model_name=model_name,
+                    reason=reason,
+                    attempts=attempts,
+                    is_timeout=True,
+                ) from exc
+            except Exception as exc:  # noqa: BLE001
+                res = {"error": str(exc).strip() or type(exc).__name__}
+            fail_reason = _core_family_failure_reason(model_name, res)
+            if fail_reason is None:
+                return res
+            if attempts >= CHALLENGER_ATTEMPTS:
+                print(
+                    f"[ColabCore] {model_name} w{wid} failed after {attempts} attempt(s): {fail_reason}; "
+                    "stopping immediately (Colab fail-closed)"
+                )
+                raise _ColabCoreModelFailedError(
+                    window_id=wid,
+                    model_name=model_name,
+                    reason=fail_reason,
+                    attempts=attempts,
+                )
+            print(
+                f"[ColabCore] {model_name} w{wid} failed "
+                f"({fail_reason[:200]}); sending it once more"
+            )
+
+    def _tree_bundle_first_failure(res: object, requested_trees: list[str]) -> tuple[str, str] | None:
+        if not isinstance(res, dict):
+            return (requested_trees[0], f"invalid_result_type:{type(res).__name__}")
+        if res.get("error"):
+            return (requested_trees[0], str(res.get("error")).strip() or "tree_bundle_error")
+        tree_oof = {
+            row.get("model_name"): row
+            for row in ((res.get("oos_artifact") or {}).get("individual_artifacts") or [])
+            if isinstance(row, dict)
+        }
+        results_map = res.get("results") if isinstance(res.get("results"), dict) else {}
+        for m in requested_trees:
+            m_res = results_map.get(m)
+            if not isinstance(m_res, dict):
+                return (m, "tree_model_result_missing")
+            if m_res.get("error"):
+                return (m, str(m_res.get("error")).strip() or "tree_model_error")
+            if m_res.get("skipped"):
+                return (m, str(m_res.get("reason") or "tree_model_skipped").strip())
+            artifact = tree_oof.get(m) or {}
+            if not artifact.get("path"):
+                return (m, "oof_artifact_missing")
+            if not _oof_coverage_contract(m_res.get("model_cpcv")):
+                return (m, "oof_coverage_evidence_missing")
+        return None
+
+    async def _run_colab_core_tree_bundle(
+        tree_payload: dict,
+        requested_trees: list[str],
+        *,
+        wid: int,
+    ) -> dict:
+        """Colab fold-by-fold only: retry a failed tree bundle once (non-timeout), fail-closed on 2nd failure."""
+        from app.market_conditioner import CHALLENGER_ATTEMPTS
+
+        attempts = 0
+        while True:
+            attempts += 1
+            try:
+                res = await train_wf_tree_window.remote.aio(dict(tree_payload))
+            except (TimeoutError, asyncio.TimeoutError) as exc:
+                reason = str(exc).strip() or type(exc).__name__
+                print(
+                    f"[ColabCore] {requested_trees[0]} w{wid} timed out on attempt {attempts}: {reason}; "
+                    "stopping immediately (Colab fail-closed)"
+                )
+                raise _ColabCoreModelFailedError(
+                    window_id=wid,
+                    model_name=requested_trees[0],
+                    reason=reason,
+                    attempts=attempts,
+                    is_timeout=True,
+                ) from exc
+            except Exception as exc:  # noqa: BLE001
+                res = {"error": str(exc).strip() or type(exc).__name__}
+            failed = _tree_bundle_first_failure(res, requested_trees)
+            if failed is None:
+                return res
+            failed_model, fail_reason = failed
+            if attempts >= CHALLENGER_ATTEMPTS:
+                print(
+                    f"[ColabCore] {failed_model} w{wid} failed after {attempts} attempt(s): {fail_reason}; "
+                    "stopping immediately (Colab fail-closed)"
+                )
+                raise _ColabCoreModelFailedError(
+                    window_id=wid,
+                    model_name=failed_model,
+                    reason=fail_reason,
+                    attempts=attempts,
+                )
+            print(
+                f"[ColabCore] {failed_model} w{wid} failed "
+                f"({fail_reason[:200]}); sending it once more"
+            )
+
     def _challenger_alias(slot_name: str) -> str:
         slot_cfg = (challenger_slots.get(slot_name) or {}).get("payload_config") or {}
         alias = str(slot_cfg.get("oof_model_alias") or "").strip()
@@ -4480,8 +4641,15 @@ def walk_forward_orchestrator(payload: dict) -> dict:
         # Same payload and the same place in the gather below; only the send moves earlier.
         early_calls = {}
         if "TimeXer" in models:
-            early_calls["TimeXer"] = asyncio.ensure_future(
-                train_timexer_universal.remote.aio(_family_payload("TimeXer")))
+            if fold_by_fold:
+                early_calls["TimeXer"] = asyncio.ensure_future(
+                    _run_colab_core_family_model(
+                        "TimeXer", train_timexer_universal, _family_payload("TimeXer"), wid=wid
+                    )
+                )
+            else:
+                early_calls["TimeXer"] = asyncio.ensure_future(
+                    train_timexer_universal.remote.aio(_family_payload("TimeXer")))
 
         # Step 0: per-window feature selection prevents future leakage in the tree path.
         # Tree training requires this pool for the same window.
@@ -4539,7 +4707,8 @@ def walk_forward_orchestrator(payload: dict) -> dict:
 
         # Step 2+3: active tree family
         requested = set(models)
-        need_tree = bool(requested.intersection({"LightGBM", "XGBoost", "ExtraTrees"}))
+        requested_trees = [m for m in models if m in {"LightGBM", "XGBoost", "ExtraTrees"}]
+        need_tree = bool(requested_trees)
         tasks = []
         if need_tree:
             if fs_ok:
@@ -4549,13 +4718,32 @@ def walk_forward_orchestrator(payload: dict) -> dict:
                 tree_payload = wf_tree_fold_payload(
                     train_payload, models=requested,
                     outer_test_evidence=_r33_outer_test_fold_evidence(profile_schema))
-                tasks.append(("tree", train_wf_tree_window.remote.aio(tree_payload)))
+                if fold_by_fold:
+                    tasks.append((
+                        "tree",
+                        _run_colab_core_tree_bundle(tree_payload, requested_trees, wid=wid),
+                    ))
+                else:
+                    tasks.append(("tree", train_wf_tree_window.remote.aio(tree_payload)))
             else:
                 result["tree_result"] = {
                     "error": "feature_selection_required",
                     "reason": "per-window feature selection failed or produced no valid pool",
                     "fs_result": result.get("fs_result"),
                 }
+                if fold_by_fold:
+                    for leftover in early_calls.values():
+                        if not leftover.done():
+                            leftover.cancel()
+                    if early_calls:
+                        await asyncio.gather(*early_calls.values(), return_exceptions=True)
+                    fs_err = str((result.get("fs_result") or {}).get("error") or "feature_selection_required").strip()
+                    raise _ColabCoreModelFailedError(
+                        window_id=wid,
+                        model_name=requested_trees[0],
+                        reason=f"feature_selection_required:{fs_err}",
+                        attempts=1,
+                    )
         family_tasks = (
             ("TabM", train_tabm_universal),
             ("GNN", train_gnn_graphsage_universal),
@@ -4569,7 +4757,16 @@ def walk_forward_orchestrator(payload: dict) -> dict:
         )
         for model_name, fn in family_tasks:
             if model_name in requested:
-                tasks.append((model_name, early_calls.pop(model_name, None) or fn.remote.aio(_family_payload(model_name))))
+                if fold_by_fold:
+                    tasks.append((
+                        model_name,
+                        early_calls.pop(model_name, None)
+                        or _run_colab_core_family_model(
+                            model_name, fn, _family_payload(model_name), wid=wid
+                        ),
+                    ))
+                else:
+                    tasks.append((model_name, early_calls.pop(model_name, None) or fn.remote.aio(_family_payload(model_name))))
         gate = market_state.get("gate")
         if gate is not None:
             # Champion calls start now so the gate can see when they finish; gathered below as before.
@@ -4610,8 +4807,48 @@ def walk_forward_orchestrator(payload: dict) -> dict:
             else:
                 challenger_results[name] = {"status": "unsupported", "reason": "challenger_trainer_not_registered"}
         if tasks:
-            raw = await asyncio.gather(*[t[1] for t in tasks], return_exceptions=True)
-            for (kind, _), r in zip(tasks, raw):
+            if fold_by_fold:
+                futs = [(kind, asyncio.ensure_future(call)) for kind, call in tasks]
+                fut_to_idx = {fut: idx for idx, (_kind, fut) in enumerate(futs)}
+                pending = set(fut_to_idx.keys())
+                raw = [None] * len(futs)
+                core_abort_exc: _ColabCoreModelFailedError | None = None
+                try:
+                    while pending:
+                        done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                        for fut in done:
+                            idx = fut_to_idx[fut]
+                            try:
+                                raw[idx] = fut.result()
+                            except _ColabCoreModelFailedError as core_exc:
+                                if core_abort_exc is None:
+                                    core_abort_exc = core_exc
+                            except BaseException as exc:
+                                raw[idx] = exc
+                        if core_abort_exc is not None:
+                            if gate is not None:
+                                gate.closed.set()
+                            for rem in pending:
+                                if not rem.done():
+                                    rem.cancel()
+                            if pending:
+                                await asyncio.gather(*pending, return_exceptions=True)
+                            pending.clear()
+                            raise core_abort_exc
+                except BaseException:
+                    if gate is not None:
+                        gate.closed.set()
+                    for rem in pending:
+                        if not rem.done():
+                            rem.cancel()
+                    if pending:
+                        await asyncio.gather(*pending, return_exceptions=True)
+                    raise
+                task_pairs = futs
+            else:
+                raw = await asyncio.gather(*[t[1] for t in tasks], return_exceptions=True)
+                task_pairs = tasks
+            for (kind, _), r in zip(task_pairs, raw):
                 if kind.startswith("challenger:"):
                     challenger_results[kind.removeprefix("challenger:")] = _challenger_outcome(r)
                     continue
@@ -4685,6 +4922,18 @@ def walk_forward_orchestrator(payload: dict) -> dict:
             if (result["model_metrics"].get(model_name) or {}).get("status") != "ready"
             or model_name not in result["model_metrics"]
         ]
+        if fold_by_fold and missing_models:
+            first_missing = missing_models[0]
+            missing_reason = str(
+                (result["model_metrics"].get(first_missing) or {}).get("reason")
+                or "core_model_missing"
+            ).strip()
+            raise _ColabCoreModelFailedError(
+                window_id=wid,
+                model_name=first_missing,
+                reason=missing_reason,
+                attempts=2,
+            )
         forward_source_contract = assess_fold_forward_sources(
             result,
             cohort_id=cohort_id,
@@ -5018,6 +5267,18 @@ def walk_forward_orchestrator(payload: dict) -> dict:
             "failed_window_id": exc.window_id,
             "fold_id": f"w{exc.window_id}",
             "failed_slot": exc.slot_name,
+            "failed_model": exc.model_name,
+            "failure_reason": exc.reason,
+            "attempts": exc.attempts,
+            "required_action": "resume_oof_cohort_to_recompute_failed_fold",
+        }
+    except _ColabCoreModelFailedError as exc:
+        return {
+            "status": "failed",
+            "error": exc.error_code,
+            "cohort_id": cohort_id,
+            "failed_window_id": exc.window_id,
+            "fold_id": f"w{exc.window_id}",
             "failed_model": exc.model_name,
             "failure_reason": exc.reason,
             "attempts": exc.attempts,

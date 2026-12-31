@@ -949,8 +949,8 @@ def _build_realistic_prep_and_seq_oof_fixture(
                 "oos_ic": 0.04,
             }
 
-            if include_downstream_and_intermediates:
-                if model_name in ("LightGBM", "ExtraTrees"):
+            if include_downstream_and_intermediates or wid == latest_wid or model_name in ("ModernNCA", "MASTER"):
+                if model_name in ("LightGBM", "ExtraTrees") and (include_downstream_and_intermediates or wid == latest_wid):
                     ext = "txt" if model_name == "LightGBM" else "npz"
                     model_bytes = (
                         make_valid_lgbm_txt_bytes(model_name, fold_version)
@@ -981,7 +981,7 @@ def _build_realistic_prep_and_seq_oof_fixture(
                         downstream_required_paths.update({fm_art, fm_meta})
                     else:
                         local_only_intermediate_paths.update({fm_art, fm_meta})
-                elif model_name in ("TabM", "GNN"):
+                elif model_name in ("TabM", "GNN") and (include_downstream_and_intermediates or wid == latest_wid):
                     pt_rel = f"universal/{slug}/{fold_version}.pt"
                     meta_rel = f"universal/{slug}/metadata_{fold_version}.json"
                     pt_sha = _write_outbox(pt_rel, make_valid_pt_bytes())
@@ -1008,12 +1008,14 @@ def _build_realistic_prep_and_seq_oof_fixture(
                 elif model_name in ("ModernNCA", "MASTER"):
                     pt_rel = f"universal/{slug}/{fold_version}.pt"
                     meta_rel = f"universal/{slug}/metadata_{fold_version}.json"
-                    pt_sha = _write_outbox(pt_rel, make_valid_pt_bytes())
+                    pt_sha = None
+                    if include_downstream_and_intermediates:
+                        pt_sha = _write_outbox(pt_rel, make_valid_pt_bytes())
+                        local_only_intermediate_paths.add(pt_rel)
                     meta_doc = {
                         "model_name": model_name,
                         "version": fold_version,
-                        "artifact_path": pt_rel,
-                        "checksum": pt_sha,
+                        **({"artifact_path": pt_rel, "checksum": pt_sha} if pt_sha else {}),
                         "producer_source_sha": producer_sha,
                         "producer_runtime": runtime,
                         "fit_report": {"mode": "fold", "window_id": wid, "median_best_epochs_trained": 7},
@@ -1024,19 +1026,16 @@ def _build_realistic_prep_and_seq_oof_fixture(
                     window_extra[f"{model_name}_result"] = {
                         "status": "ok",
                         "version": fold_version,
-                        "artifact_path": pt_rel,
+                        **({"artifact_path": pt_rel, "checksum": pt_sha} if pt_sha else {}),
                         "metadata_path": meta_rel,
-                        "checksum": pt_sha,
                     }
                     # ModernNCA/MASTER fold metadata JSON is read across ALL folds by r33_full_fit_epochs!
                     downstream_required_paths.add(meta_rel)
-                    # Their fold .pt weights are local-only intermediates!
-                    local_only_intermediate_paths.add(pt_rel)
-                elif model_name == "ALSTM":
+                elif include_downstream_and_intermediates and model_name == "ALSTM":
                     pt_rel = f"universal/alstm/{fold_version}.pt"
                     _write_outbox(pt_rel, make_valid_pt_bytes())
                     local_only_intermediate_paths.add(pt_rel)
-                elif model_name == "PatchTST":
+                elif include_downstream_and_intermediates and model_name == "PatchTST":
                     nf_zip_bytes = make_valid_nf_zip_transitional_bytes("PatchTST")
                     nf_zip_sha = sha256_bytes(nf_zip_bytes)
                     nf_zip_rel = f"{prep_prefix}/oof/{cohort_id}/{fid}/patchtst.{nf_zip_sha}.zip"
@@ -1046,7 +1045,7 @@ def _build_realistic_prep_and_seq_oof_fixture(
                     _write_outbox(ev_rel, json.dumps({"model_name": "PatchTST", "fold_id": fid}).encode("utf-8"))
                     _write_outbox(asof_rel, json.dumps({"schema_version": "sequence-asof-predictions-v1", "rows": []}).encode("utf-8"))
                     local_only_intermediate_paths.update({nf_zip_rel, ev_rel, asof_rel})
-                elif model_name == "TimeXer":
+                elif include_downstream_and_intermediates and model_name == "TimeXer":
                     ev_rel = f"{prep_prefix}/oof/{cohort_id}/{fid}/timexer.evidence.json"
                     _write_outbox(ev_rel, json.dumps({"model_name": "TimeXer", "fold_id": fid}).encode("utf-8"))
                     local_only_intermediate_paths.add(ev_rel)
@@ -1087,15 +1086,17 @@ def _build_realistic_prep_and_seq_oof_fixture(
                 "coverage": 1.0,
                 "oos_ic": 0.045,
             }
-            if include_downstream_and_intermediates and ch_name == "MASTER_RESID3":
+            if ch_name == "MASTER_RESID3":
                 ch_pt_rel = f"universal/{ch_slug}/{fold_version}.pt"
                 ch_meta_rel = f"universal/{ch_slug}/metadata_{fold_version}.json"
-                ch_pt_sha = _write_outbox(ch_pt_rel, make_valid_pt_bytes())
+                ch_pt_sha = None
+                if include_downstream_and_intermediates:
+                    ch_pt_sha = _write_outbox(ch_pt_rel, make_valid_pt_bytes())
+                    local_only_intermediate_paths.add(ch_pt_rel)
                 ch_meta_doc = {
                     "model_name": ch_name,
                     "version": fold_version,
-                    "artifact_path": ch_pt_rel,
-                    "checksum": ch_pt_sha,
+                    **({"artifact_path": ch_pt_rel, "checksum": ch_pt_sha} if ch_pt_sha else {}),
                     "producer_source_sha": producer_sha,
                     "producer_runtime": runtime,
                     "variant_challenger": {"alias": ch_name, "base_model": "MASTER"},
@@ -1105,11 +1106,11 @@ def _build_realistic_prep_and_seq_oof_fixture(
                 _write_outbox(ch_meta_rel, json.dumps(ch_meta_doc, sort_keys=True).encode("utf-8"))
                 ch_entry["metadata_path"] = ch_meta_rel
                 downstream_required_paths.add(ch_meta_rel)
-                local_only_intermediate_paths.add(ch_pt_rel)
             ch_metrics[slot] = ch_entry
 
-        if include_downstream_and_intermediates:
+        if tree_regs:
             window_extra["tree_result"] = {"artifact_registrations": tree_regs}
+        if include_downstream_and_intermediates:
             man_int = f"{prep_prefix}/manifests/{fold_version}-tree.json"
             oos_int = f"{prep_prefix}/oos/{fold_version}/tree.npz"
             oos_buf = io.BytesIO()

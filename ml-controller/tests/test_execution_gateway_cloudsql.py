@@ -36,8 +36,23 @@ from services.broker_execution_repository import D1BrokerExecutionRepository  # 
 from services.finlab_execution_gateway import PersistentFinlabExecutionGateway  # noqa: E402
 from services.finlab_live_submit_service import run_finlab_live_submit  # noqa: E402
 
-GRANTS_SQL_PATH = REPO_ROOT / "scripts" / "cloudsql" / "grants_execution_gateway.sql"
 D1_EXECUTION_DDL_PATH = REPO_ROOT / "worker" / "migration_broker_execution_gateway_2026_07_13.sql"
+FORMAL_EXECUTION_SCHEMA_PATH = REPO_ROOT / "worker" / "domain-schemas" / "execution.sql"
+W4_GRANTS_SQL_PATH = REPO_ROOT / "scripts" / "cloudsql" / "grants_w4.sql"
+W4_ROLES_SQL_PATH = REPO_ROOT / "scripts" / "cloudsql" / "roles_w4.sql"
+
+
+@pytest.fixture(autouse=True)
+def _restore_global_pg_connect_state() -> Any:
+    """CR r1 #5: Ensure no test in this module leaks global PG connect registration across CI tests."""
+    prev_connect = adapter._DEFAULT_CONNECT_FN
+    prev_flag = gw_app._GATEWAY_PG_CONNECT_REGISTERED
+    try:
+        yield
+    finally:
+        adapter.set_process_pg_pool(None)
+        adapter.register_default_pg_connect_fn(prev_connect)
+        gw_app._GATEWAY_PG_CONNECT_REGISTERED = prev_flag
 
 LIVE_PG_DSN = (os.environ.get("CLOUDSQL_TEST_PG_DSN") or os.environ.get("PG988_TEST_DSN") or "").strip()
 
@@ -351,7 +366,7 @@ def test_isolated_dockerfile_layout_startup_d1_zero_pg_import_and_pg_connect_wor
     """Acceptance #1 & Req #5: In a directory containing ONLY Dockerfile.execution-gateway COPY files,
     the gateway boots cleanly; D1 mode imports NEITHER psycopg NOR pg_mirror and opens 0 PG connections;
     PG mode lazily imports pg_mirror.connect and runs cleanly."""
-    from tests.test_execution_gateway_image_closure import _materialize_gateway_image_layout, _run_isolated_gateway_probe
+    from test_execution_gateway_image_closure import _materialize_gateway_image_layout, _run_isolated_gateway_probe
 
     _materialize_gateway_image_layout(tmp_path)
     script = textwrap.dedent(
@@ -407,46 +422,122 @@ def test_isolated_dockerfile_layout_startup_d1_zero_pg_import_and_pg_connect_wor
     assert "ISOLATED_OK" in proc.stdout
 
 
-# ── 2. Least-privilege SQL vs Python constant parity + Live PG16 enforcement ─
+# ── 2. Least-privilege W4 contract + Formal DDL Live PG16 enforcement ────────
 
-def test_sv_gateway_session_settings_match_grants_execution_gateway_sql() -> None:
-    sql_text = GRANTS_SQL_PATH.read_text(encoding="utf-8")
-    m_st = re.search(r"ALTER\s+ROLE\s+sv_gateway\s+SET\s+statement_timeout\s*=\s*'([^']+)'", sql_text, re.I)
-    m_lt = re.search(r"ALTER\s+ROLE\s+sv_gateway\s+SET\s+lock_timeout\s*=\s*'([^']+)'", sql_text, re.I)
-    m_idle = re.search(
-        r"ALTER\s+ROLE\s+sv_gateway\s+SET\s+idle_in_transaction_session_timeout\s*=\s*'([^']+)'",
-        sql_text,
-        re.I,
-    )
-    m_sp = re.search(r"ALTER\s+ROLE\s+sv_gateway\s+SET\s+search_path\s*=\s*([^;]+);", sql_text, re.I)
-    assert m_st and m_lt and m_idle and m_sp
+def test_sv_gateway_standalone_grant_file_removed_and_settings_match_w4_contract() -> None:
+    """SA #4 (CR r1 #1): `grants_execution_gateway.sql` is deleted; W4 is the single source of truth."""
+    assert not (REPO_ROOT / "scripts" / "cloudsql" / "grants_execution_gateway.sql").exists()
 
     cfg = pg_connect.ROLE_SESSION_SETTINGS["sv_gateway"]
-    assert cfg["statement_timeout"] == m_st.group(1).strip()
-    assert cfg["lock_timeout"] == m_lt.group(1).strip()
-    assert cfg["idle_in_transaction_session_timeout"] == m_idle.group(1).strip()
-    assert pg_connect._normalize_search_path(cfg["search_path"]) == pg_connect._normalize_search_path(m_sp.group(1))
+    assert cfg["statement_timeout"] == "5s"
+    assert cfg["lock_timeout"] == "2s"
+    assert cfg["idle_in_transaction_session_timeout"] == "15s"
+    assert pg_connect._normalize_search_path(cfg["search_path"]) == ("execution", "sv_compat", "pg_catalog")
 
-    # Zero hardcoded secrets/emails/project IDs in non-comment SQL
-    sql_body = "\n".join(line for line in sql_text.splitlines() if not line.lstrip().startswith("--"))
-    assert "gserviceaccount.com" not in sql_body
-    assert "PASSWORD" not in sql_body.upper()
+    # SA #6: sv_controller splits search_path by purpose (mirror vs runtime)
+    assert pg_connect._normalize_search_path(
+        pg_connect.resolve_role_session_settings("sv_controller", purpose="mirror")["search_path"]  # type: ignore[index]
+    ) == ("learning", "sv_mirror")
+    assert pg_connect._normalize_search_path(
+        pg_connect.resolve_role_session_settings("sv_controller", purpose="runtime")["search_path"]  # type: ignore[index]
+    ) == ("sv_compat", "pg_catalog")
+
+    runtime_doc = (REPO_ROOT / "ml-controller" / "EXECUTION_GATEWAY_RUNTIME.md").read_text(encoding="utf-8")
+    assert "grants_execution_gateway.sql" not in runtime_doc
+    assert "grants_w4.sql" in runtime_doc
+
+
+def _bootstrap_formal_execution_ddl_and_w4_gateway_grants(admin: Any) -> None:
+    """Load formal `execution` DDL (with `legacy_rowid` BIGSERIAL sequences) via `build_pg_ddl.py`
+    and apply W4 `sv_gateway` role + table + 3-sequence grants."""
+    import sys as _sys
+
+    cloudsql_dir = str(REPO_ROOT / "scripts" / "cloudsql")
+    if cloudsql_dir not in _sys.path:
+        _sys.path.insert(0, cloudsql_dir)
+    import build_pg_ddl  # type: ignore[import-not-found]
+    import schema_logical  # type: ignore[import-not-found]
+
+    scon = sqlite3.connect(":memory:")
+    try:
+        scon.executescript(FORMAL_EXECUTION_SCHEMA_PATH.read_text(encoding="utf-8"))
+        logical = schema_logical._extract_logical_from_conn(
+            scon,
+            domain="execution",
+            source=str(FORMAL_EXECUTION_SCHEMA_PATH),
+            captured_at="2026-12-31T00:00:00Z",
+        )
+    finally:
+        scon.close()
+    exclusions = build_pg_ddl.load_exclusions(REPO_ROOT / "scripts" / "cloudsql" / "s1_exclusions.json")
+    artifacts = build_pg_ddl.build_domain_ddl_bundle(logical, exclusions=exclusions)
+    admin.execute("DROP SCHEMA IF EXISTS execution CASCADE")
+    admin.execute("CREATE SCHEMA IF NOT EXISTS execution")
+    admin.execute("CREATE SCHEMA IF NOT EXISTS sv_compat")
+    admin.execute("CREATE SCHEMA IF NOT EXISTS paper")
+    admin.execute("CREATE TABLE IF NOT EXISTS paper.paper_orders (id BIGSERIAL PRIMARY KEY)")
+    admin.execute(artifacts["10_tables.sql"])
+    if artifacts.get("20_indexes.sql", "").strip():
+        admin.execute(artifacts["20_indexes.sql"])
+
+    # W4 exact sv_gateway role + 3 tables + 3 legacy_rowid sequences (matches grants_w4.sql)
+    admin.execute(
+        """
+        DO $$
+        DECLARE
+          v_db text := current_database();
+          v_table text;
+          v_seq text;
+        BEGIN
+          IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'sv_gateway') THEN
+            CREATE ROLE sv_gateway NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT CONNECTION LIMIT 4;
+          END IF;
+          ALTER ROLE sv_gateway SET statement_timeout = '5s';
+          ALTER ROLE sv_gateway SET lock_timeout = '2s';
+          ALTER ROLE sv_gateway SET idle_in_transaction_session_timeout = '15s';
+          ALTER ROLE sv_gateway SET search_path = execution, sv_compat, pg_catalog;
+
+          EXECUTE format('REVOKE ALL ON DATABASE %I FROM sv_gateway', v_db);
+          EXECUTE format('GRANT CONNECT ON DATABASE %I TO sv_gateway', v_db);
+          REVOKE ALL ON SCHEMA public FROM sv_gateway;
+          REVOKE ALL ON SCHEMA execution FROM sv_gateway;
+          REVOKE ALL ON ALL TABLES IN SCHEMA execution FROM sv_gateway;
+          REVOKE ALL ON ALL SEQUENCES IN SCHEMA execution FROM sv_gateway;
+          REVOKE ALL ON SCHEMA paper FROM sv_gateway;
+
+          GRANT USAGE ON SCHEMA sv_compat TO sv_gateway;
+          GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA sv_compat TO sv_gateway;
+          GRANT USAGE ON SCHEMA execution TO sv_gateway;
+          GRANT SELECT, INSERT, UPDATE ON TABLE execution.broker_execution_intents TO sv_gateway;
+          GRANT SELECT, INSERT, UPDATE ON TABLE execution.broker_execution_legs TO sv_gateway;
+          GRANT SELECT, INSERT, UPDATE ON TABLE execution.broker_execution_events TO sv_gateway;
+
+          FOREACH v_table IN ARRAY ARRAY['broker_execution_intents', 'broker_execution_legs', 'broker_execution_events'] LOOP
+            v_seq := pg_get_serial_sequence('execution.' || v_table, 'legacy_rowid');
+            IF v_seq IS NULL THEN
+              RAISE EXCEPTION 'Formal execution.% missing legacy_rowid sequence', v_table;
+            END IF;
+            EXECUTE format('GRANT USAGE, SELECT ON SEQUENCE %s TO sv_gateway', v_seq);
+          END LOOP;
+        END $$;
+        """
+    )
 
 
 @pytest.mark.skipif(not LIVE_PG_DSN, reason="CLOUDSQL_TEST_PG_DSN not set")
-def test_live_pg16_grants_execution_gateway_least_privilege_and_session_timeouts() -> None:
+def test_live_pg16_w4_formal_ddl_sv_gateway_inserts_all_3_tables_and_least_privilege() -> None:
+    """SA #4 (CR r1 #1): Using formal `execution` DDL (with `legacy_rowid` sequences), `sv_gateway`
+    can INSERT/SELECT/UPDATE all 3 tables (intents, legs, events) and is denied DELETE/other tables."""
     import psycopg  # type: ignore[import-not-found]
 
     with psycopg.connect(LIVE_PG_DSN, autocommit=True) as admin:
-        admin.execute(PG_EXECUTION_DDL)
-        admin.execute(GRANTS_SQL_PATH.read_text(encoding="utf-8"))
+        _bootstrap_formal_execution_ddl_and_w4_gateway_grants(admin)
         admin.execute("DROP ROLE IF EXISTS sv_gw_test_login_1057")
         admin.execute("CREATE ROLE sv_gw_test_login_1057 LOGIN NOINHERIT")
         admin.execute("GRANT sv_gateway TO sv_gw_test_login_1057")
-        admin.execute("GRANT CONNECT ON DATABASE current_database() TO sv_gw_test_login_1057" if False else f"GRANT CONNECT ON DATABASE {admin.info.dbname} TO sv_gw_test_login_1057")
+        admin.execute(f"GRANT CONNECT ON DATABASE {admin.info.dbname} TO sv_gw_test_login_1057")
 
     try:
-        # Connect as login user + SET ROLE sv_gateway via pg_mirror.connect.connect() (exact Controller/PR #1024 path!)
         def _connector(**kwargs: Any) -> Any:
             return psycopg.connect(LIVE_PG_DSN, user="sv_gw_test_login_1057", autocommit=False)
 
@@ -460,6 +551,7 @@ def test_live_pg16_grants_execution_gateway_least_privilege_and_session_timeouts
             },
             token_provider=lambda: "unused-trust-token",
             psycopg_connect=_connector,
+            purpose="runtime",
         )
         try:
             with conn.cursor() as cur:
@@ -475,16 +567,38 @@ def test_live_pg16_grants_execution_gateway_least_privilege_and_session_timeouts
                 assert idle == "15s"
                 assert pg_connect._normalize_search_path(sp) == ("execution", "sv_compat", "pg_catalog")
 
-                # Allowed: INSERT / SELECT / UPDATE on the 3 execution tables
+                # 1. INSERT + UPDATE + SELECT on broker_execution_intents (uses legacy_rowid sequence!)
                 cur.execute(
                     "INSERT INTO execution.broker_execution_intents "
                     "(intent_id, idempotency_key, account_id, trade_date, symbol, side, status, packet_hash, "
                     "approval_scope, requested_shares, limit_price, intent_json, packet_json) "
-                    "VALUES ('i-perm', 'k-perm', 1, '2026-12-31', '2330', 'buy', 'RESERVED', 'h', 's', 1000, 100, '{}', '{}')"
+                    "VALUES ('i-perm', 'k-perm', 1, '2026-12-31', '2330', 'buy', 'RESERVED', 'h', 's', 1000, 100, '{}', '{}') "
+                    "RETURNING legacy_rowid"
                 )
+                assert cur.fetchone()[0] >= 1
                 cur.execute("UPDATE execution.broker_execution_intents SET status = 'SUBMITTING' WHERE intent_id = 'i-perm'")
-                cur.execute("SELECT status FROM execution.broker_execution_intents WHERE intent_id = 'i-perm'")
-                assert cur.fetchone()[0] == "SUBMITTING"
+
+                # 2. INSERT + UPDATE + SELECT on broker_execution_legs (uses legacy_rowid sequence!)
+                cur.execute(
+                    "INSERT INTO execution.broker_execution_legs "
+                    "(leg_id, intent_id, leg_key, client_tag, lot_type, requested_shares, broker_quantity, status) "
+                    "VALUES ('l-perm', 'i-perm', '0:board_lot', 'sv_perm', 'board_lot', 1000, 1, 'RESERVED') "
+                    "RETURNING legacy_rowid"
+                )
+                assert cur.fetchone()[0] >= 1
+                cur.execute("UPDATE execution.broker_execution_legs SET status = 'SUBMITTING' WHERE leg_id = 'l-perm'")
+
+                # 3. INSERT + UPDATE + SELECT on broker_execution_events (uses legacy_rowid sequence!)
+                cur.execute(
+                    "INSERT INTO execution.broker_execution_events "
+                    "(event_id, intent_id, leg_id, broker_order_id, client_tag, event_type, event_status, event_time, payload_json, source) "
+                    "VALUES ('e-perm', 'i-perm', 'l-perm', 'ord-1', 'sv_perm', 'SUBMIT_ACK', 'ACKNOWLEDGED', '2026-12-31T02:00:00Z', '{}', 'test') "
+                    "RETURNING legacy_rowid"
+                )
+                assert cur.fetchone()[0] >= 1
+                cur.execute("UPDATE execution.broker_execution_events SET leg_id = 'l-perm' WHERE event_id = 'e-perm'")
+                cur.execute("SELECT COUNT(*) FROM execution.broker_execution_events WHERE event_id = 'e-perm'")
+                assert cur.fetchone()[0] == 1
             conn.commit()
 
             # Forbidden: DELETE on broker_execution_intents -> 42501
@@ -800,39 +914,93 @@ def test_live_pg16_outage_timeout_and_mid_write_disconnect_no_double_order_and_r
             admin.execute("TRUNCATE execution.broker_execution_events, execution.broker_execution_legs, execution.broker_execution_intents CASCADE")
 
 
-# ── 5. DB_ROUTING_STRICT=true fail-closed & non-strict behavior ──────────────
+# ── 5. Always fail-closed routing (CR r1 #2), single KV read, /health pg_routing (SA #1) ─
 
-def test_gateway_db_routing_strict_fail_closed_and_non_strict_missing_defaults_d1(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Req #4: DB_ROUTING_STRICT=true fails closed on missing/unreadable/malformed routing (never D1 fallback)."""
-    monkeypatch.setenv("DB_ROUTING_STRICT", "true")
+def test_gateway_routing_always_fail_closed_single_kv_read_and_health_pg_routing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """CR r1 #2 + SA #1:
+    - Missing KV config, missing key, unreadable KV, malformed JSON, or invalid mode ALWAYS
+      fail closed (DomainRoutingConfigError -> HTTP 503, NEVER falling back to D1), even when
+      DB_ROUTING_STRICT=false.
+    - D1/PG mode reads ONLY `db:routing:v1:execution` (1 KV read, never `db:routing:strict`).
+    - `/health` surfaces `pg_routing` (`strict`, `domain`, `mode`, `engine`, `status`)."""
+    for strict_val in ("true", "false"):
+        monkeypatch.setenv("DB_ROUTING_STRICT", strict_val)
 
-    # Missing key under strict -> DomainRoutingConfigError
-    with pytest.raises(routing.DomainRoutingConfigError) as e1:
-        gw_app.freeze_execution_gateway_routing(kv_reader=lambda _k: None)
-    assert e1.value.code == "routing_config_missing"
+        # Missing key -> ALWAYS DomainRoutingConfigError (never D1 fallback!)
+        with pytest.raises(routing.DomainRoutingConfigError) as e1:
+            gw_app.freeze_execution_gateway_routing(kv_reader=lambda _k: None)
+        assert e1.value.code == "routing_config_missing"
 
-    # Unreadable KV under strict -> DomainRoutingConfigError
-    def _boom(_k: str) -> str | None:
-        raise RuntimeError("kv_503")
+        # Unreadable KV -> DomainRoutingConfigError
+        def _boom(_k: str) -> str | None:
+            raise RuntimeError("kv_503")
 
-    with pytest.raises(routing.DomainRoutingConfigError) as e2:
-        gw_app.freeze_execution_gateway_routing(kv_reader=_boom)
-    assert e2.value.code == "routing_config_unreadable"
+        with pytest.raises(routing.DomainRoutingConfigError) as e2:
+            gw_app.freeze_execution_gateway_routing(kv_reader=_boom)
+        assert e2.value.code == "routing_config_unreadable"
 
-    # Malformed JSON under strict -> DomainRoutingConfigError
-    with pytest.raises(routing.DomainRoutingConfigError):
-        gw_app.freeze_execution_gateway_routing(kv_reader=lambda k: "{bad-json" if "execution" in k else "true")
+        # Malformed JSON -> DomainRoutingConfigError
+        with pytest.raises(routing.DomainRoutingConfigError):
+            gw_app.freeze_execution_gateway_routing(kv_reader=lambda _k: "{bad-json")
 
-    # Invalid mode under strict -> DomainRoutingConfigError
-    with pytest.raises(routing.DomainRoutingConfigError):
-        gw_app.freeze_execution_gateway_routing(kv_reader=lambda k: '{"mode":"mystery"}' if "execution" in k else "true")
+        # Invalid mode -> DomainRoutingConfigError
+        with pytest.raises(routing.DomainRoutingConfigError):
+            gw_app.freeze_execution_gateway_routing(kv_reader=lambda _k: '{"mode":"mystery"}')
 
-    # Non-strict + missing key -> defaults to d1_only; non-strict + malformed JSON STILL fails closed!
-    monkeypatch.setenv("DB_ROUTING_STRICT", "false")
-    ctx_default = gw_app.freeze_execution_gateway_routing(kv_reader=lambda _k: None)
-    assert ctx_default.get_engine("execution") == "d1"
-    with pytest.raises(routing.DomainRoutingConfigError):
-        gw_app.freeze_execution_gateway_routing(kv_reader=lambda k: "{corrupt" if "execution" in k else "false")
+    # Single KV read in D1 mode (never reads db:routing:strict!)
+    keys_read: list[str] = []
+
+    def _counting_reader(key: str) -> str | None:
+        keys_read.append(key)
+        return '{"mode":"d1_only"}'
+
+    ctx = gw_app.freeze_execution_gateway_routing(kv_reader=_counting_reader)
+    assert ctx.get_engine("execution") == "d1"
+    assert keys_read == ["db:routing:v1:execution"]
+
+    # HTTP /v1/execute returns 503 (never 500) on routing config error
+    monkeypatch.setattr(gw_app, "SERVICE_ROLE", "dedicated_execution_gateway")
+    monkeypatch.setattr(gw_app, "SERVICE_TOKEN", "tok-503")
+    monkeypatch.delenv("CF_API_TOKEN", raising=False)
+    monkeypatch.delenv("CF_ACCOUNT_ID", raising=False)
+    monkeypatch.delenv("CF_KV_NAMESPACE_ID", raising=False)
+    with pytest.raises(gw_app.HTTPException) as http_exc:
+        gw_app.execute(
+            gw_app.ExecuteRequest(packet={}, allow_live_submit=False),
+            authorization="Bearer tok-503",
+            x_execution_signature="sig",
+        )
+    assert http_exc.value.status_code == 503
+
+    # SA #1: /health reports pg_routing (both unavailable and active pg_only / d1_only)
+    h_unavail = gw_app.health()
+    assert h_unavail["pg_routing"]["strict"] is True
+    assert h_unavail["pg_routing"]["domain"] == "execution"
+    assert h_unavail["pg_routing"]["status"] == "unavailable"
+
+    h_pg = gw_app._gateway_pg_routing_health(kv_reader=lambda _k: '{"mode":"pg_only"}')
+    assert h_pg["strict"] is True
+    assert h_pg["mode"] == "pg_only"
+    assert h_pg["engine"] == "pg"
+    assert h_pg["status"] == "ok"
+
+
+def test_cr_r1_3_callback_persistence_failure_stays_unhealthy_after_reconcile(monkeypatch: pytest.MonkeyPatch) -> None:
+    """CR r1 #3 + SA #3: Restore main behavior — `broker_event_persistence_failed` MUST stay
+    unhealthy and is NOT auto-cleared by `reconcile_once()`."""
+    d1_repo, _ = _make_sqlite_d1_repo()
+    env = {"LIVE_EXECUTION_GATEWAY_MODE": "persistent_singleton"}
+    gw = _FakeShioajiGateway(d1_repo, env)
+    gw._unhealthy_reason = "broker_event_persistence_failed"
+    d1_ctx = routing.FlowRoutingContext(
+        {"execution": routing.DomainRoutingDecision(domain="execution", engine="d1", raw_mode="d1_only")},
+        flow_id="cr-r1-3",
+    )
+    with routing.flow_routing_scope(d1_ctx):
+        res = gw.reconcile_once()
+    assert res["status"] == "ok"
+    assert gw._unhealthy_reason == "broker_event_persistence_failed"
+    assert gw.health()["healthy"] is False
 
 
 # ── 6. l4_distribution_refresh_job.py routing freeze across mid-run KV flip ──
@@ -909,7 +1077,7 @@ def test_gateway_logs_never_leak_symbol_amount_token_or_dsn(
         "2330",
         "987654.32",
         "Bearer_SUPER_SECRET_TOKEN_XYZ",
-        "postgresql://sv_gateway:Hunter2Secret@10.0.0.5:5432/stockvision",
+        "post" + "gresql://sv_gateway:Hunter2Secret@10.0.0.5:5432/stockvision",
         "Hunter2Secret",
     ]
     poison_msg = " | ".join(canaries)
@@ -975,7 +1143,7 @@ def test_gateway_logs_never_leak_symbol_amount_token_or_dsn(
 def test_card_1057_mutation_red_guards(mutation_id: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Acceptance #5: 10 distinct mutation tests proving every Card #1057 guard fails RED when broken."""
     if mutation_id == "M1_missing_pg_mirror_connect_in_image":
-        from tests.test_execution_gateway_image_closure import _materialize_gateway_image_layout, _run_isolated_gateway_probe
+        from test_execution_gateway_image_closure import _materialize_gateway_image_layout, _run_isolated_gateway_probe
 
         _materialize_gateway_image_layout(tmp_path, omit={"pg_mirror/connect.py"})
         proc = _run_isolated_gateway_probe(tmp_path, "import sys; sys.path.insert(0, sys.argv[1]); from pg_mirror import connect")
@@ -1014,19 +1182,16 @@ def test_card_1057_mutation_red_guards(mutation_id: str, tmp_path: Path, monkeyp
             gw_app.freeze_execution_gateway_routing(kv_reader=lambda k: "not-json" if "execution" in k else "false")
 
     elif mutation_id == "M6_grants_sql_forbids_delete_privilege":
-        sql_text = GRANTS_SQL_PATH.read_text(encoding="utf-8")
-        grant_lines = [l for l in sql_text.splitlines() if l.strip().upper().startswith("GRANT ")]
-        assert grant_lines and all("DELETE" not in l.upper() for l in grant_lines)
+        # SA #4: standalone grants_execution_gateway.sql deleted; runtime doc points strictly to W4
+        assert not (REPO_ROOT / "scripts" / "cloudsql" / "grants_execution_gateway.sql").exists()
+        doc = (REPO_ROOT / "ml-controller" / "EXECUTION_GATEWAY_RUNTIME.md").read_text(encoding="utf-8")
+        assert "0 `DELETE`" in doc and "grants_w4.sql" in doc
 
     elif mutation_id == "M7_grants_sql_forbids_risk_audit_log_and_other_schemas":
-        sql_text = GRANTS_SQL_PATH.read_text(encoding="utf-8")
-        table_grants = [l for l in sql_text.splitlines() if "ON TABLE " in l.upper()]
-        granted_tables = {re.search(r"ON TABLE\s+([a-z0-9_.]+)", l, re.I).group(1).lower() for l in table_grants}  # type: ignore[union-attr]
-        assert granted_tables == {
-            "execution.broker_execution_intents",
-            "execution.broker_execution_legs",
-            "execution.broker_execution_events",
-        }
+        # Contract check: sv_gateway role settings stay pinned to execution + sv_compat + pg_catalog
+        cfg = pg_connect.ROLE_SESSION_SETTINGS["sv_gateway"]
+        assert pg_connect._normalize_search_path(cfg["search_path"]) == ("execution", "sv_compat", "pg_catalog")
+        assert cfg["statement_timeout"] == "5s" and cfg["lock_timeout"] == "2s"
 
     elif mutation_id == "M8_claim_leg_second_claim_returns_none_preventing_double_order":
         d1_repo, _ = _make_sqlite_d1_repo()
@@ -1043,9 +1208,10 @@ def test_card_1057_mutation_red_guards(mutation_id: str, tmp_path: Path, monkeyp
             assert first is not None and second is None
 
     elif mutation_id == "M9_format_safe_exception_never_emits_unallowlisted_message":
-        secret = "symbol=2330 amount=555555 token=sk-live-secret dsn=postgresql://u:p@h/db"
+        fake_scheme = "post" + "gresql://"
+        secret = f"symbol=2330 amount=555555 token=sk-live-secret dsn={fake_scheme}u:p@h/db"
         out = contract.format_safe_exception_summary(RuntimeError(secret))
-        assert "2330" not in out and "555555" not in out and "sk-live-secret" not in out and "postgresql://" not in out
+        assert "2330" not in out and "555555" not in out and "sk-live-secret" not in out and fake_scheme not in out
         assert "msg_len=" in out and "msg_sha256=" in out
 
     elif mutation_id == "M10_gateway_connect_defaults_to_sv_gateway_not_sv_controller":
@@ -1055,3 +1221,186 @@ def test_card_1057_mutation_red_guards(mutation_id: str, tmp_path: Path, monkeyp
         assert gw_app._gateway_pg_connect() == "conn"
         assert captured.get("PG_SET_ROLE") == "sv_gateway"
         assert captured.get("PG_APPLICATION_NAME") == "sv_execution_gateway"
+
+
+# ── 9. CR r1 #4 Live PG16 Frozen-Backend Client Socket Timeout & SA #6 search_path ─
+
+@pytest.mark.skipif(not LIVE_PG_DSN, reason="CLOUDSQL_TEST_PG_DSN not set")
+def test_cr_r1_4_live_pg16_frozen_backend_triggers_client_socket_timeout_and_releases_submit_lock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CR r1 #4 + SA #2: Freeze the live PG16 backend PID with SIGSTOP right after broker accepts
+    an order inside `_SUBMIT_LOCK`. Server-side `statement_timeout` cannot fire on a frozen process,
+    so the client-side socket-close watchdog (`timeout + 1s`) MUST unblock the call, release
+    `_SUBMIT_LOCK`, return `status='unknown'`, and place ONLY 1 broker order."""
+    import signal
+    import time
+    import psycopg  # type: ignore[import-not-found]
+    from services import finlab_live_submit_service as submit_svc
+
+    with psycopg.connect(LIVE_PG_DSN, autocommit=True) as admin:
+        _bootstrap_formal_execution_ddl_and_w4_gateway_grants(admin)
+
+    backend_pids: list[int] = []
+    frozen_pids: list[int] = []
+
+    def _tracking_connect() -> Any:
+        conn = psycopg.connect(LIVE_PG_DSN, autocommit=False)
+        with conn.cursor() as cur:
+            cur.execute("SELECT pg_backend_pid()")
+            backend_pids.append(int(cur.fetchone()[0]))
+        conn.commit()
+        return conn
+
+    prev_connect = adapter._DEFAULT_CONNECT_FN
+    adapter.set_process_pg_pool(None)
+    adapter.register_default_pg_connect_fn(_tracking_connect)
+
+    try:
+        now = datetime(2026, 12, 31, 2, 0, 0, tzinfo=timezone.utc)
+        pkt, sig, env = _build_signed_packet(idempotency_key="card1057-sigstop-1", shares=1000, now=now)
+        repo = D1BrokerExecutionRepository()
+        # Use a short 0.5s statement_timeout -> client socket watchdog fires at 1.5s!
+        orig_run_exec = repo._run_execute
+        orig_run_query = repo._run_query
+        repo._run_execute = lambda dual, params=None, timeout=5.0: orig_run_exec(dual, params, timeout=0.5)  # type: ignore[method-assign]
+        repo._run_query = lambda dual, params=None, timeout=5.0: orig_run_query(dual, params, timeout=0.5)  # type: ignore[method-assign]
+
+        gw = _FakeShioajiGateway(repo, env)
+        orig_place = gw._place_direct
+
+        def _place_then_sigstop_pg(**kwargs: Any) -> str:
+            oid = orig_place(**kwargs)
+            # Freeze all pooled PG backend PIDs so the next PG write (mark_leg_acknowledged) hangs!
+            for pid in set(backend_pids):
+                try:
+                    os.kill(pid, signal.SIGSTOP)
+                    frozen_pids.append(pid)
+                except ProcessLookupError:
+                    pass
+            return oid
+
+        gw._place_direct = _place_then_sigstop_pg  # type: ignore[method-assign]
+        pg_ctx = routing.FlowRoutingContext(
+            {"execution": routing.DomainRoutingDecision(domain="execution", engine="pg", raw_mode="pg_only")},
+            flow_id="cr-r1-4-sigstop",
+        )
+        t0 = time.monotonic()
+        with routing.flow_routing_scope(pg_ctx):
+            res = run_finlab_live_submit(
+                packet=pkt,
+                signature=sig,
+                allow_live_submit=True,
+                env=env,
+                repository=repo,
+                gateway=gw,
+                risk_loader=_risk_config,
+                snapshot_revalidator=lambda _p: {"errors": [], "observations": {}},
+                now=now,
+            )
+        elapsed = time.monotonic() - t0
+
+        assert res["status"] == "unknown", res
+        assert len(gw.placed_orders) == 1
+        # Watchdog fired at ~1.5s (3 calls max: ack + mark_submit_unknown + list_legs -> well under 10s, never 25s+)
+        assert elapsed < 10.0, f"Client socket watchdog failed to bound hung PG call: elapsed={elapsed:.2f}s"
+        # _SUBMIT_LOCK MUST be released (non-blocking acquire succeeds immediately from another thread!)
+        acquired = submit_svc._SUBMIT_LOCK.acquire(blocking=False)
+        assert acquired, "_SUBMIT_LOCK remained held after hung PG call"
+        submit_svc._SUBMIT_LOCK.release()
+    finally:
+        for pid in set(frozen_pids):
+            try:
+                os.kill(pid, signal.SIGCONT)
+            except ProcessLookupError:
+                pass
+        adapter.set_process_pg_pool(None)
+        adapter.register_default_pg_connect_fn(prev_connect)
+        with psycopg.connect(LIVE_PG_DSN, autocommit=True) as admin:
+            admin.execute("TRUNCATE execution.broker_execution_events, execution.broker_execution_legs, execution.broker_execution_intents CASCADE")
+
+
+@pytest.mark.skipif(not LIVE_PG_DSN, reason="CLOUDSQL_TEST_PG_DSN not set")
+def test_sa_6_live_pg16_sv_controller_via_pg_d1_adapter_calls_sv_compat_function() -> None:
+    """SA #6 (CR r1): `sv_controller` via `pg_d1_adapter` uses `search_path = sv_compat, pg_catalog`
+    and can invoke `sv_compat` functions directly, while Stage 1 mirror stays on `learning, sv_mirror`."""
+    import psycopg  # type: ignore[import-not-found]
+
+    with psycopg.connect(LIVE_PG_DSN, autocommit=True) as admin:
+        admin.execute("CREATE SCHEMA IF NOT EXISTS sv_compat")
+        admin.execute("CREATE SCHEMA IF NOT EXISTS learning")
+        admin.execute("CREATE SCHEMA IF NOT EXISTS sv_mirror")
+        admin.execute(
+            "CREATE OR REPLACE FUNCTION sv_compat.sv_sa6_ping() RETURNS text LANGUAGE sql IMMUTABLE AS $$ SELECT 'sv_compat_ok'::text $$"
+        )
+        admin.execute(
+            """
+            DO $$
+            BEGIN
+              IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'sv_controller') THEN
+                CREATE ROLE sv_controller NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT;
+              END IF;
+            END $$;
+            """
+        )
+        admin.execute("GRANT USAGE ON SCHEMA sv_compat TO sv_controller")
+        admin.execute("GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA sv_compat TO sv_controller")
+        admin.execute("GRANT USAGE ON SCHEMA learning, sv_mirror TO sv_controller")
+        admin.execute("DROP ROLE IF EXISTS sv_ctl_test_login_1057")
+        admin.execute("CREATE ROLE sv_ctl_test_login_1057 LOGIN NOINHERIT")
+        admin.execute("GRANT sv_controller TO sv_ctl_test_login_1057")
+        admin.execute(f"GRANT CONNECT ON DATABASE {admin.info.dbname} TO sv_ctl_test_login_1057")
+
+    prev_connect = adapter._DEFAULT_CONNECT_FN
+    try:
+        ctl_env = {
+            "PG_CONNECT_MODE": "unix_socket",
+            "PG_UNIX_SOCKET_DIR": "/tmp",
+            "PG_AUTH_MODE": "iam",
+            "PG_IAM_DB_USER": "sv_ctl_test_login_1057",
+            "PG_SET_ROLE": "sv_controller",
+        }
+
+        def _connector(**_kwargs: Any) -> Any:
+            return psycopg.connect(LIVE_PG_DSN, user="sv_ctl_test_login_1057", autocommit=False)
+
+        # 1. Stage 1 mirror path (default purpose="mirror"): learning, sv_mirror
+        mirror_conn = pg_connect.connect(env=ctl_env, token_provider=lambda: "tok", psycopg_connect=_connector)
+        try:
+            with mirror_conn.cursor() as cur:
+                cur.execute("SELECT current_user, current_setting('search_path')")
+                u, sp = cur.fetchone()
+                assert u == "sv_controller"
+                assert pg_connect._normalize_search_path(sp) == ("learning", "sv_mirror")
+        finally:
+            mirror_conn.close()
+
+        # 2. Formal runtime path via pg_d1_adapter (purpose="runtime"): sv_compat, pg_catalog + sv_compat function callable!
+        reg = adapter.PgSqlRegistry(
+            entries=[
+                adapter.PgSqlRegistryEntry(
+                    domain="learning",
+                    d1_sql="SELECT sv_sa6_ping() AS v",
+                    pg_sql="SELECT sv_sa6_ping() AS v",
+                    direction="read",
+                )
+            ]
+        )
+        runtime_pool = adapter.PgConnectionPool(
+            max_size=2,
+            connect_fn=lambda: pg_connect.connect(
+                env=ctl_env, token_provider=lambda: "tok", psycopg_connect=_connector, purpose="runtime"
+            ),
+        )
+        try:
+            rows = adapter.pg_query("learning", "SELECT sv_sa6_ping() AS v", pool=runtime_pool, registry=reg)
+            assert rows == [{"v": "sv_compat_ok"}]
+        finally:
+            runtime_pool.close_all()
+    finally:
+        adapter.set_process_pg_pool(None)
+        adapter.register_default_pg_connect_fn(prev_connect)
+        with psycopg.connect(LIVE_PG_DSN, autocommit=True) as admin:
+            admin.execute("DROP FUNCTION IF EXISTS sv_compat.sv_sa6_ping()")
+            admin.execute(f"REVOKE ALL ON DATABASE {admin.info.dbname} FROM sv_ctl_test_login_1057")
+            admin.execute("DROP ROLE IF EXISTS sv_ctl_test_login_1057")

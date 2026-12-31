@@ -44,9 +44,11 @@ _PG_DURATION_UNIT_MS: dict[str, int] = {
 
 # Single-source role session settings applied immediately after `SET ROLE` (PR #1024 / Card #1053 + Card #1057).
 # PostgreSQL only applies `ALTER ROLE ... SET ...` for the login role at session startup,
-# NOT when switching roles via `SET ROLE`. Values match `scripts/cloudsql/roles.sql`,
-# `scripts/cloudsql/roles_w4.sql`, `scripts/cloudsql/grants_stage1.sql`, and
-# `scripts/cloudsql/grants_execution_gateway.sql`.
+# NOT when switching roles via `SET ROLE`.
+# SA #6 (Card #1057 CR r1): split `sv_controller` search_path by purpose instead of overwriting
+# one role setting for both paths:
+#   - `purpose="mirror"` (default, Stage 1 dual-write / catchup): `learning, sv_mirror`
+#   - `purpose="runtime"` (formal data read/write via `pg_d1_adapter`): W4 `sv_compat, pg_catalog`
 ROLE_SESSION_SETTINGS: dict[str, dict[str, str]] = {
     "sv_controller": {
         "statement_timeout": "120s",
@@ -60,6 +62,26 @@ ROLE_SESSION_SETTINGS: dict[str, dict[str, str]] = {
         "search_path": "execution, sv_compat, pg_catalog",
     },
 }
+
+ROLE_SESSION_SETTINGS_BY_PURPOSE: dict[tuple[str, str], dict[str, str]] = {
+    ("sv_controller", "mirror"): ROLE_SESSION_SETTINGS["sv_controller"],
+    ("sv_controller", "runtime"): {
+        "statement_timeout": "120s",
+        "lock_timeout": "10s",
+        "search_path": "sv_compat, pg_catalog",
+    },
+    ("sv_gateway", "runtime"): ROLE_SESSION_SETTINGS["sv_gateway"],
+    ("sv_gateway", "mirror"): ROLE_SESSION_SETTINGS["sv_gateway"],
+}
+VALID_SESSION_PURPOSES = frozenset({"mirror", "runtime"})
+
+
+def resolve_role_session_settings(role: str, *, purpose: str = "mirror") -> dict[str, str] | None:
+    """Resolve expected post-SET-ROLE session settings for `(role, purpose)`."""
+    norm_purpose = (purpose or "mirror").strip().lower()
+    if norm_purpose not in VALID_SESSION_PURPOSES:
+        raise PgMirrorConnectError("invalid_session_purpose")
+    return ROLE_SESSION_SETTINGS_BY_PURPOSE.get((role, norm_purpose)) or ROLE_SESSION_SETTINGS.get(role)
 
 
 def _parse_pg_duration_ms(raw: Any) -> int | None:
@@ -91,6 +113,7 @@ def apply_role_session_settings(
     cur: Any,
     role: str,
     *,
+    purpose: str = "mirror",
     settings_override: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
     """Apply and verify session-level settings for `role` in ONE round-trip after `SET ROLE`.
@@ -99,7 +122,11 @@ def apply_role_session_settings(
     one round-trip per new connection. Raises `PgMirrorConnectError("session_settings_not_applied")`
     if any readback value does not match the expected setting.
     """
-    expected = settings_override if settings_override is not None else ROLE_SESSION_SETTINGS.get(role)
+    expected = (
+        settings_override
+        if settings_override is not None
+        else resolve_role_session_settings(role, purpose=purpose)
+    )
     if not expected:
         return {}
 
@@ -376,11 +403,18 @@ def connect(
     env: Mapping[str, str] | None = None,
     token_provider: Callable[[], str] | None = None,
     psycopg_connect: Callable[..., Any] | None = None,
+    purpose: str | None = None,
 ) -> Any:
     """Open a new psycopg 3 connection with fresh IAM token (or file password) and SET ROLE.
 
     Never leaks credentials, DSNs, hostnames, or raw driver errors.
+    `purpose`: `"mirror"` (default, Stage 1 catchup `learning, sv_mirror`) or `"runtime"`
+    (formal `pg_d1_adapter` reads/writes `sv_compat, pg_catalog` for `sv_controller`).
     """
+    source = os.environ if env is None else env
+    resolved_purpose = (purpose if purpose is not None else (source.get("PG_SESSION_PURPOSE") or "mirror")).strip().lower() or "mirror"
+    if resolved_purpose not in VALID_SESSION_PURPOSES:
+        raise PgMirrorConnectError("invalid_session_purpose")
     kwargs, set_role = build_connect_kwargs(env, token_provider=token_provider)
 
     if psycopg_connect is None:
@@ -402,7 +436,7 @@ def connect(
                 current = row[0] if row else None
                 if current != set_role:
                     cur.execute(f'SET ROLE "{set_role}"')
-                    apply_role_session_settings(cur, set_role)
+                    apply_role_session_settings(cur, set_role, purpose=resolved_purpose)
             conn.commit()
         return conn
     except PgMirrorConnectError:
@@ -429,3 +463,6 @@ def connect(
         if isinstance(sqlstate, str) and len(sqlstate) == 5:
             raise PgMirrorConnectError(f"pg_{sqlstate}") from None
         raise PgMirrorConnectError("connect") from None
+
+
+connect._sv_supports_purpose = True  # type: ignore[attr-defined]

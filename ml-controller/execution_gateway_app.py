@@ -62,22 +62,28 @@ def _gateway_pg_connect() -> Any:
         merged_env["PG_SET_ROLE"] = GATEWAY_DEFAULT_PG_ROLE
     if not (merged_env.get("PG_APPLICATION_NAME") or "").strip():
         merged_env["PG_APPLICATION_NAME"] = GATEWAY_DEFAULT_APPLICATION_NAME
-    return _pg_connect.connect(env=merged_env)
+    return _pg_connect.connect(env=merged_env, purpose="runtime")
 
 
-register_default_pg_connect_fn(_gateway_pg_connect)
+_GATEWAY_PG_CONNECT_REGISTERED = False
 
 
-def _gateway_strict_routing_enabled(kv_reader: Callable[[str], str | None] | None = None) -> bool:
-    """Effective strict mode = env DB_ROUTING_STRICT OR KV db:routing:strict (Card #1057 #4)."""
-    if parse_db_routing_strict_raw(os.environ.get("DB_ROUTING_STRICT")):
-        return True
-    if kv_reader is None:
-        return False
-    try:
-        return parse_db_routing_strict_raw(kv_reader("db:routing:strict"))
-    except Exception:
-        return False
+def _ensure_gateway_pg_connect_registered() -> None:
+    """Lazily register `_gateway_pg_connect` on service startup or PG routing (CR r1 #5).
+
+    Keeping this out of module import prevents side effects on unrelated tests that
+    verify fail-closed behavior when no PG connect factory is configured.
+    """
+    global _GATEWAY_PG_CONNECT_REGISTERED
+    if not _GATEWAY_PG_CONNECT_REGISTERED:
+        register_default_pg_connect_fn(_gateway_pg_connect)
+        _GATEWAY_PG_CONNECT_REGISTERED = True
+
+
+def _reset_gateway_pg_connect_registration() -> None:
+    global _GATEWAY_PG_CONNECT_REGISTERED
+    _GATEWAY_PG_CONNECT_REGISTERED = False
+    register_default_pg_connect_fn(None)
 
 
 def _kv_env_configured() -> bool:
@@ -99,60 +105,60 @@ def freeze_execution_gateway_routing(
     entry_name: str = "execution_gateway",
     kv_reader: Callable[[str], str | None] | None = None,
 ) -> FlowRoutingContext:
-    """Freeze `execution` domain routing ONCE per request/background cycle.
+    """Freeze `execution` domain routing ONCE per request/background cycle (CR r1 #2).
 
-    - `DB_ROUTING_STRICT=true` (env or KV): unreadable, missing, or malformed routing
-      fails closed with `DomainRoutingConfigError` (NEVER falls back to D1).
-    - Non-strict + missing key (or local dev without KV config): defaults to `d1_only`
-      (identical to `main`, zero PG import/connect). Present-but-malformed JSON ALWAYS
-      fails closed regardless of strict flag.
+    Fail-closed ALWAYS: missing KV config, unreadable KV, missing key, malformed JSON,
+    or invalid mode MUST raise `DomainRoutingConfigError` (HTTP 503 on routes; NEVER
+    falls back to D1). Reads ONLY `db:routing:v1:execution` (1 KV read, matching main).
     """
     reader = kv_reader
     if reader is None and _kv_env_configured():
         reader = _default_gateway_kv_reader
 
-    strict = _gateway_strict_routing_enabled(reader)
     if reader is None:
-        if strict:
-            raise DomainRoutingConfigError("routing_kv_reader_missing", "execution")
-        return FlowRoutingContext(
-            {
-                "execution": DomainRoutingDecision(
-                    domain="execution",
-                    engine="d1",
-                    raw_mode="d1_only",
-                    release_ref=ROUTING_DEFAULT_REF,
-                )
-            },
-            flow_id=entry_name,
-        )
+        raise DomainRoutingConfigError("routing_kv_reader_missing", "execution")
 
     try:
         raw = reader(routing_kv_key("execution"))
     except DomainRoutingConfigError:
         raise
     except Exception:
-        if strict:
-            raise DomainRoutingConfigError("routing_config_unreadable", "execution") from None
         raise DomainRoutingConfigError("routing_config_unreadable", "execution") from None
 
     if raw is None or not isinstance(raw, str) or not raw.strip():
-        if strict:
-            raise DomainRoutingConfigError("routing_config_missing", "execution")
-        return FlowRoutingContext(
-            {
-                "execution": DomainRoutingDecision(
-                    domain="execution",
-                    engine="d1",
-                    raw_mode="d1_only",
-                    release_ref=ROUTING_DEFAULT_REF,
-                )
-            },
-            flow_id=entry_name,
-        )
+        raise DomainRoutingConfigError("routing_config_missing", "execution")
 
     decision = parse_domain_routing_raw("execution", raw)
     return FlowRoutingContext({"execution": decision}, flow_id=entry_name)
+
+
+def _gateway_pg_routing_health(
+    *,
+    kv_reader: Callable[[str], str | None] | None = None,
+) -> dict[str, Any]:
+    """Read-only `pg_routing` status for `/health` (SA #1: strict + current routing)."""
+    env_strict = parse_db_routing_strict_raw(os.environ.get("DB_ROUTING_STRICT"))
+    try:
+        ctx = freeze_execution_gateway_routing(entry_name="http:/health", kv_reader=kv_reader)
+        decision = ctx.domains["execution"]
+        return {
+            "strict": True,
+            "env_strict": env_strict,
+            "domain": "execution",
+            "mode": decision.raw_mode,
+            "engine": decision.engine,
+            "status": "ok",
+        }
+    except DomainRoutingConfigError as exc:
+        return {
+            "strict": True,
+            "env_strict": env_strict,
+            "domain": "execution",
+            "mode": "unavailable",
+            "engine": "unavailable",
+            "status": "unavailable",
+            "error_code": exc.code,
+        }
 
 
 @contextlib.contextmanager
@@ -164,9 +170,13 @@ def execution_gateway_routing_scope(
     """Reuse an active frozen `execution` routing scope or freeze a fresh one fail-closed."""
     ctx = current_flow_routing()
     if ctx is not None and "execution" in ctx.domains:
+        if ctx.get_engine("execution") == "pg":
+            _ensure_gateway_pg_connect_registered()
         yield ctx
         return
     frozen = freeze_execution_gateway_routing(entry_name=entry_name, kv_reader=kv_reader)
+    if frozen.get_engine("execution") == "pg":
+        _ensure_gateway_pg_connect_registered()
     with flow_routing_scope(frozen):
         yield frozen
 
@@ -203,9 +213,13 @@ def _verify_service_token(authorization: str | None) -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    yield
-    gateway.close()
-    close_process_pg_pool_if_initialized()
+    _ensure_gateway_pg_connect_registered()
+    try:
+        yield
+    finally:
+        gateway.close()
+        close_process_pg_pool_if_initialized()
+        _reset_gateway_pg_connect_registration()
 
 
 app = FastAPI(title="StockVision Execution Gateway", version="1.0.0", lifespan=lifespan)
@@ -223,6 +237,7 @@ def health() -> dict[str, Any]:
         # Baked in at build time (Dockerfile.execution-gateway); '' for an image built without a commit.
         # deploy-controller.yml (tools/deploy_gateway.py) reads it back after every gateway deploy.
         "provenance": {"sourceSha": os.environ.get("STOCKVISION_SOURCE_SHA", "")},
+        "pg_routing": _gateway_pg_routing_health(),
         "gateway": state,
     }
 

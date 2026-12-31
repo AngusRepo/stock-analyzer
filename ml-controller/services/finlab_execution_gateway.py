@@ -289,8 +289,6 @@ class PersistentFinlabExecutionGateway:
                         or self._unhealthy_reason in {
                             "broker_fill_lot_type_unrecognized",
                             "broker_trade_cache_degraded",
-                            "broker_event_persistence_failed",
-                            "broker_reconciliation_failed",
                             TRANSIENT_ROUTING_UNAVAILABLE_REASON,
                         }
                         or self._trade_cache_degraded()
@@ -512,7 +510,6 @@ class PersistentFinlabExecutionGateway:
             elif self._unhealthy_reason and (
                 self._unhealthy_reason.startswith("broker_connection:")
                 or self._unhealthy_reason == "broker_reconciliation_failed"
-                or self._unhealthy_reason == "broker_event_persistence_failed"
                 or self._unhealthy_reason == "broker_fill_lot_type_unrecognized"
                 or self._unhealthy_reason == "broker_trade_cache_degraded"
                 or self._unhealthy_reason == TRANSIENT_ROUTING_UNAVAILABLE_REASON

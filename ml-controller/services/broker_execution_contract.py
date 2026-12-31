@@ -594,8 +594,10 @@ ALLOWED_SAFE_INTERNAL_CODES: frozenset[str] = frozenset(
         "routing_config_unreadable:execution",
         "routing_config_invalid_json:execution",
         "routing_mode_invalid:execution",
+        "routing_config_invalid_mode:execution",
         "routing_kv_reader_missing:execution",
         "db_routing_scope_missing:execution",
+        "client_socket_timeout",
     }
 )
 

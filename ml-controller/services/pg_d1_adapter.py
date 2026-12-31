@@ -371,6 +371,10 @@ class _PooledPgTransport(PsycopgPgTransport):
 def _default_pg_connect() -> Any:
     if _DEFAULT_CONNECT_FN is None:
         raise RuntimeError("pg_connect_factory_not_configured")
+    # SA #6 (Card #1057 CR r1): formal runtime data queries use W4 `sv_compat, pg_catalog`
+    # (`purpose="runtime"`), keeping Stage 1 mirror callers isolated on `learning, sv_mirror`.
+    if getattr(_DEFAULT_CONNECT_FN, "_sv_supports_purpose", False):
+        return _DEFAULT_CONNECT_FN(purpose="runtime")
     return _DEFAULT_CONNECT_FN()
 
 

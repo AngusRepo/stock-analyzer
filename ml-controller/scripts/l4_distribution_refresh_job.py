@@ -170,7 +170,7 @@ def prepare_anchor(manifest, bucket, parent, identity, as_of, cadence, source, r
 def _lazy_job_pg_connect():
     from pg_mirror import connect as _pg_connect
 
-    return _pg_connect.connect()
+    return _pg_connect.connect(purpose="runtime")
 
 
 def main() -> None:

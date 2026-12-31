@@ -136,27 +136,27 @@ imported and zero PostgreSQL connections are opened.
 M1-c configures the production account, Cloud SQL mount, grants, and secrets
 before the `execution` cutover; AGY never touches production infrastructure.
 
-### 1. Required Cloud SQL account, role, and least-privilege grants
+### 1. Required Cloud SQL account, role, and least-privilege grants (W4 Single Source of Truth)
 
 - Dedicated Cloud Run service account with `roles/cloudsql.client` and
   `roles/cloudsql.instanceUser` on the formal Cloud SQL instance.
 - Cloud SQL IAM database user (`<gateway-sa-prefix>@<project>.iam`) granted
   membership in `sv_gateway` (`GRANT sv_gateway TO "<gateway-iam-login>"`),
-  with login-role limits matching `scripts/cloudsql/grants_execution_gateway.sql`
-  (and `roles_w4.sql` / `grants_w4.sql`):
+  provisioned exclusively via the W4 bundle (`scripts/cloudsql/roles_w4.sql` →
+  `roles_cd_74.sql` → `grants_w4.sql` → `login_roles_w4_template.sql`):
   - `CONNECTION LIMIT 4` (singleton gateway `max=1`, concurrency `1`, `workers=1`)
-  - `statement_timeout = '5s'`
+  - `statement_timeout = '5s'` (plus client-side socket-close watchdog at `statement_timeout + 1s`)
   - `lock_timeout = '2s'`
   - `idle_in_transaction_session_timeout = '15s'`
   - `search_path = execution, sv_compat, pg_catalog`
-- Exact tables accessed by `execution_gateway_app` (ONLY these 3 tables; 0 `DELETE`,
-  0 access to `execution.risk_audit_log` or any other domain schema):
-  - `execution.broker_execution_intents` (`SELECT, INSERT, UPDATE`)
-  - `execution.broker_execution_legs` (`SELECT, INSERT, UPDATE`)
-  - `execution.broker_execution_events` (`SELECT, INSERT, UPDATE`)
+- Exact objects accessed by `execution_gateway_app` (ONLY these 3 tables + their
+  3 `legacy_rowid` sequences; 0 `DELETE`, 0 access to `execution.risk_audit_log`
+  or any other domain schema):
+  - `execution.broker_execution_intents` (`SELECT, INSERT, UPDATE` + `legacy_rowid` sequence `USAGE, SELECT`)
+  - `execution.broker_execution_legs` (`SELECT, INSERT, UPDATE` + `legacy_rowid` sequence `USAGE, SELECT`)
+  - `execution.broker_execution_events` (`SELECT, INSERT, UPDATE` + `legacy_rowid` sequence `USAGE, SELECT`)
   - `sv_compat` schema (`USAGE` + `EXECUTE` on compatibility functions)
-- Apply least-privilege SQL via `scripts/cloudsql/grants_execution_gateway.sql`
-  (or the full W4 bundle `roles_w4.sql` + `grants_w4.sql` + `login_roles_w4_template.sql`).
+- Do NOT run standalone ad-hoc grant scripts; W4 is the single source of truth.
 
 ### 2. Required Cloud Run Cloud SQL mount and environment variables
 
@@ -174,9 +174,9 @@ before the `execution` cutover; AGY never touches production infrastructure.
     (or `GCP_PROJECT_ID` + `GCP_REGION` + `CLOUDSQL_INSTANCE_NAME`)
   - `PG_IAM_DB_USER=<gateway-sa-prefix>@<GCP_PROJECT_ID>.iam`
     (or `PG_IAM_USER_PREFIX` + `GCP_PROJECT_ID`)
-  - `DB_ROUTING_STRICT=true` (fail-closed: unreadable, missing, or malformed
-    `db:routing:v1:execution` returns HTTP 503 `execution_domain_routing_unavailable`
-    and never falls back to D1)
+  - `DB_ROUTING_STRICT=true` (routing is ALWAYS fail-closed on missing, unreadable,
+    or malformed `db:routing:v1:execution` — HTTP 503 `execution_domain_routing_unavailable`,
+    never falling back to D1; `/health` exposes `pg_routing` for cutover verification)
 - Emergency fallback auth (only if IAM auth is unavailable): `PG_AUTH_MODE=password_file`,
   `PG_USER=<gateway-login>`, `PG_PASSWORD_FILE=<mounted-secret-file>` (never env var).
 

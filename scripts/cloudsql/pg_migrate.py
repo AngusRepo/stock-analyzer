@@ -1923,6 +1923,9 @@ def discover_pg_only_migrations(
         for err_code, pat in _SQLITE_FORBIDDEN_PATTERNS:
             if pat.search(sql_text):
                 errors.append(f"{short_key}:{err_code}")
+        # `psql -f` runs backslash commands (gexec, i, !) that the classifier cannot see into.
+        if any("\\" in st.cleaned for st in _lex_pg_statements(sql_text) or ()):
+            errors.append(f"{short_key}:psql_meta_command_forbidden")
         cls_res = classify_migration_sql(sql_text, tx_mode=header.tx)
         sha_pinned_exception = (
             header.kind == "additive"
@@ -5762,7 +5765,8 @@ def cmd_register_manual_pg_only(
             exit_code=EXIT_REFUSED,
         )
 
-    index_targets: list[tuple[str, str]] = []
+    # --verify-index only adds checks: the file's own indexes are always verified.
+    index_targets = _extract_pg_only_index_targets(mf.abs_path.read_text(encoding="utf-8"))
     if verify_indexes:
         for spec in verify_indexes:
             if "." not in spec:
@@ -5773,8 +5777,6 @@ def cmd_register_manual_pg_only(
                 )
             sch, idx = spec.split(".", 1)
             index_targets.append((sch.strip().lower(), idx.strip().lower()))
-    else:
-        index_targets = _extract_pg_only_index_targets(mf.abs_path.read_text(encoding="utf-8"))
 
     if not index_targets:
         raise PgMigrateError(

@@ -772,10 +772,21 @@ class TestPgMigrateLivePG16(unittest.TestCase):
 
     def test_cr_r1_files_applied_before_the_header_change_stay_up_to_date(self) -> None:
         self._reset_schemas()
+        # Seed legacy (pre-header) SHAs for all HEADER_ONLY_SHA_ALIASES files, and seed
+        # current SHAs for any other auto-run pg_migrations files present in the repo
+        # (e.g. sv_compat/0003, 0004 added on integration branches) so this test stays
+        # independent of unrelated future migrations while verifying all 6 aliased files
+        # are treated as already applied (no pending additive / no re-baseline).
+        alias_keys = set(afs.HEADER_ONLY_SHA_ALIASES.keys())
         for key, (old, _new) in afs.HEADER_ONLY_SHA_ALIASES.items():
             self._seed_ledger(key, old, "applied")
+        all_files, _disc_errs = pm.discover_migrations(REPO_ROOT / "scripts" / "cloudsql" / "pg_migrations")
+        for mf in all_files:
+            if mf.rel_key not in alias_keys:
+                self._seed_ledger(mf.rel_key, mf.sha256, "applied")
         plan = pm.cmd_plan(self.pg_spec, repo_root=REPO_ROOT)
         self.assertEqual((plan["status"], plan["pending_additive"]), ("PLAN_OK", []), plan["blockers"])
+        self.assertTrue(alias_keys.isdisjoint(set(plan["pending_additive"])))
         with tempfile.TemporaryDirectory() as td:
             head = subprocess.run(
                 ["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
@@ -784,6 +795,7 @@ class TestPgMigrateLivePG16(unittest.TestCase):
                 self.pg_spec, repo_root=REPO_ROOT, commit_sha=head, catalog_diff_reports=_zero_diff_reports(Path(td))
             )
         self.assertEqual(res["recorded"], [])
+        self.assertTrue(alias_keys.isdisjoint(set(res["recorded"])))
 
     def test_cr_r1_baseline_only_marks_files_of_that_commit_with_all_domains_checked(self) -> None:
         self._reset_schemas()
@@ -1364,6 +1376,18 @@ class TestPgMigrateLivePG16(unittest.TestCase):
                 )
             self.assertEqual(ctx_missing.exception.error_code, "manual_index_missing")
 
+            # CR r6 #2: passing --verify-index for an unrelated valid index MUST NOT bypass
+            # verification of the file's own index when missing!
+            with self.assertRaises(pm.PgMigrateError) as ctx_bypass_missing:
+                pm.cmd_register_manual_pg_only(
+                    self.pg_spec,
+                    target_file=manual_key,
+                    repo_root=root,
+                    migrations_dir=mroot,
+                    verify_indexes=["learning.r5_tbl_pkey"],
+                )
+            self.assertEqual(ctx_bypass_missing.exception.error_code, "manual_index_missing")
+
             # 2) Create index, then mark pg_index.indisvalid = false -> MUST STILL refuse!
             with self.psycopg.connect(self.dsn, autocommit=True) as conn:
                 conn.execute("CREATE INDEX idx_r5_tbl_tag ON learning.r5_tbl (tag)")
@@ -1376,6 +1400,18 @@ class TestPgMigrateLivePG16(unittest.TestCase):
                     self.pg_spec, target_file=manual_key, repo_root=root, migrations_dir=mroot
                 )
             self.assertEqual(ctx_invalid.exception.error_code, "manual_index_invalid")
+
+            # CR r6 #2: passing --verify-index for an unrelated valid index MUST NOT bypass
+            # verification when the file's own index has indisvalid=false!
+            with self.assertRaises(pm.PgMigrateError) as ctx_bypass_invalid:
+                pm.cmd_register_manual_pg_only(
+                    self.pg_spec,
+                    target_file=manual_key,
+                    repo_root=root,
+                    migrations_dir=mroot,
+                    verify_indexes=["learning.r5_tbl_pkey"],
+                )
+            self.assertEqual(ctx_bypass_invalid.exception.error_code, "manual_index_invalid")
 
             # 3) Restore indisvalid = true -> register-manual SUCCEEDS!
             with self.psycopg.connect(self.dsn, autocommit=True) as conn:

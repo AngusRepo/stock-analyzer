@@ -1196,6 +1196,47 @@ class TestWindowGuardAndOfflineRedaction(unittest.TestCase):
                 res_mut["errors"],
             )
 
+    def test_cr_r6_1_pg_only_rejects_psql_backslash_meta_commands(self) -> None:
+        """PR #990 CR r6 #1: pg_only/ files containing psql backslash meta-commands outside
+        strings/comments (\\gexec, \\i, \\!) MUST fail check-ci with psql_meta_command_forbidden."""
+        cases = [
+            (
+                "0010_gexec.sql",
+                "-- pg-migrate: kind=additive\n-- pg-migrate: tx=on\n-- pg-migrate: runner=manual_psql\n"
+                "INSERT INTO learning.t(a) VALUES (1) RETURNING 'DROP TABLE learning.victim' \\gexec\n",
+            ),
+            (
+                "0011_include.sql",
+                "-- pg-migrate: kind=additive\n-- pg-migrate: tx=off\n-- pg-migrate: runner=manual_psql\n"
+                "CREATE INDEX CONCURRENTLY idx_x ON learning.t (a) \\i other.sql\n",
+            ),
+            (
+                "0012_shell.sql",
+                "-- pg-migrate: kind=additive\n-- pg-migrate: tx=on\n-- pg-migrate: runner=manual_psql\n"
+                "\\! echo pwned\n",
+            ),
+        ]
+        for fname, sql_body in cases:
+            with self.subTest(fname=fname), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                mroot = root / "scripts" / "cloudsql" / "pg_migrations"
+                mroot.mkdir(parents=True, exist_ok=True)
+                for dom in pm.D1_PAIRED_DOMAINS:
+                    (root / "worker" / "domain-migrations" / dom).mkdir(parents=True, exist_ok=True)
+                (root / "scripts" / "d1").mkdir(parents=True, exist_ok=True)
+                (root / "scripts" / "d1" / "retired_domains.json").write_text("[]\n", encoding="utf-8")
+                (mroot / "exempt.json").write_text(
+                    json.dumps({"schema_version": pm.EXEMPT_SCHEMA_VERSION, "entries": {}}),
+                    encoding="utf-8",
+                )
+                _write_mig(mroot, "pg_only", fname, sql_body)
+                res = pm.cmd_check_ci(repo_root=root, changed_files=[])
+                self.assertEqual(res["status"], "CHECK_CI_FAIL", res)
+                self.assertTrue(
+                    any("psql_meta_command_forbidden" in e and fname in e for e in res["errors"]),
+                    res["errors"],
+                )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

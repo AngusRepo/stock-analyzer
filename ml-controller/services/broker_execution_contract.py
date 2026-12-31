@@ -5,6 +5,9 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import os
+import re
+import traceback
 from datetime import datetime, timezone
 from typing import Any, Mapping
 from zoneinfo import ZoneInfo
@@ -558,3 +561,148 @@ def reduce_leg_state(
     if event == "SUBMIT_REJECTED":
         return status if status in {"PARTIALLY_FILLED", "FILLED"} else "REJECTED"
     return status
+
+
+_SINGLE_LINE_TOKEN_RE = re.compile(r"[\r\n\t\s]+")
+
+# Aligned with PR #1019 (Card #1048 CR r2) + Card #1057: strict fixed allowlist of static internal error codes
+# (exact equality only). Any exception message outside this exact set is NEVER emitted verbatim —
+# only msg_len + msg_sha256 — so symbols, amounts, tokens, and DSNs can NEVER appear in logs.
+ALLOWED_SAFE_INTERNAL_CODES: frozenset[str] = frozenset(
+    {
+        "persistent_execution_gateway_mode_required",
+        "single_instance_execution_runtime_not_confirmed",
+        "continuous_cpu_execution_runtime_not_confirmed",
+        "execution_gateway_not_started",
+        "execution_gateway_unhealthy",
+        "broker_client_tag_invalid",
+        "broker_order_id_empty",
+        "broker_callback_queue_overflow",
+        "broker_fill_lot_type_unrecognized",
+        "broker_event_persistence_failed",
+        "broker_reconciliation_failed",
+        "broker_trade_cache_degraded",
+        "execution_domain_routing_unavailable",
+        "control_plane_read_failed",
+        "pre_submit_revalidation_failed",
+        "live_submit_reservation_failed",
+        "live_leg_market_revalidation_failed",
+        "submit_outcome_unknown",
+        "pg_connect_factory_not_configured",
+        "session_settings_not_applied",
+        "routing_config_missing:execution",
+        "routing_config_unreadable:execution",
+        "routing_config_invalid_json:execution",
+        "routing_mode_invalid:execution",
+        "routing_config_invalid_mode:execution",
+        "routing_kv_reader_missing:execution",
+        "db_routing_scope_missing:execution",
+        "client_socket_timeout",
+    }
+)
+
+
+def _safe_single_line_token(value: Any) -> str:
+    return _SINGLE_LINE_TOKEN_RE.sub("_", str(value or "")).strip("_") or "unknown"
+
+
+def _extract_safe_frames(tb: Any, *, max_frames: int = 5) -> str:
+    if tb is None:
+        return "none"
+    extracted = traceback.extract_tb(tb)
+    if not extracted:
+        return "none"
+    tail = extracted[-max(1, max_frames):]
+    parts = [
+        f"{_safe_single_line_token(os.path.basename(frame.filename))}:{_safe_single_line_token(frame.name)}:{int(frame.lineno or 0)}"
+        for frame in tail
+    ]
+    return ">".join(parts) if parts else "none"
+
+
+def is_safe_internal_error_code(message: str) -> bool:
+    """Allowlist strictly exact static internal error codes from ALLOWED_SAFE_INTERNAL_CODES."""
+    return isinstance(message, str) and message in ALLOWED_SAFE_INTERNAL_CODES
+
+
+def _valid_http_status_code(candidate: Any) -> int | None:
+    if isinstance(candidate, int) and not isinstance(candidate, bool) and 100 <= candidate <= 599:
+        return candidate
+    return None
+
+
+def safe_exception_diagnostic(exc: BaseException, *, max_frames: int = 5) -> dict[str, Any]:
+    """Extract strictly allowlisted, single-line exception fields (never raw broker/DB text)."""
+    error_type = _safe_single_line_token(type(exc).__name__)
+    cause_types: list[str] = []
+    cause_frames = "none"
+    status_code: int | None = None
+
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    depth = 0
+    while current is not None and id(current) not in seen and depth < 6:
+        seen.add(id(current))
+        if depth > 0:
+            cause_types.append(_safe_single_line_token(type(current).__name__))
+            if current.__traceback__ is not None:
+                cause_frames = _extract_safe_frames(current.__traceback__, max_frames=max_frames)
+        if status_code is None:
+            for candidate in (
+                getattr(current, "status_code", None),
+                getattr(current, "http_status", None),
+                getattr(getattr(current, "response", None), "status_code", None),
+                getattr(current, "code", None),
+            ):
+                valid = _valid_http_status_code(candidate)
+                if valid is not None:
+                    status_code = valid
+                    break
+        next_exc = current.__cause__
+        if next_exc is None and not current.__suppress_context__:
+            next_exc = current.__context__
+        current = next_exc
+        depth += 1
+
+    raw_message = str(exc)
+    internal_code = raw_message if is_safe_internal_error_code(raw_message) else None
+    msg_len = len(raw_message)
+    msg_sha256 = hashlib.sha256(raw_message.encode("utf-8", errors="replace")).hexdigest()[:8]
+    frames = _extract_safe_frames(exc.__traceback__, max_frames=max_frames)
+
+    return {
+        "error_type": error_type,
+        "cause_types": "->".join(cause_types) if cause_types else "none",
+        "status_code": status_code,
+        "internal_code": internal_code,
+        "msg_len": msg_len,
+        "msg_sha256": msg_sha256,
+        "frames": frames,
+        "cause_frames": cause_frames,
+    }
+
+
+def format_safe_exception_summary(exc: BaseException, *, max_frames: int = 5) -> str:
+    """Format allowlisted exception diagnostics as a single log line (PR #1019 convention).
+
+    Guaranteed NEVER to raise: if inspecting `exc` fails for any reason, returns `"diagnostic_unavailable"`.
+    """
+    try:
+        diag = safe_exception_diagnostic(exc, max_frames=max_frames)
+        parts = [
+            f"error_type={diag['error_type']}",
+            f"cause_types={diag['cause_types']}",
+        ]
+        if diag["status_code"] is not None:
+            parts.append(f"status_code={diag['status_code']}")
+        if diag["internal_code"] is not None:
+            parts.append(f"internal_code={diag['internal_code']}")
+        else:
+            parts.append(f"msg_len={diag['msg_len']}")
+            parts.append(f"msg_sha256={diag['msg_sha256']}")
+        parts.append(f"frames={diag['frames']}")
+        if diag["cause_frames"] != "none":
+            parts.append(f"cause_frames={diag['cause_frames']}")
+        return " ".join(parts)
+    except Exception:
+        return "diagnostic_unavailable"

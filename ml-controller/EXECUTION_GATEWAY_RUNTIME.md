@@ -125,6 +125,61 @@ The general `ml-controller` service and application Cloud Run Jobs must not bind
 any `finlab-exec-shioaji-*` secrets or `SHIOAJI_CERT_PATH`; broker credentials
 remain isolated exclusively to `stockvision-execution-gateway`.
 
+## Cloud SQL (PostgreSQL 16) runtime contract (Card #1057)
+
+When `db:routing:v1:execution` switches to `pg_only`, `execution_gateway_app`
+connects to Cloud SQL PostgreSQL 16 using the exact same `pg_mirror.connect`
+connection, IAM login, and PR #1024 session-setting hardening as `ml-controller`.
+When `db:routing:v1:execution` is `d1_only`, `pg_mirror` and `psycopg` are never
+imported and zero PostgreSQL connections are opened.
+
+M1-c configures the production account, Cloud SQL mount, grants, and secrets
+before the `execution` cutover; AGY never touches production infrastructure.
+
+### 1. Required Cloud SQL account, role, and least-privilege grants (W4 Single Source of Truth)
+
+- Dedicated Cloud Run service account with `roles/cloudsql.client` and
+  `roles/cloudsql.instanceUser` on the formal Cloud SQL instance.
+- Cloud SQL IAM database user (`<gateway-sa-prefix>@<project>.iam`) granted
+  membership in `sv_gateway` (`GRANT sv_gateway TO "<gateway-iam-login>"`),
+  provisioned exclusively via the W4 bundle (`scripts/cloudsql/roles_w4.sql` →
+  `roles_cd_74.sql` → `grants_w4.sql` → `login_roles_w4_template.sql`):
+  - `CONNECTION LIMIT 4` (singleton gateway `max=1`, concurrency `1`, `workers=1`)
+  - `statement_timeout = '5s'` (plus client-side socket-close watchdog at `statement_timeout + 1s`)
+  - `lock_timeout = '2s'`
+  - `idle_in_transaction_session_timeout = '15s'`
+  - `search_path = execution, sv_compat, pg_catalog`
+- Exact objects accessed by `execution_gateway_app` (ONLY these 3 tables + their
+  3 `legacy_rowid` sequences; 0 `DELETE`, 0 access to `execution.risk_audit_log`
+  or any other domain schema):
+  - `execution.broker_execution_intents` (`SELECT, INSERT, UPDATE` + `legacy_rowid` sequence `USAGE, SELECT`)
+  - `execution.broker_execution_legs` (`SELECT, INSERT, UPDATE` + `legacy_rowid` sequence `USAGE, SELECT`)
+  - `execution.broker_execution_events` (`SELECT, INSERT, UPDATE` + `legacy_rowid` sequence `USAGE, SELECT`)
+  - `sv_compat` schema (`USAGE` + `EXECUTE` on compatibility functions)
+- Do NOT run standalone ad-hoc grant scripts; W4 is the single source of truth.
+
+### 2. Required Cloud Run Cloud SQL mount and environment variables
+
+- Cloud Run Cloud SQL Auth Proxy unix socket mount:
+  `--add-cloudsql-instances=<GCP_PROJECT_ID>:<GCP_REGION>:<CLOUDSQL_INSTANCE_NAME>`
+  (exposes `/cloudsql/<GCP_PROJECT_ID>:<GCP_REGION>:<CLOUDSQL_INSTANCE_NAME>`).
+- Non-secret runtime environment variables:
+  - `PG_CONNECT_MODE=unix_socket`
+  - `PG_AUTH_MODE=iam`
+  - `PG_SET_ROLE=sv_gateway`
+  - `PG_DBNAME=stockvision`
+  - `PG_CONNECT_TIMEOUT=5`
+  - `PG_APPLICATION_NAME=sv_execution_gateway`
+  - `CLOUD_SQL_CONNECTION_NAME=<GCP_PROJECT_ID>:<GCP_REGION>:<CLOUDSQL_INSTANCE_NAME>`
+    (or `GCP_PROJECT_ID` + `GCP_REGION` + `CLOUDSQL_INSTANCE_NAME`)
+  - `PG_IAM_DB_USER=<gateway-sa-prefix>@<GCP_PROJECT_ID>.iam`
+    (or `PG_IAM_USER_PREFIX` + `GCP_PROJECT_ID`)
+  - `DB_ROUTING_STRICT=true` (routing is ALWAYS fail-closed on missing, unreadable,
+    or malformed `db:routing:v1:execution` — HTTP 503 `execution_domain_routing_unavailable`,
+    never falling back to D1; `/health` exposes `pg_routing` for cutover verification)
+- Emergency fallback auth (only if IAM auth is unavailable): `PG_AUTH_MODE=password_file`,
+  `PG_USER=<gateway-login>`, `PG_PASSWORD_FILE=<mounted-secret-file>` (never env var).
+
 ## Live unlock flags
 
 The service must remain disabled unless all shadow gates pass. Enabling needs

@@ -25,9 +25,12 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import contextvars
+import ctypes
 import datetime as _dt
 import json
 import re
+import socket
+import threading
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, Callable, Iterator, Literal, Mapping, Protocol, Sequence
@@ -764,7 +767,8 @@ class PsycopgPgTransport:
         self._domain = _assert_valid_domain(domain)
 
     @contextlib.contextmanager
-    def _acquire_conn(self) -> Iterator[Any]:
+    def _acquire_conn(self, *, force_fresh: bool = False) -> Iterator[Any]:
+        del force_fresh
         if self._conn is not None:
             yield self._conn
             return
@@ -792,6 +796,73 @@ class PsycopgPgTransport:
 
         return psycopg.RawCursor(conn)
 
+    @staticmethod
+    def _abort_stalled_connection(conn: Any, timed_out: threading.Event) -> None:
+        """Client-side watchdog callback (Card #1057 CR r1 #4): force-unblock a hung PG socket.
+
+        Server-side `statement_timeout` cannot fire if the PG server/proxy freezes or the TCP/unix
+        socket blackholes. Calling POSIX `shutdown(fd, SHUT_RDWR)` unblocks libpq's poll/recv
+        immediately without closing the fd out from under libpq (avoiding fd-reuse races).
+        """
+        timed_out.set()
+        fileno_fn = getattr(conn, "fileno", None)
+        if callable(fileno_fn):
+            try:
+                fd = fileno_fn()
+                if isinstance(fd, int) and fd >= 0:
+                    try:
+                        libc = ctypes.CDLL(None)
+                        libc.shutdown(ctypes.c_int(fd), ctypes.c_int(socket.SHUT_RDWR))
+                        return
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+        cancel_fn = getattr(conn, "cancel", None)
+        if callable(cancel_fn):
+            try:
+                cancel_fn()
+            except Exception:
+                pass
+        close_fn = getattr(conn, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception:
+                pass
+
+    @contextlib.contextmanager
+    def _client_socket_deadline(self, conn: Any, timeout: float) -> Iterator[threading.Event]:
+        """Enforce a client-side socket close deadline at `timeout + 1.0s` (CR r1 #4 + CR r2 SA #4).
+
+        If the deadline fired (even if the response arrived right after `shutdown`), close `conn`
+        in `finally` so a shut-down socket is NEVER returned to the connection pool.
+        """
+        timed_out = threading.Event()
+        deadline_s = max(0.05, float(timeout) + 1.0)
+        timer = threading.Timer(deadline_s, self._abort_stalled_connection, args=(conn, timed_out))
+        timer.daemon = True
+        timer.start()
+        try:
+            yield timed_out
+        finally:
+            timer.cancel()
+            if timed_out.is_set():
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    @staticmethod
+    def _is_retryable_read_disconnect(code: str) -> bool:
+        """SA Ruling #3 (Card #1057 CR r2): retry ONCE on a fresh connection ONLY for read
+        failures caused by a dropped/broken connection — never on writes or SQL errors."""
+        return (
+            code in ("connect_failed", "query_failed")
+            or code.startswith("pg_08")
+            or code.startswith("pg_57P")
+        )
+
     def query(
         self,
         sql: str,
@@ -801,20 +872,31 @@ class PsycopgPgTransport:
         statement_id: str = "",
     ) -> list[dict[str, Any]]:
         timeout_ms = max(1, int(timeout * 1000))
-        with self._acquire_conn() as conn:
+        max_attempts = 2 if self._conn is None else 1
+        for attempt in range(max_attempts):
             try:
-                with self._open_raw_cursor(conn) as cur:
-                    cur.execute(f"SET LOCAL statement_timeout = {timeout_ms}")
-                    cur.execute(sql, tuple(params) if params else None)
-                    rows = self._cursor_rows(cur)
-                conn.commit()
-                return rows
-            except Exception as exc:
-                try:
-                    conn.rollback()
-                except Exception:
-                    pass
-                raise PgExecutionError(_classify_pg_error_code(exc), self._domain, statement_id) from None
+                with self._acquire_conn(force_fresh=(attempt > 0)) as conn:
+                    with self._client_socket_deadline(conn, timeout) as timed_out:
+                        try:
+                            with self._open_raw_cursor(conn) as cur:
+                                cur.execute(f"SET LOCAL statement_timeout = {timeout_ms}")
+                                cur.execute(sql, tuple(params) if params else None)
+                                rows = self._cursor_rows(cur)
+                            conn.commit()
+                            return rows
+                        except Exception as exc:
+                            if not timed_out.is_set():
+                                try:
+                                    conn.rollback()
+                                except Exception:
+                                    pass
+                            code = "client_socket_timeout" if timed_out.is_set() else _classify_pg_error_code(exc)
+                            raise PgExecutionError(code, self._domain, statement_id) from None
+            except PgExecutionError as exc:
+                if attempt + 1 < max_attempts and self._is_retryable_read_disconnect(exc.code):
+                    continue
+                raise
+        raise PgExecutionError("query_failed", self._domain, statement_id)
 
     def execute(
         self,
@@ -826,20 +908,23 @@ class PsycopgPgTransport:
     ) -> dict[str, Any]:
         timeout_ms = max(1, int(timeout * 1000))
         with self._acquire_conn() as conn:
-            try:
-                with self._open_raw_cursor(conn) as cur:
-                    cur.execute(f"SET LOCAL statement_timeout = {timeout_ms}")
-                    cur.execute(sql, tuple(params) if params else None)
-                    rows = self._cursor_rows(cur)
-                    changes = max(0, int(cur.rowcount or 0))
-                conn.commit()
-                return {"success": True, "meta": {"changes": changes}, "results": rows}
-            except Exception as exc:
+            with self._client_socket_deadline(conn, timeout) as timed_out:
                 try:
-                    conn.rollback()
-                except Exception:
-                    pass
-                raise PgExecutionError(_classify_pg_error_code(exc), self._domain, statement_id) from None
+                    with self._open_raw_cursor(conn) as cur:
+                        cur.execute(f"SET LOCAL statement_timeout = {timeout_ms}")
+                        cur.execute(sql, tuple(params) if params else None)
+                        rows = self._cursor_rows(cur)
+                        changes = max(0, int(cur.rowcount or 0))
+                    conn.commit()
+                    return {"success": True, "meta": {"changes": changes}, "results": rows}
+                except Exception as exc:
+                    if not timed_out.is_set():
+                        try:
+                            conn.rollback()
+                        except Exception:
+                            pass
+                    code = "client_socket_timeout" if timed_out.is_set() else _classify_pg_error_code(exc)
+                    raise PgExecutionError(code, self._domain, statement_id) from None
 
     def batch_execute(
         self,
@@ -870,24 +955,27 @@ class PsycopgPgTransport:
         timeout_ms = max(1, int(timeout * 1000))
         changes_total = 0
         with self._acquire_conn() as conn:
-            try:
-                with self._open_raw_cursor(conn) as cur:
-                    cur.execute(f"SET LOCAL statement_timeout = {timeout_ms}")
-                    for sql, params in statements:
-                        cur.execute(sql, tuple(params) if params else None)
-                        if cur.rowcount and cur.rowcount > 0:
-                            changes_total += int(cur.rowcount)
-                conn.commit()
-                return {
-                    "total": len(statements),
-                    "success_count": len(statements),
-                    "error_count": 0,
-                    "changes_total": changes_total,
-                    "atomic": True,
-                }
-            except Exception as exc:
+            with self._client_socket_deadline(conn, timeout) as timed_out:
                 try:
-                    conn.rollback()
-                except Exception:
-                    pass
-                raise PgExecutionError(_classify_pg_error_code(exc), self._domain, statement_id) from None
+                    with self._open_raw_cursor(conn) as cur:
+                        cur.execute(f"SET LOCAL statement_timeout = {timeout_ms}")
+                        for sql, params in statements:
+                            cur.execute(sql, tuple(params) if params else None)
+                            if cur.rowcount and cur.rowcount > 0:
+                                changes_total += int(cur.rowcount)
+                    conn.commit()
+                    return {
+                        "total": len(statements),
+                        "success_count": len(statements),
+                        "error_count": 0,
+                        "changes_total": changes_total,
+                        "atomic": True,
+                    }
+                except Exception as exc:
+                    if not timed_out.is_set():
+                        try:
+                            conn.rollback()
+                        except Exception:
+                            pass
+                    code = "client_socket_timeout" if timed_out.is_set() else _classify_pg_error_code(exc)
+                    raise PgExecutionError(code, self._domain, statement_id) from None

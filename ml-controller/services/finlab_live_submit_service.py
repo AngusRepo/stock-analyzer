@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import threading
 import traceback
@@ -10,6 +11,7 @@ from typing import Any, Callable, Mapping
 
 from services.broker_execution_contract import (
     NON_RETRYABLE_LEG_STATES,
+    format_safe_exception_summary,
     limit_price,
     order_legs,
     parse_time,
@@ -33,6 +35,7 @@ SENSITIVE_ENV_KEYS = [
     "LIVE_EXECUTION_HMAC_SECRET",
 ]
 _SUBMIT_LOCK = threading.RLock()
+logger = logging.getLogger(__name__)
 
 
 def _truthy(value: str | None) -> bool:
@@ -302,12 +305,30 @@ def run_finlab_live_submit(
                     "env_status": env_status,
                 }
             except Exception as exc:
-                error = _sanitize(f"{exc.__class__.__name__}:{exc}", values)
-                repo.mark_submit_unknown(
-                    str(claimed.get("leg_id") or ""),
-                    error,
-                    {"intent_id": intent_id, "leg_key": leg_key},
+                logger.error(
+                    "[LiveSubmit] submit_outcome_unknown %s",
+                    format_safe_exception_summary(exc),
                 )
+                error = _sanitize(f"{exc.__class__.__name__}:{exc}", values)
+                try:
+                    repo.mark_submit_unknown(
+                        str(claimed.get("leg_id") or ""),
+                        error,
+                        {"intent_id": intent_id, "leg_key": leg_key},
+                    )
+                except Exception as mark_exc:
+                    logger.error(
+                        "[LiveSubmit] mark_submit_unknown_failed %s",
+                        format_safe_exception_summary(mark_exc),
+                    )
+                try:
+                    legs_snapshot = repo.list_legs(intent_id)
+                except Exception as list_exc:
+                    logger.error(
+                        "[LiveSubmit] list_legs_after_unknown_failed %s",
+                        format_safe_exception_summary(list_exc),
+                    )
+                    legs_snapshot = [claimed]
                 return {
                     "schema_version": SCHEMA_VERSION,
                     "status": "unknown",
@@ -316,7 +337,7 @@ def run_finlab_live_submit(
                     "side": side,
                     "intent_id": intent_id,
                     "submitted_orders": submitted,
-                    "legs": repo.list_legs(intent_id),
+                    "legs": legs_snapshot,
                     "can_submit_real_order": True,
                     "live_submit_enabled": True,
                     "env_status": env_status,

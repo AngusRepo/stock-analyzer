@@ -15,6 +15,7 @@ import time
 from datetime import datetime, timezone
 from typing import Any, Callable, Mapping
 
+from services.broker_execution_contract import format_safe_exception_summary
 from services.broker_execution_repository import BrokerExecutionRepository
 from services.pg_native_routing import (
     DomainRoutingConfigError,
@@ -69,22 +70,54 @@ class PersistentFinlabExecutionGateway:
         *,
         env: Mapping[str, str] | None = None,
         account_factory: Callable[[], Any] | None = None,
+        routing_freezer: Callable[[], Any] | None = None,
+        reconcile_interval_seconds: float | None = None,
     ) -> None:
         self.repository = repository
         self.env = env or os.environ
         self.account_factory = account_factory
+        self._routing_freezer = routing_freezer
+        self._reconcile_interval_override = (
+            max(0.005, float(reconcile_interval_seconds))
+            if reconcile_interval_seconds is not None
+            else None
+        )
         self._account: Any | None = None
         self._lock = threading.RLock()
+        # CR r4 #1: Dedicated leaf lock for health/state fields ONLY. Never held across broker/DB I/O
+        # and never acquires self._lock (strict lock order: self._lock -> self._state_lock).
+        self._state_lock = threading.RLock()
         self._started = False
         self._connected = False
+        self._reconnect_required = False
         self._unhealthy_reason: str | None = None
+        self._unhealthy_since: str | None = None
         self._unverified_fill_order_ids: set[str] = set()
         self._stop = threading.Event()
         self._callback_overflow = 0
         size = max(100, int(self.env.get("LIVE_EXECUTION_CALLBACK_QUEUE_SIZE") or 2000))
+        self._max_failed_persistence_events = size
+        self._failed_persistence_events: list[tuple[str, dict[str, Any], str]] = []
+        self._failed_persistence_dropped = 0
         self._events: queue.Queue[tuple[str, dict[str, Any], str]] = queue.Queue(maxsize=size)
         self._event_thread: threading.Thread | None = None
         self._reconcile_thread: threading.Thread | None = None
+
+    def _set_unhealthy_reason(self, reason: str | None) -> None:
+        with self._state_lock:
+            if reason is None:
+                # CR r3 #3: NEVER auto-recover if any callback or failed-persistence event was dropped!
+                if self._callback_overflow > 0 or self._failed_persistence_dropped > 0:
+                    return
+                # CR r5: a stale check-then-clear must not hide an unsaved event or a pending reconnect.
+                if self._failed_persistence_events or self._reconnect_required:
+                    return
+                self._unhealthy_reason = None
+                self._unhealthy_since = None
+                return
+            if self._unhealthy_since is None:
+                self._unhealthy_since = datetime.now(timezone.utc).isoformat()
+            self._unhealthy_reason = reason
 
     def _runtime_guard(self) -> None:
         if str(self.env.get("LIVE_EXECUTION_GATEWAY_MODE") or "") != "persistent_singleton":
@@ -105,8 +138,9 @@ class PersistentFinlabExecutionGateway:
         try:
             self._events.put_nowait((event_type, payload, source))
         except queue.Full:
-            self._callback_overflow += 1
-            self._unhealthy_reason = "broker_callback_queue_overflow"
+            with self._state_lock:
+                self._callback_overflow += 1
+                self._set_unhealthy_reason("broker_callback_queue_overflow")
             logger.critical("[ExecutionGateway] broker callback queue overflow")
 
     def _on_order_update(self, update: Any) -> None:
@@ -141,8 +175,10 @@ class PersistentFinlabExecutionGateway:
         broker_order_id = str(raw.get("trade_id") or raw.get("id") or _field(fill, "order_id", ""))
         order_lot = _lot_type(raw.get("order_lot"))
         if order_lot not in {"Common", "IntradayOdd", "Odd", "Fixing"}:
-            self._unverified_fill_order_ids.add(broker_order_id)
-            self._unhealthy_reason = "broker_fill_lot_type_unrecognized"
+            with self._state_lock:
+                self._unverified_fill_order_ids.add(broker_order_id)
+                if self._unhealthy_reason != "broker_event_persistence_failed":
+                    self._set_unhealthy_reason("broker_fill_lot_type_unrecognized")
             self._enqueue("RECOVERY", {
                 "broker_order_id": broker_order_id,
                 "event_id": str(raw.get("event_id") or ""),
@@ -170,9 +206,15 @@ class PersistentFinlabExecutionGateway:
 
     def _on_connection(self, state: Any, message: str = "") -> None:
         state_text = str(getattr(state, "value", state)).lower()
-        self._connected = state_text in {"connected", "connectionstate.connected", "0"}
-        if not self._connected:
-            self._unhealthy_reason = f"broker_connection:{state_text}"
+        connected = state_text in {"connected", "connectionstate.connected", "0"}
+        with self._state_lock:
+            self._connected = connected
+            if not connected:
+                # CR r3 #2: Always latch reconnect_required even while broker_event_persistence_failed is active,
+                # so recovery after event persistence ALWAYS reconnects the broker session!
+                self._reconnect_required = True
+                if self._unhealthy_reason != "broker_event_persistence_failed":
+                    self._set_unhealthy_reason(f"broker_connection:{state_text}")
         self._enqueue(
             "CONNECTION_STATE",
             {
@@ -194,9 +236,13 @@ class PersistentFinlabExecutionGateway:
         last_exc: DomainRoutingConfigError | None = None
         for attempt in range(max(1, attempts)):
             try:
-                routing = freeze_flow_routing(["execution"])
+                routing = (
+                    self._routing_freezer()
+                    if self._routing_freezer is not None
+                    else freeze_flow_routing(["execution"])
+                )
                 if self._unhealthy_reason == TRANSIENT_ROUTING_UNAVAILABLE_REASON:
-                    self._unhealthy_reason = None
+                    self._set_unhealthy_reason(None)
                 return routing
             except DomainRoutingConfigError as exc:
                 last_exc = exc
@@ -224,14 +270,15 @@ class PersistentFinlabExecutionGateway:
                 except DomainRoutingConfigError:
                     consecutive_routing_failures += 1
                     if self._unhealthy_reason is None:
-                        self._unhealthy_reason = TRANSIENT_ROUTING_UNAVAILABLE_REASON
+                        self._set_unhealthy_reason(TRANSIENT_ROUTING_UNAVAILABLE_REASON)
                     try:
                         self._events.put_nowait((event_type, payload, source))
                     except queue.Full:
                         # S3 (Card #953 CR r4): Overflowing callback queue on re-queue must latch
                         # broker_callback_queue_overflow (matching _enqueue) so it does not auto-clear!
-                        self._callback_overflow += 1
-                        self._unhealthy_reason = "broker_callback_queue_overflow"
+                        with self._state_lock:
+                            self._callback_overflow += 1
+                            self._set_unhealthy_reason("broker_callback_queue_overflow")
                         logger.critical("[ExecutionGateway] broker callback queue overflow during routing retry re-queue")
                     # S4 (Card #953 CR r4): Progressive exponential backoff + throttled warning logs
                     # while routing key remains unavailable.
@@ -248,43 +295,125 @@ class PersistentFinlabExecutionGateway:
                 with flow_routing_scope(routing):
                     self.repository.record_broker_event(event_type, payload, source=source)
                 if self._unhealthy_reason == TRANSIENT_ROUTING_UNAVAILABLE_REASON:
-                    self._unhealthy_reason = None
-            except Exception:
-                self._unhealthy_reason = "broker_event_persistence_failed"
-                logger.exception("[ExecutionGateway] callback persistence failed")
+                    self._set_unhealthy_reason(None)
+            except Exception as exc:
+                with self._state_lock:
+                    self._set_unhealthy_reason("broker_event_persistence_failed")
+                    if len(self._failed_persistence_events) < self._max_failed_persistence_events:
+                        self._failed_persistence_events.append((event_type, payload, source))
+                    else:
+                        # CR r3 #3: Count & log dropped events so gateway NEVER auto-recovers after data loss.
+                        self._failed_persistence_dropped += 1
+                        dropped_total = self._failed_persistence_dropped
+                        logger.critical(
+                            "[ExecutionGateway] failed persistence buffer full; dropped=%d",
+                            dropped_total,
+                        )
+                logger.error(
+                    "[ExecutionGateway] callback persistence failed %s",
+                    format_safe_exception_summary(exc),
+                )
             finally:
                 self._events.task_done()
 
+    def _retry_failed_persistence_events(self) -> bool:
+        """SA Ruling #2 / CR r3 #1 & #3 / CR r4 Suggestion: Replay failed callback events in order.
+        Always persists remaining buffered events even after overflow so they are not lost on restart,
+        then returns True ONLY when the queue is drained AND zero events/callbacks were dropped.
+        """
+        with self._state_lock:
+            pending = list(self._failed_persistence_events)
+        if pending:
+            persisted = 0
+            try:
+                for event_type, payload, source in pending:
+                    self.repository.record_broker_event(event_type, payload, source=source)
+                    persisted += 1
+            finally:
+                if persisted > 0:
+                    with self._state_lock:
+                        del self._failed_persistence_events[:persisted]
+        with self._state_lock:
+            return (
+                len(self._failed_persistence_events) == 0
+                and self._failed_persistence_dropped == 0
+                and self._callback_overflow == 0
+            )
+
     def _reconcile_loop(self) -> None:
-        interval = max(10.0, float(self.env.get("LIVE_EXECUTION_RECONCILE_SECONDS") or 30))
+        if self._reconcile_interval_override is not None:
+            interval = self._reconcile_interval_override
+        else:
+            interval = max(10.0, float(self.env.get("LIVE_EXECUTION_RECONCILE_SECONDS") or 30))
         while not self._stop.wait(interval):
             try:
                 try:
                     # F2 + F5 (Card #953 CR r2/r3): Retry transient KV reads during reconcile;
                     # use distinct auto-clearing reason instead of latching permanent failure.
                     routing = self._freeze_flow_routing_with_retry()
-                except DomainRoutingConfigError:
-                    if self._unhealthy_reason is None:
-                        self._unhealthy_reason = TRANSIENT_ROUTING_UNAVAILABLE_REASON
-                    logger.warning("[ExecutionGateway] transient routing config read failure during reconcile; will retry")
+                except DomainRoutingConfigError as exc:
+                    with self._state_lock:
+                        if self._unhealthy_reason is None:
+                            self._set_unhealthy_reason(TRANSIENT_ROUTING_UNAVAILABLE_REASON)
+                    logger.warning(
+                        "[ExecutionGateway] transient routing config read failure during reconcile %s",
+                        format_safe_exception_summary(exc),
+                    )
                     continue
                 with flow_routing_scope(routing):
-                    if not self._connected or (self._unhealthy_reason or "").startswith("broker_connection:"):
+                    with self._state_lock:
+                        reason_now = self._unhealthy_reason
+                        has_pending_failed = bool(self._failed_persistence_events)
+                        reconnect_needed = self._reconnect_required or not self._connected
+                    if reason_now == "broker_event_persistence_failed" or has_pending_failed:
+                        # SA Ruling #2 + CR r3 #1/#2/#3 + CR r4 #1/Suggestion:
+                        # Always drain buffered failed events (even if callback overflow overwrote reason),
+                        # reconnect if disconnected, reconcile, compute _trade_cache_degraded() outside
+                        # _state_lock, and clear ONLY when 0 pending, 0 dropped, 0 overflow, connected & healthy.
+                        if self._retry_failed_persistence_events():
+                            with self._state_lock:
+                                need_reconnect = self._reconnect_required or not self._connected
+                            if need_reconnect:
+                                self._recover_connection()
+                            else:
+                                self.reconcile_once()
+                            cache_degraded = self._trade_cache_degraded()
+                            with self._state_lock:
+                                if (
+                                    self._unhealthy_reason == "broker_event_persistence_failed"
+                                    and not self._failed_persistence_events
+                                    and self._failed_persistence_dropped == 0
+                                    and self._callback_overflow == 0
+                                    and self._connected
+                                    and not self._reconnect_required
+                                    and not self._unverified_fill_order_ids
+                                    and not cache_degraded
+                                ):
+                                    self._set_unhealthy_reason(None)
+                    elif reconnect_needed or (reason_now or "").startswith("broker_connection:"):
                         self._recover_connection()
                     elif (
                         self.repository.recoverable_legs()
-                        or self._unhealthy_reason in {
+                        or reason_now in {
+                            "broker_reconciliation_failed",
                             "broker_fill_lot_type_unrecognized",
                             "broker_trade_cache_degraded",
                             TRANSIENT_ROUTING_UNAVAILABLE_REASON,
                         }
                         or self._trade_cache_degraded()
                     ):
-                        # Callback-first. Poll only ambiguous SUBMITTING/UNKNOWN outcomes.
+                        # Callback-first. Poll only ambiguous SUBMITTING/UNKNOWN outcomes, or auto-recover
+                        # from transient `broker_reconciliation_failed` once DB recovers (SA Ruling #3).
                         self.reconcile_once()
-            except Exception:
-                self._unhealthy_reason = "broker_reconciliation_failed"
-                logger.exception("[ExecutionGateway] reconciliation failed")
+            except Exception as exc:
+                # SA Ruling #2: Never overwrite `broker_event_persistence_failed` with `broker_reconciliation_failed`.
+                with self._state_lock:
+                    if self._unhealthy_reason != "broker_event_persistence_failed":
+                        self._set_unhealthy_reason("broker_reconciliation_failed")
+                logger.error(
+                    "[ExecutionGateway] reconciliation failed %s",
+                    format_safe_exception_summary(exc),
+                )
 
     def _connect_account(self) -> Any:
         account = self._load_account_factory()()
@@ -300,48 +429,79 @@ class PersistentFinlabExecutionGateway:
             if previous is not None:
                 try:
                     previous.disconnect_realtime()
-                except Exception:
-                    logger.warning("[ExecutionGateway] disconnect during recovery failed", exc_info=True)
+                except Exception as exc:
+                    logger.warning(
+                        "[ExecutionGateway] disconnect during recovery failed %s",
+                        format_safe_exception_summary(exc),
+                    )
                 try:
                     previous.api.logout()
-                except Exception:
-                    logger.warning("[ExecutionGateway] logout during recovery failed", exc_info=True)
+                except Exception as exc:
+                    logger.warning(
+                        "[ExecutionGateway] logout during recovery failed %s",
+                        format_safe_exception_summary(exc),
+                    )
             self._account = self._connect_account()
-            self._connected = True
-            self._unhealthy_reason = None
+            with self._state_lock:
+                self._connected = True
+                self._reconnect_required = False
+                if self._unhealthy_reason != "broker_event_persistence_failed":
+                    self._set_unhealthy_reason(None)
             self.reconcile_once()
 
     def ensure_started(self) -> None:
         self._runtime_guard()
         with self._lock:
             if self._started:
-                if self._unhealthy_reason == TRANSIENT_ROUTING_UNAVAILABLE_REASON:
+                with self._state_lock:
+                    cur_reason = self._unhealthy_reason
+                if cur_reason == TRANSIENT_ROUTING_UNAVAILABLE_REASON:
                     try:
                         self._freeze_flow_routing_with_retry(attempts=1)
                     except DomainRoutingConfigError:
                         pass
-                if self._unhealthy_reason:
-                    raise RuntimeError(self._unhealthy_reason)
+                with self._state_lock:
+                    cur_reason = self._unhealthy_reason
+                if cur_reason:
+                    raise RuntimeError(cur_reason)
                 return
             account = self._connect_account()
             self._account = account
-            self._connected = True
+            with self._state_lock:
+                self._connected = True
+                self._started = True
             self._stop.clear()
             self._event_thread = threading.Thread(target=self._event_loop, name="broker-event-writer", daemon=True)
             self._event_thread.start()
             self._reconcile_thread = threading.Thread(target=self._reconcile_loop, name="broker-reconciler", daemon=True)
             self._reconcile_thread.start()
-            self._started = True
             self.reconcile_once()
 
     def health(self) -> dict[str, Any]:
+        with self._state_lock:
+            started = self._started
+            connected = self._connected
+            pending_failed = len(self._failed_persistence_events)
+            dropped_failed = self._failed_persistence_dropped
+            unhealthy_reason = self._unhealthy_reason
+            unhealthy_since = self._unhealthy_since
+            callback_overflow = self._callback_overflow
         return {
-            "started": self._started,
-            "connected": self._connected,
-            "healthy": self._started and self._connected and self._unhealthy_reason is None,
-            "unhealthy_reason": self._unhealthy_reason,
+            "started": started,
+            "connected": connected,
+            "healthy": (
+                started
+                and connected
+                and unhealthy_reason is None
+                and dropped_failed == 0
+                and callback_overflow == 0
+            ),
+            "unhealthy_reason": unhealthy_reason,
+            "unhealthy_since": unhealthy_since,
+            "failed_persistence_events_pending": pending_failed,
+            "failed_persistence_events_dropped": dropped_failed,
             "callback_queue_depth": self._events.qsize(),
-            "callback_queue_overflow": self._callback_overflow,
+            "callback_queue_overflow": callback_overflow,
             "event_writer_alive": bool(self._event_thread and self._event_thread.is_alive()),
             "reconciler_alive": bool(self._reconcile_thread and self._reconcile_thread.is_alive()),
         }
@@ -481,19 +641,25 @@ class PersistentFinlabExecutionGateway:
                     "exchange_sequence": str(_field(order, "ordno", "") or _field(order, "seqno", "")),
                 }
                 self.repository.record_broker_event("STATUS_RECONCILIATION", payload, source="shioaji_update_status")
-            if unknown_lot or self._unverified_fill_order_ids:
-                self._unhealthy_reason = "broker_fill_lot_type_unrecognized"
-            elif self._trade_cache_degraded():
-                self._unhealthy_reason = "broker_trade_cache_degraded"
-            elif self._unhealthy_reason and (
-                self._unhealthy_reason.startswith("broker_connection:")
-                or self._unhealthy_reason == "broker_reconciliation_failed"
-                or self._unhealthy_reason == "broker_fill_lot_type_unrecognized"
-                or self._unhealthy_reason == "broker_trade_cache_degraded"
-                or self._unhealthy_reason == TRANSIENT_ROUTING_UNAVAILABLE_REASON
-            ):
-                self._unhealthy_reason = None
-            self._connected = True
+            cache_degraded = self._trade_cache_degraded()
+            with self._state_lock:
+                if self._unhealthy_reason == "broker_event_persistence_failed":
+                    # SA Ruling #2: Never overwrite or clear `broker_event_persistence_failed` inside `reconcile_once`.
+                    pass
+                elif unknown_lot or self._unverified_fill_order_ids:
+                    self._set_unhealthy_reason("broker_fill_lot_type_unrecognized")
+                elif cache_degraded:
+                    self._set_unhealthy_reason("broker_trade_cache_degraded")
+                elif self._unhealthy_reason and (
+                    self._unhealthy_reason.startswith("broker_connection:")
+                    or self._unhealthy_reason == "broker_reconciliation_failed"
+                    or self._unhealthy_reason == "broker_fill_lot_type_unrecognized"
+                    or self._unhealthy_reason == "broker_trade_cache_degraded"
+                    or self._unhealthy_reason == TRANSIENT_ROUTING_UNAVAILABLE_REASON
+                ):
+                    self._set_unhealthy_reason(None)
+                if not self._reconnect_required:
+                    self._connected = True
             return {"status": "ok", "trade_count": len(trades)}
 
     def close(self) -> None:
@@ -502,12 +668,19 @@ class PersistentFinlabExecutionGateway:
             if self._account is not None:
                 try:
                     self._account.disconnect_realtime()
-                except Exception:
-                    logger.exception("[ExecutionGateway] disconnect realtime failed")
+                except Exception as exc:
+                    logger.error(
+                        "[ExecutionGateway] disconnect realtime failed %s",
+                        format_safe_exception_summary(exc),
+                    )
                 try:
                     self._account.api.logout()
-                except Exception:
-                    logger.exception("[ExecutionGateway] logout failed")
+                except Exception as exc:
+                    logger.error(
+                        "[ExecutionGateway] logout failed %s",
+                        format_safe_exception_summary(exc),
+                    )
             self._account = None
-            self._started = False
-            self._connected = False
+            with self._state_lock:
+                self._started = False
+                self._connected = False

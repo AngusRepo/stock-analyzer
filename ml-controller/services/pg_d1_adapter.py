@@ -363,14 +363,18 @@ class _PooledPgTransport(PsycopgPgTransport):
         super().__init__(connect_fn=_default_pg_connect, domain=domain)
 
     @contextlib.contextmanager
-    def _acquire_conn(self) -> Iterator[Any]:
-        with get_process_pg_pool().connection(domain=self._domain) as conn:
+    def _acquire_conn(self, *, force_fresh: bool = False) -> Iterator[Any]:
+        with get_process_pg_pool().connection(domain=self._domain, force_fresh=force_fresh) as conn:
             yield conn
 
 
 def _default_pg_connect() -> Any:
     if _DEFAULT_CONNECT_FN is None:
         raise RuntimeError("pg_connect_factory_not_configured")
+    # SA #6 (Card #1057 CR r1): formal runtime data queries use W4 `sv_compat, pg_catalog`
+    # (`purpose="runtime"`), keeping Stage 1 mirror callers isolated on `learning, sv_mirror`.
+    if getattr(_DEFAULT_CONNECT_FN, "_sv_supports_purpose", False):
+        return _DEFAULT_CONNECT_FN(purpose="runtime")
     return _DEFAULT_CONNECT_FN()
 
 
@@ -433,7 +437,7 @@ class PgConnectionPool:
             }
 
     @contextlib.contextmanager
-    def connection(self, *, domain: str, sha8: str = "") -> Iterator[Any]:
+    def connection(self, *, domain: str, sha8: str = "", force_fresh: bool = False) -> Iterator[Any]:
         if os.getpid() != self._pid:
             raise PgExecutionError("pool_fork_invalidated", domain, sha8)
         if self._closed:
@@ -450,16 +454,17 @@ class PgConnectionPool:
                     raise PgExecutionError("pool_closed", domain, sha8)
                 self._in_use += 1
 
-            while True:
-                try:
-                    candidate = self._idle.get_nowait()
-                except queue.Empty:
-                    candidate = None
-                    break
-                if _is_conn_healthy(candidate):
-                    conn = candidate
-                    break
-                _safe_close_conn(candidate)
+            if not force_fresh:
+                while True:
+                    try:
+                        candidate = self._idle.get_nowait()
+                    except queue.Empty:
+                        candidate = None
+                        break
+                    if _is_conn_healthy(candidate):
+                        conn = candidate
+                        break
+                    _safe_close_conn(candidate)
 
             if conn is None:
                 try:
@@ -528,6 +533,15 @@ def set_process_pg_pool(pool: PgConnectionPool | None) -> None:
             _POOLS_BY_PID[pid] = pool
     if prev is not None and prev is not pool:
         prev.close_all()
+
+
+def close_process_pg_pool_if_initialized() -> None:
+    """Close the per-process PG pool ONLY if one was previously created (zero PG side effects in D1 mode)."""
+    pid = os.getpid()
+    with _POOL_LOCK:
+        pool = _POOLS_BY_PID.pop(pid, None)
+    if pool is not None:
+        pool.close_all()
 
 
 # ─── Type & Return Fidelity (SPEC §2 Table, All 11 Rules) ─────────────────────
@@ -980,12 +994,13 @@ def _cached_http_kv_reader() -> Callable[[str], str | None]:
 
 
 def _is_strict_enabled() -> bool:
+    env_strict = parse_db_routing_strict_raw(os.environ.get("DB_ROUTING_STRICT"))
     with _STRICT_LOCK:
         if _STRICT_OVERRIDE is not None:
             return _STRICT_OVERRIDE
         if _CACHED_STRICT_MODE is not None:
-            return _CACHED_STRICT_MODE
-    return parse_db_routing_strict_raw(os.environ.get("DB_ROUTING_STRICT"))
+            return env_strict or _CACHED_STRICT_MODE
+    return env_strict
 
 
 def _record_scope_missing(entry: str, domain: str) -> None:
@@ -1037,9 +1052,10 @@ def freeze_controller_db_routing(
         strict = override
     elif reader is not None:
         try:
-            strict = parse_db_routing_strict_raw(_read_with_retry(reader, DB_ROUTING_STRICT_KV_KEY))
+            kv_strict = parse_db_routing_strict_raw(_read_with_retry(reader, DB_ROUTING_STRICT_KV_KEY))
             with _STRICT_LOCK:
-                _CACHED_STRICT_MODE = strict
+                _CACHED_STRICT_MODE = kv_strict
+            strict = kv_strict or _pg_marker_deployed()
         except Exception:
             strict = _is_strict_enabled()
     else:

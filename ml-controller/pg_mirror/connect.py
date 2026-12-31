@@ -15,13 +15,17 @@ Contracts (SPEC §3.4, §3.8, §3.9; SECURITY_REVIEW S-B, S-C, S-F):
 """
 from __future__ import annotations
 
+import contextlib
+import ctypes
 import json
 import os
 import re
+import socket
+import threading
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Iterator, Mapping
 
 VALID_CONNECT_MODES = frozenset({"unix_socket", "private_ip"})
 VALID_AUTH_MODES = frozenset({"iam", "password_file"})
@@ -33,6 +37,166 @@ METADATA_TOKEN_URL = (
 )
 _ROLE_IDENT_RE = re.compile(r"^[a-z_][a-z0-9_]{0,62}$")
 _IAM_USER_RE = re.compile(r"^[A-Za-z0-9._@+-]{1,128}$")
+_PG_DURATION_RE = re.compile(r"^\s*(\d+)\s*(ms|s|min|h|d)?\s*$", re.IGNORECASE)
+_PG_DURATION_UNIT_MS: dict[str, int] = {
+    "ms": 1,
+    "s": 1_000,
+    "min": 60_000,
+    "h": 3_600_000,
+    "d": 86_400_000,
+}
+
+# Single-source role session settings applied immediately after `SET ROLE` (PR #1024 / Card #1053 + Card #1057).
+# PostgreSQL only applies `ALTER ROLE ... SET ...` for the login role at session startup,
+# NOT when switching roles via `SET ROLE`.
+# SA #6 (Card #1057 CR r1): split `sv_controller` search_path by purpose instead of overwriting
+# one role setting for both paths:
+#   - `purpose="mirror"` (default, Stage 1 dual-write / catchup): `learning, sv_mirror`
+#   - `purpose="runtime"` (formal data read/write via `pg_d1_adapter`): W4 `sv_compat, pg_catalog`
+ROLE_SESSION_SETTINGS: dict[str, dict[str, str]] = {
+    "sv_controller": {
+        "statement_timeout": "120s",
+        "lock_timeout": "10s",
+        "search_path": "learning, sv_mirror",
+    },
+    "sv_gateway": {
+        "statement_timeout": "5s",
+        "lock_timeout": "2s",
+        "idle_in_transaction_session_timeout": "15s",
+        "search_path": "execution, sv_compat, pg_catalog",
+    },
+}
+
+ROLE_SESSION_SETTINGS_BY_PURPOSE: dict[tuple[str, str], dict[str, str]] = {
+    ("sv_controller", "mirror"): ROLE_SESSION_SETTINGS["sv_controller"],
+    ("sv_controller", "runtime"): {
+        "statement_timeout": "120s",
+        "lock_timeout": "10s",
+        "search_path": "sv_compat, pg_catalog",
+    },
+    ("sv_gateway", "runtime"): ROLE_SESSION_SETTINGS["sv_gateway"],
+    ("sv_gateway", "mirror"): ROLE_SESSION_SETTINGS["sv_gateway"],
+}
+VALID_SESSION_PURPOSES = frozenset({"mirror", "runtime"})
+
+
+def resolve_role_session_settings(role: str, *, purpose: str = "mirror") -> dict[str, str] | None:
+    """Resolve expected post-SET-ROLE session settings for `(role, purpose)`."""
+    norm_purpose = (purpose or "mirror").strip().lower()
+    if norm_purpose not in VALID_SESSION_PURPOSES:
+        raise PgMirrorConnectError("invalid_session_purpose")
+    return ROLE_SESSION_SETTINGS_BY_PURPOSE.get((role, norm_purpose)) or ROLE_SESSION_SETTINGS.get(role)
+
+
+def _parse_pg_duration_ms(raw: Any) -> int | None:
+    """Parse PostgreSQL canonicalized duration strings (e.g. '120s', '2min', '10000ms', '0')."""
+    if not isinstance(raw, str):
+        return None
+    m = _PG_DURATION_RE.fullmatch(raw)
+    if not m:
+        return None
+    qty = int(m.group(1))
+    unit = (m.group(2) or "ms").lower()
+    return qty * _PG_DURATION_UNIT_MS[unit]
+
+
+def _normalize_search_path(raw: Any) -> tuple[str, ...] | None:
+    if not isinstance(raw, str):
+        return None
+    parts = []
+    for item in raw.split(","):
+        cleaned = item.strip()
+        if len(cleaned) >= 2 and cleaned[0] == '"' and cleaned[-1] == '"':
+            cleaned = cleaned[1:-1]
+        if cleaned:
+            parts.append(cleaned)
+    return tuple(parts) if parts else None
+
+
+def apply_role_session_settings(
+    cur: Any,
+    role: str,
+    *,
+    purpose: str = "mirror",
+    settings_override: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Apply and verify session-level settings for `role` in ONE round-trip after `SET ROLE`.
+
+    Uses `SELECT set_config(..., false), ...` so applying and reading back costs at most
+    one round-trip per new connection. Raises `PgMirrorConnectError("session_settings_not_applied")`
+    if any readback value does not match the expected setting.
+    """
+    expected = (
+        settings_override
+        if settings_override is not None
+        else resolve_role_session_settings(role, purpose=purpose)
+    )
+    if not expected:
+        return {}
+
+    exp_st = expected["statement_timeout"]
+    exp_lt = expected["lock_timeout"]
+    exp_sp = expected["search_path"]
+    exp_idle = expected.get("idle_in_transaction_session_timeout")
+
+    if exp_idle is not None:
+        cur.execute(
+            "SELECT set_config('statement_timeout', %s, false), "
+            "set_config('lock_timeout', %s, false), "
+            "set_config('search_path', %s, false), "
+            "set_config('idle_in_transaction_session_timeout', %s, false)",
+            (exp_st, exp_lt, exp_sp, exp_idle),
+        )
+        row = cur.fetchone()
+        if not row or len(row) != 4:
+            raise PgMirrorConnectError("session_settings_not_applied")
+        act_st, act_lt, act_sp, act_idle = row[0], row[1], row[2], row[3]
+    else:
+        cur.execute(
+            "SELECT set_config('statement_timeout', %s, false), "
+            "set_config('lock_timeout', %s, false), "
+            "set_config('search_path', %s, false)",
+            (exp_st, exp_lt, exp_sp),
+        )
+        row = cur.fetchone()
+        if not row or len(row) != 3:
+            raise PgMirrorConnectError("session_settings_not_applied")
+        act_st, act_lt, act_sp, act_idle = row[0], row[1], row[2], None
+
+    exp_st_ms = _parse_pg_duration_ms(exp_st)
+    act_st_ms = _parse_pg_duration_ms(act_st)
+    exp_lt_ms = _parse_pg_duration_ms(exp_lt)
+    act_lt_ms = _parse_pg_duration_ms(act_lt)
+    exp_sp_norm = _normalize_search_path(exp_sp)
+    act_sp_norm = _normalize_search_path(act_sp)
+
+    if (
+        exp_st_ms is None
+        or act_st_ms is None
+        or exp_st_ms <= 0
+        or act_st_ms != exp_st_ms
+        or exp_lt_ms is None
+        or act_lt_ms is None
+        or exp_lt_ms <= 0
+        or act_lt_ms != exp_lt_ms
+        or exp_sp_norm is None
+        or act_sp_norm != exp_sp_norm
+    ):
+        raise PgMirrorConnectError("session_settings_not_applied")
+
+    applied: dict[str, str] = {
+        "statement_timeout": str(act_st),
+        "lock_timeout": str(act_lt),
+        "search_path": str(act_sp),
+    }
+    if exp_idle is not None:
+        exp_idle_ms = _parse_pg_duration_ms(exp_idle)
+        act_idle_ms = _parse_pg_duration_ms(act_idle)
+        if exp_idle_ms is None or act_idle_ms is None or exp_idle_ms <= 0 or act_idle_ms != exp_idle_ms:
+            raise PgMirrorConnectError("session_settings_not_applied")
+        applied["idle_in_transaction_session_timeout"] = str(act_idle)
+
+    return applied
 
 
 class PgMirrorConnectError(RuntimeError):
@@ -238,17 +402,80 @@ def build_connect_kwargs(
     return kwargs, set_role
 
 
+def _abort_stalled_connect_socket(conn: Any, timed_out: threading.Event) -> None:
+    """Client-side watchdog for post-auth session setup (`SELECT current_user` / `SET ROLE` / `commit`).
+
+    `connect_timeout` only bounds TCP + authentication handshake; if Cloud SQL / proxy blackholes
+    packets during post-auth role setup, POSIX `shutdown(fd, SHUT_RDWR)` unblocks libpq immediately
+    without closing the fd out from under libpq. Kept self-contained in `pg_mirror/connect.py` so
+    `services/` never imports `pg_mirror`.
+    """
+    timed_out.set()
+    fileno_fn = getattr(conn, "fileno", None)
+    if callable(fileno_fn):
+        try:
+            fd = fileno_fn()
+            if isinstance(fd, int) and fd >= 0:
+                try:
+                    libc = ctypes.CDLL(None)
+                    libc.shutdown(ctypes.c_int(fd), ctypes.c_int(socket.SHUT_RDWR))
+                    return
+                except Exception:
+                    pass
+        except Exception:
+            pass
+    cancel_fn = getattr(conn, "cancel", None)
+    if callable(cancel_fn):
+        try:
+            cancel_fn()
+        except Exception:
+            pass
+    close_fn = getattr(conn, "close", None)
+    if callable(close_fn):
+        try:
+            close_fn()
+        except Exception:
+            pass
+
+
+@contextlib.contextmanager
+def _connect_setup_deadline(conn: Any, connect_timeout_s: float) -> Iterator[threading.Event]:
+    """Enforce a client-side socket deadline at `connect_timeout + 1.0s` for post-auth setup."""
+    timed_out = threading.Event()
+    deadline_s = max(0.05, float(connect_timeout_s) + 1.0)
+    timer = threading.Timer(deadline_s, _abort_stalled_connect_socket, args=(conn, timed_out))
+    timer.daemon = True
+    timer.start()
+    try:
+        yield timed_out
+    finally:
+        timer.cancel()
+        if timed_out.is_set():
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
 def connect(
     *,
     env: Mapping[str, str] | None = None,
     token_provider: Callable[[], str] | None = None,
     psycopg_connect: Callable[..., Any] | None = None,
+    purpose: str | None = None,
 ) -> Any:
     """Open a new psycopg 3 connection with fresh IAM token (or file password) and SET ROLE.
 
     Never leaks credentials, DSNs, hostnames, or raw driver errors.
+    `purpose`: `"mirror"` (default, Stage 1 catchup `learning, sv_mirror`) or `"runtime"`
+    (formal `pg_d1_adapter` reads/writes `sv_compat, pg_catalog` for `sv_controller`).
     """
+    source = os.environ if env is None else env
+    resolved_purpose = (purpose if purpose is not None else (source.get("PG_SESSION_PURPOSE") or "mirror")).strip().lower() or "mirror"
+    if resolved_purpose not in VALID_SESSION_PURPOSES:
+        raise PgMirrorConnectError("invalid_session_purpose")
     kwargs, set_role = build_connect_kwargs(env, token_provider=token_provider)
+    connect_timeout_s = float(kwargs.get("connect_timeout", 5))
 
     if psycopg_connect is None:
         try:
@@ -260,16 +487,22 @@ def connect(
         connector = psycopg_connect
 
     conn: Any = None
+    setup_timed_out: threading.Event | None = None
     try:
         conn = connector(**kwargs, autocommit=False)
         if set_role:
-            with conn.cursor() as cur:
-                cur.execute("SELECT current_user")
-                row = cur.fetchone()
-                current = row[0] if row else None
-                if current != set_role:
-                    cur.execute(f'SET ROLE "{set_role}"')
-            conn.commit()
+            with _connect_setup_deadline(conn, connect_timeout_s) as timed_out:
+                setup_timed_out = timed_out
+                with conn.cursor() as cur:
+                    cur.execute("SELECT current_user")
+                    row = cur.fetchone()
+                    current = row[0] if row else None
+                    if current != set_role:
+                        cur.execute(f'SET ROLE "{set_role}"')
+                        apply_role_session_settings(cur, set_role, purpose=resolved_purpose)
+                conn.commit()
+            if timed_out.is_set():
+                raise PgMirrorConnectError("timeout")
         return conn
     except PgMirrorConnectError:
         if conn is not None:
@@ -291,7 +524,12 @@ def connect(
                 conn.close()
             except Exception:
                 pass
+        if setup_timed_out is not None and setup_timed_out.is_set():
+            raise PgMirrorConnectError("timeout") from None
         sqlstate = getattr(exc, "sqlstate", None)
         if isinstance(sqlstate, str) and len(sqlstate) == 5:
             raise PgMirrorConnectError(f"pg_{sqlstate}") from None
         raise PgMirrorConnectError("connect") from None
+
+
+connect._sv_supports_purpose = True  # type: ignore[attr-defined]

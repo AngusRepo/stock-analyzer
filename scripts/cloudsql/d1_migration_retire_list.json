@@ -1,0 +1,162 @@
+{
+  "schema_version": "stockvision-d1-migration-retire-list-v1",
+  "card_ref": "AngusRepo/stockvision-board#74",
+  "spec_ref": "output/pg-migrations-cd-74-20261227/SPEC.md",
+  "status": "inventory_only_no_deletions",
+  "snapshot_date": "2026-12-27",
+  "retirement_policy": {
+    "coexistence_guard": "scripts/d1/retired_domains.json MUST stay [] until each domain completes 2026-01-09 PG cutover, closes its 30-minute/post-cutover rollback window, and receives explicit Wei go.",
+    "per_domain_step": "Add domain name to scripts/d1/retired_domains.json via Wei-approved PR; this automatically skips D1 checks in scripts/d1/migrations.py, drops D1<->PG pairing for that domain in pg_migrate.py check-ci, switches deploy_worker_with_provenance.mjs preflight to PG, and unlocks manual pg-destructive migrations for that domain.",
+    "final_cleanup_step": "Only after ALL 7 domains are listed in scripts/d1/retired_domains.json and zero D1 fallback reads/writes remain, open a dedicated Wei-approved cleanup PR to remove the D1 migration files, scripts/d1/, and workflow D1 gate step."
+  },
+  "items": [
+    {
+      "id": "d1-migrations-core",
+      "category": "domain_d1_migrations",
+      "domain": "core",
+      "paths": ["worker/domain-migrations/core"],
+      "snapshot_sql_count": 10,
+      "status": "active_coexistence",
+      "retire_trigger": "core cut over to db:routing:v1:core=pg_native + post-rollback window closed + 0 D1 fallback queries + core added to scripts/d1/retired_domains.json",
+      "wei_approval_gate": "Wei go to add 'core' to scripts/d1/retired_domains.json, followed by separate Wei-approved cleanup PR for file removal",
+      "pg_replacement": "scripts/cloudsql/pg_migrations/core + scripts/cloudsql/pg_migrate.py"
+    },
+    {
+      "id": "d1-migrations-market",
+      "category": "domain_d1_migrations",
+      "domain": "market",
+      "paths": ["worker/domain-migrations/market"],
+      "snapshot_sql_count": 20,
+      "status": "active_coexistence",
+      "retire_trigger": "market cut over to db:routing:v1:market=pg_native + post-rollback window closed + 0 D1 fallback queries + market added to scripts/d1/retired_domains.json",
+      "wei_approval_gate": "Wei go to add 'market' to scripts/d1/retired_domains.json, followed by separate Wei-approved cleanup PR for file removal",
+      "pg_replacement": "scripts/cloudsql/pg_migrations/market + scripts/cloudsql/pg_migrate.py"
+    },
+    {
+      "id": "d1-migrations-research",
+      "category": "domain_d1_migrations",
+      "domain": "research",
+      "paths": ["worker/domain-migrations/research"],
+      "snapshot_sql_count": 7,
+      "status": "active_coexistence",
+      "retire_trigger": "research cut over to db:routing:v1:research=pg_native + post-rollback window closed + 0 D1 fallback queries + research added to scripts/d1/retired_domains.json",
+      "wei_approval_gate": "Wei go to add 'research' to scripts/d1/retired_domains.json, followed by separate Wei-approved cleanup PR for file removal",
+      "pg_replacement": "scripts/cloudsql/pg_migrations/research + scripts/cloudsql/pg_migrate.py"
+    },
+    {
+      "id": "d1-migrations-execution",
+      "category": "domain_d1_migrations",
+      "domain": "execution",
+      "paths": ["worker/domain-migrations/execution"],
+      "snapshot_sql_count": 5,
+      "status": "active_coexistence",
+      "retire_trigger": "execution cut over to db:routing:v1:execution=pg_native + post-rollback window closed + 0 D1 fallback queries + execution added to scripts/d1/retired_domains.json",
+      "wei_approval_gate": "Wei go to add 'execution' to scripts/d1/retired_domains.json, followed by separate Wei-approved cleanup PR for file removal",
+      "pg_replacement": "scripts/cloudsql/pg_migrations/execution + scripts/cloudsql/pg_migrate.py"
+    },
+    {
+      "id": "d1-migrations-ops",
+      "category": "domain_d1_migrations",
+      "domain": "ops",
+      "paths": ["worker/domain-migrations/ops"],
+      "snapshot_sql_count": 37,
+      "status": "active_coexistence",
+      "retire_trigger": "ops cut over to db:routing:v1:ops=pg_native + post-rollback window closed + 0 D1 fallback queries + ops added to scripts/d1/retired_domains.json",
+      "wei_approval_gate": "Wei go to add 'ops' to scripts/d1/retired_domains.json, followed by separate Wei-approved cleanup PR for file removal",
+      "pg_replacement": "scripts/cloudsql/pg_migrations/ops + scripts/cloudsql/pg_migrate.py"
+    },
+    {
+      "id": "d1-migrations-paper",
+      "category": "domain_d1_migrations",
+      "domain": "paper",
+      "paths": ["worker/domain-migrations/paper"],
+      "snapshot_sql_count": 18,
+      "status": "active_coexistence",
+      "retire_trigger": "paper cut over to db:routing:v1:paper=pg_native + post-rollback window closed + 0 D1 fallback queries + paper added to scripts/d1/retired_domains.json",
+      "wei_approval_gate": "Wei go to add 'paper' to scripts/d1/retired_domains.json, followed by separate Wei-approved cleanup PR for file removal",
+      "pg_replacement": "scripts/cloudsql/pg_migrations/paper + scripts/cloudsql/pg_migrate.py"
+    },
+    {
+      "id": "d1-migrations-learning",
+      "category": "domain_d1_migrations",
+      "domain": "learning",
+      "paths": ["worker/domain-migrations/learning"],
+      "snapshot_sql_count": 85,
+      "status": "active_coexistence",
+      "retire_trigger": "learning cut over to db:routing:v1:learning=pg_native + post-rollback window closed + 0 D1 fallback queries + learning added to scripts/d1/retired_domains.json",
+      "wei_approval_gate": "Wei go to add 'learning' to scripts/d1/retired_domains.json, followed by separate Wei-approved cleanup PR for file removal",
+      "pg_replacement": "scripts/cloudsql/pg_migrations/learning + scripts/cloudsql/pg_migrate.py"
+    },
+    {
+      "id": "d1-migrations-legacy",
+      "category": "legacy_d1_migrations",
+      "domain": "legacy",
+      "paths": ["worker/migrations"],
+      "snapshot_sql_count": 66,
+      "status": "active_coexistence",
+      "retire_trigger": "All 7 domain databases retired from D1 and legacy stockvision-db decommissioned",
+      "wei_approval_gate": "Explicit Wei go after all 7 domains retired and legacy D1 archive verified",
+      "pg_replacement": "Cloud SQL formal schema baseline + scripts/cloudsql/pg_migrations/"
+    },
+    {
+      "id": "d1-migration-runner-tooling",
+      "category": "d1_migration_tooling",
+      "domain": "all",
+      "paths": [
+        "scripts/d1/migrations.py",
+        "scripts/d1/overrides.json",
+        "scripts/d1/retired_domains.json"
+      ],
+      "status": "active_coexistence",
+      "retire_trigger": "All 7 domains listed in scripts/d1/retired_domains.json + legacy D1 decommissioned + post-rollback window closed",
+      "wei_approval_gate": "Explicit Wei go on final D1 retirement cleanup PR",
+      "pg_replacement": "scripts/cloudsql/pg_migrate.py + .github/workflows/pg-migrate.yml"
+    },
+    {
+      "id": "cd-cloudflare-require-d1-step",
+      "category": "cd_workflow_gate",
+      "domain": "all",
+      "paths": [".github/workflows/deploy-cloudflare.yml"],
+      "symbol_or_step": "Require applied D1 migrations",
+      "status": "active_coexistence",
+      "retire_trigger": "All 7 domains listed in scripts/d1/retired_domains.json + CD_PG_MIGRATE_ENABLED='true' verified live on main",
+      "wei_approval_gate": "Explicit Wei go (keep monitoringCicd.test.ts and test_deploy_units.py synchronized in same PR)",
+      "pg_replacement": ".github/workflows/pg-migrate.yml (invoked before cloudflare and controller deploy jobs)"
+    },
+    {
+      "id": "preflight-worker-d1-probes",
+      "category": "deploy_preflight_probe",
+      "domain": "all",
+      "paths": [
+        "scripts/deploy_worker_with_provenance.mjs",
+        "scripts/worker_deploy_preflight.mjs"
+      ],
+      "symbol_or_step": "runD1Read probes for ops/core/market/paper/learning (3 probes)",
+      "status": "active_coexistence",
+      "retire_trigger": "Each domain automatically switches to PG preflight once listed in scripts/d1/retired_domains.json or db:routing:v1:<domain>=pg_native; remove D1 probe branches only after all 5 probed domains are retired from D1",
+      "wei_approval_gate": "Per-domain Wei go via retired_domains.json; final D1 branch removal via Wei-approved cleanup PR",
+      "pg_replacement": "verifyPgDomainPreflight in scripts/deploy_worker_with_provenance.mjs (PR #985 SA #2 PG SQL + pg_index.indisvalid + pg_trigger)"
+    },
+    {
+      "id": "preflight-monitoring-worker-d1-probe",
+      "category": "deploy_preflight_probe",
+      "domain": "ops",
+      "paths": ["scripts/deploy_monitoring_worker_with_provenance.mjs"],
+      "symbol_or_step": "runD1Read ops_chain_stage_state_v1 / ops_chain_stage_transitions_v1 probe",
+      "status": "active_coexistence",
+      "retire_trigger": "ops domain cut over to PG-native and monitoring Worker migrated off D1 ops binding",
+      "wei_approval_gate": "Explicit Wei go alongside monitoring Worker PG cutover PR",
+      "pg_replacement": "PG ops.ops_chain_stage_state_v1 / ops.ops_chain_stage_transitions_v1 preflight check"
+    },
+    {
+      "id": "pg-migrations-d1-exempt-list",
+      "category": "coexistence_pairing_artifact",
+      "domain": "all",
+      "paths": ["scripts/cloudsql/pg_migrations/exempt.json"],
+      "status": "active_coexistence",
+      "retire_trigger": "All 7 domains listed in scripts/d1/retired_domains.json (D1<->PG pairing no longer active for any domain)",
+      "wei_approval_gate": "Explicit Wei go on final D1 retirement cleanup PR",
+      "pg_replacement": "Pure PG migration sequence in scripts/cloudsql/pg_migrations/"
+    }
+  ]
+}

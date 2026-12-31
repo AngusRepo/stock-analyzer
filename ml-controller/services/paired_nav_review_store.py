@@ -239,3 +239,145 @@ def record_nav_family_reviews(*, business_date: str, query: Query, writer: Write
         'waiting_families': waiting, 'failures': failures,
         'reserved_alpha_by_family': {key: float(value) for key, value in sorted(usage.items())},
         'reservation_includes_incomplete_headers': True, 'promotion_allowed': False}
+
+
+# ── Card #954 (P1 learning Batch 4): PG-native SQL & schema validator (additive; D1 unchanged) ──
+# Runtime PRAGMA / sqlite_master validation in `validate_review_store` maps to PG16 catalog
+# queries (`information_schema.columns`, `pg_catalog.pg_index`, `pg_catalog.pg_trigger` +
+# `pg_proc.prosrc`) via `validate_review_store_pg`. Zero runtime DDL on PG16.
+
+PAIRED_NAV_REVIEW_PG_COLUMNS_SQL = """
+SELECT column_name AS name
+  FROM information_schema.columns
+ WHERE table_schema = 'learning'
+   AND table_name = $1
+ ORDER BY ordinal_position ASC
+""".strip()
+
+PAIRED_NAV_REVIEW_PG_UNIQUE_INDEXES_SQL = """
+SELECT c.relname AS index_name,
+       a.attname AS column_name,
+       k.ord AS column_pos
+  FROM pg_catalog.pg_index i
+  JOIN pg_catalog.pg_class t ON t.oid = i.indrelid
+  JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace
+  JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid
+  JOIN LATERAL unnest(i.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord)
+    ON k.ord <= i.indnkeyatts
+  JOIN pg_catalog.pg_attribute a
+    ON a.attrelid = t.oid
+   AND a.attnum = k.attnum
+ WHERE n.nspname = 'learning'
+   AND t.relname = $1
+   AND i.indisunique
+   AND i.indpred IS NULL
+ ORDER BY c.relname ASC, k.ord ASC
+""".strip()
+
+PAIRED_NAV_REVIEW_PG_TRIGGERS_SQL = """
+SELECT tg.tgname AS name,
+       pg_catalog.pg_get_triggerdef(tg.oid) AS sql,
+       p.prosrc AS func_src
+  FROM pg_catalog.pg_trigger tg
+  JOIN pg_catalog.pg_class t ON t.oid = tg.tgrelid
+  JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace
+  JOIN pg_catalog.pg_proc p ON p.oid = tg.tgfoid
+ WHERE n.nspname = 'learning'
+   AND t.relname = $1
+   AND NOT tg.tgisinternal
+   AND tg.tgenabled IN ('O', 'A')
+ ORDER BY tg.tgname ASC
+""".strip()
+
+
+def validate_review_store_pg(pg_query) -> None:
+    """Verify `learning.paired_nav_review_records_v1` & `paired_nav_review_parts_v1` columns,
+    unique constraints/indexes, and immutability triggers on PG16 without executing PRAGMA or DDL.
+    """
+    expected = {
+        RECORDS: {
+            'record_id', 'record_kind', 'protocol_id', 'family_id',
+            'review_id', 'as_of_date', 'payload_checksum', 'part_count', 'created_at',
+        },
+        PARTS: {'record_id', 'part_no', 'payload_text'},
+    }
+    for table, columns in expected.items():
+        actual_cols = {r['name'] for r in pg_query(PAIRED_NAV_REVIEW_PG_COLUMNS_SQL, [table])}
+        if not columns <= actual_cols:
+            raise RuntimeError('nav_review_migration_0044_missing_or_incompatible')
+        by_index: dict[str, list[str]] = {}
+        for row in pg_query(PAIRED_NAV_REVIEW_PG_UNIQUE_INDEXES_SQL, [table]):
+            idx_name = str(row['index_name'])
+            if not re.fullmatch(r'[A-Za-z0-9_]+', idx_name):
+                raise RuntimeError('nav_review_index_invalid')
+            by_index.setdefault(idx_name, []).append(str(row['column_name']))
+        keys = {tuple(cols) for cols in by_index.values()}
+        required = (
+            {('record_id',), ('protocol_id', 'family_id', 'review_id', 'record_kind')}
+            if table == RECORDS
+            else {('record_id', 'part_no')}
+        )
+        if not required <= keys:
+            raise RuntimeError('nav_review_uniqueness_missing')
+        stem, reason = (
+            ('nav_review_record', 'nav_review_record_immutable')
+            if table == RECORDS
+            else ('nav_review_part', 'nav_review_part_immutable')
+        )
+        triggers = {
+            r['name']: (str(r.get('sql') or ''), str(r.get('func_src') or ''))
+            for r in pg_query(PAIRED_NAV_REVIEW_PG_TRIGGERS_SQL, [table])
+        }
+        for suffix, operation in (('update', 'UPDATE'), ('delete', 'DELETE'), ('replace', 'INSERT')):
+            trig_def, func_src = triggers.get(f'{stem}_no_{suffix}_v1', ('', ''))
+            if (
+                not re.search(r'BEFORE\s+' + operation + r'\s+ON\s+(?:learning\.)?' + table, trig_def, re.I)
+                or not re.search(r"MESSAGE\s*=\s*'" + reason + r"'", func_src, re.I)
+                or (suffix == 'replace' and not re.search(r'RETURN\s+NULL\s*;', func_src, re.I))
+            ):
+                raise RuntimeError('nav_review_immutable_guard_missing')
+
+
+PAIRED_NAV_REVIEW_HEADER_PG_SQL = """
+SELECT record_id, record_kind, protocol_id, family_id, review_id,
+       as_of_date, payload_checksum, part_count, created_at
+  FROM learning.paired_nav_review_records_v1
+ WHERE record_id = $1
+""".strip()
+
+PAIRED_NAV_REVIEW_PARTS_PG_SQL = """
+SELECT part_no, payload_text
+  FROM learning.paired_nav_review_parts_v1
+ WHERE record_id = $1
+ ORDER BY part_no ASC
+""".strip()
+
+PAIRED_NAV_REVIEW_INSERT_RECORD_PG_SQL = """
+INSERT INTO learning.paired_nav_review_records_v1 (
+  record_id, record_kind, protocol_id, family_id, review_id,
+  as_of_date, payload_checksum, part_count, created_at
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+ON CONFLICT DO NOTHING
+""".strip()
+
+PAIRED_NAV_REVIEW_INSERT_PART_PG_SQL = """
+INSERT INTO learning.paired_nav_review_parts_v1 (
+  record_id, part_no, payload_text
+) VALUES ($1, $2, $3)
+ON CONFLICT DO NOTHING
+""".strip()
+
+PAIRED_NAV_REVIEW_EXISTING_RESERVATIONS_PG_SQL = """
+SELECT family_id, record_id
+  FROM learning.paired_nav_review_records_v1
+ WHERE protocol_id = $1
+   AND review_id = $2
+   AND record_kind = $3
+""".strip()
+
+PAIRED_NAV_REVIEW_USAGE_PG_SQL = """
+SELECT family_id, review_id
+  FROM learning.paired_nav_review_records_v1
+ WHERE protocol_id = $1
+   AND record_kind = $2
+""".strip()

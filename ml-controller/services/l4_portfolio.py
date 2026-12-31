@@ -332,12 +332,20 @@ def allocate(*, symbols, expected_gross, covariance, current_weights,
             perspective_cuts([(i, float(point[i])) for point in points for i in np.flatnonzero(point > WEIGHT_SUPPORT)])
 
     def solve(presolve):
-        return milp(model['objective'] * 10000., integrality=model['integrality'], bounds=model['bounds'],
-                    constraints=LinearConstraint(model['matrix'], model['lhs'], model['rhs']),
-                    options={'time_limit': max(.01, deadline-time.monotonic()), 'mip_rel_gap': 1e-10,
-                             'presolve': presolve,
-                             # HiGHS defaults to 1e-6, looser than our 1e-8 certificate.
-                             'mip_feasibility_tolerance': max(1e-10, tolerance*.1)})
+        from services.l4_opb_replay_timing import current_day_timing
+        timing = current_day_timing()
+        t_milp = time.perf_counter() if timing is not None else 0.0
+        try:
+            return milp(model['objective'] * 10000., integrality=model['integrality'], bounds=model['bounds'],
+                        constraints=LinearConstraint(model['matrix'], model['lhs'], model['rhs']),
+                        options={'time_limit': max(.01, deadline-time.monotonic()), 'mip_rel_gap': 1e-10,
+                                 'presolve': presolve,
+                                 # HiGHS defaults to 1e-6, looser than our 1e-8 certificate.
+                                 'mip_feasibility_tolerance': max(1e-10, tolerance*.1)})
+        finally:
+            if timing is not None:
+                timing.highs_milp_s += time.perf_counter() - t_milp
+                timing.milp_calls += 1
 
     def dual_bound(result):
         bound = getattr(result, 'mip_dual_bound', None)

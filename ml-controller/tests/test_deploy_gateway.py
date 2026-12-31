@@ -584,7 +584,7 @@ def test_gateway_health_reports_the_baked_commit():
 def workflow():
     text = (ROOT / '.github/workflows' / dg.WORKFLOW).read_text(encoding='utf-8')
     jobs = yaml.safe_load(text)['jobs']
-    return text, jobs, {job: {step.get('name') or step.get('id') or step['uses']: step for step in body['steps']}
+    return text, jobs, {job: {step.get('name') or step.get('id') or step['uses']: step for step in body.get('steps', [])}
                         for job, body in jobs.items()}
 
 
@@ -640,7 +640,7 @@ def test_gateway_steps_decide_gate_build_deploy_and_verify_in_order():
     # Exactly one file: google-github-actions/auth writes gha-creds-*.json into the workspace.
     assert upload['with'] == {'name': dg.CONFIRMED_ARTIFACT, 'path': '${{ runner.temp }}/gateway-confirmed/sha.txt',
                               'retention-days': 90, 'if-no-files-found': 'error'}
-    uploads = [job for job, body in jobs.items() for step in body['steps'] if 'upload-artifact' in str(step.get('uses', ''))]
+    uploads = [job for job, body in jobs.items() for step in body.get('steps', []) if 'upload-artifact' in str(step.get('uses', ''))]
     assert uploads == [dg.SYNC_JOB, 'shioaji'], 'only gateway and shioaji upload confirmed-point markers'
     # A missing marker costs one approval later; it must neither fail the run nor roll back a verified deploy.
     assert verify['id'] == 'verify' and 'continue-on-error' not in verify

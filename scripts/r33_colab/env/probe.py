@@ -17,6 +17,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -293,6 +294,13 @@ def compare_freeze_against_lock(
     }
 
 
+GPU_NAME_PATTERNS: Mapping[str, re.Pattern[str]] = {
+    "L4": re.compile(r"^NVIDIA L4$"),
+    # Standard Colab A100 shape reports e.g. "NVIDIA A100-SXM4-40GB".
+    "A100": re.compile(r"^NVIDIA A100(?:-[A-Z0-9]+)*$"),
+}
+
+
 def run_probe_and_validate(
     *,
     lock_path: Path,
@@ -303,8 +311,11 @@ def run_probe_and_validate(
     require_gpu: bool = True,
     require_env_vars: bool = False,
     session_name: str | None = None,
+    gpu_type: str | None = None,
 ) -> ProbeResult:
     """Collect (or accept) env probe and validate line-by-line against `modal_lock.txt`."""
+    if gpu_type is not None and gpu_type not in GPU_NAME_PATTERNS:
+        raise LockError(f"probe_gpu_type_invalid:{gpu_type!r}")
     lpath = Path(lock_path)
     lock_packages = parse_lock_file(lpath)
     lock_sha = verify_lock_sha256(lpath, lock_sha256_path)
@@ -436,7 +447,11 @@ def run_probe_and_validate(
     gpu_info = probe.get("gpu") or {}
     if require_gpu:
         gpu_name = str(gpu_info.get("name") or "").strip()
-        if gpu_name != expected_gpu_name:
+        if gpu_type is not None:
+            # Explicit request (Card #996) wins over the L4-era `required_gpu_name` receipt field.
+            if GPU_NAME_PATTERNS[gpu_type].match(gpu_name) is None:
+                errors.append(f"gpu_name_mismatch:actual={gpu_name!r}:expected_gpu_type={gpu_type!r}")
+        elif gpu_name != expected_gpu_name:
             errors.append(f"gpu_name_mismatch:actual={gpu_name!r}:expected={expected_gpu_name!r}")
         if not torch_info.get("cuda_available"):
             errors.append("torch_cuda_not_available")
@@ -578,6 +593,12 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--output", type=Path, default=None, help="Optional output JSON report path")
     parser.add_argument("--session-name", type=str, default=None, help="Colab session identifier")
     parser.add_argument(
+        "--gpu-type",
+        choices=sorted(GPU_NAME_PATTERNS),
+        default=None,
+        help="GPU this run requested (default: the lock's required GPU, NVIDIA L4)",
+    )
+    parser.add_argument(
         "--no-require-gpu",
         action="store_true",
         help="Disable GPU == NVIDIA L4 requirement (local CPU tests only)",
@@ -601,6 +622,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             require_gpu=not args.no_require_gpu,
             require_env_vars=args.require_env_vars,
             session_name=args.session_name,
+            gpu_type=args.gpu_type,
         )
     except LockError as exc:
         print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)

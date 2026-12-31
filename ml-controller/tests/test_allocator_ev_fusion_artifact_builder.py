@@ -790,6 +790,21 @@ def test_allocator_ev_fusion_feature_vector_accepts_backfill_only_l4_under_canon
         }),
         "forecast_data": _ensemble_forecast(),
         "actual_return_pct": 0.01,
+        "alpha_context": json.dumps({
+            "market_regime_context": {
+                "schema_version": "fusion-market-context-pit-v1",
+                "signal_date": "2026-07-07",
+                "source_date": "2026-07-07",
+                "source": "test_point_in_time_market_context",
+                "market_segment": "LISTED",
+                "market_return_5d": 0.01,
+                "market_bias_20d": 0.02,
+                "risk_score": 45.0,
+                "advance_ratio": 0.55,
+                "bull_alignment_pct": 0.52,
+                "regime_surface": {"bull": 0.7, "sideways": 0.3},
+            },
+        }),
         "alpha_allocation": json.dumps({
             "l4_alpha_ev": l4_payload,
             "s12_trade_ev": _s12_payload(0.01),
@@ -1300,6 +1315,21 @@ def test_allocator_ev_fusion_artifact_builder_keeps_explicit_s12_invalid_payload
                 "forecast_data": _ensemble_forecast(),
                 "actual_return_pct": 0.25,
                 "l4_executable_return_pct": l4 + (0.004 if has_s12 else -0.003),
+                "alpha_context": json.dumps({
+                    "market_regime_context": {
+                        "schema_version": "fusion-market-context-pit-v1",
+                        "signal_date": day,
+                        "source_date": day,
+                        "source": "test_point_in_time_market_context",
+                        "market_segment": "LISTED",
+                        "market_return_5d": 0.01,
+                        "market_bias_20d": 0.02,
+                        "risk_score": 40.0,
+                        "advance_ratio": 0.55,
+                        "bull_alignment_pct": 0.50,
+                        "regime_surface": {"bull": 0.7, "sideways": 0.3},
+                    },
+                }),
                 "alpha_allocation": json.dumps({
                     "l4_alpha_ev": _l4_payload(l4),
                     "s12_trade_ev": s12_payload,
@@ -1339,6 +1369,21 @@ def test_allocator_ev_fusion_keeps_raw_selection_sample_when_l4_and_s12_are_miss
             },
         }),
         "forecast_data": _ensemble_forecast(0.65, 0.72),
+        "alpha_context": json.dumps({
+            "market_regime_context": {
+                "schema_version": "fusion-market-context-pit-v1",
+                "signal_date": "2026-07-02",
+                "source_date": "2026-07-02",
+                "source": "test_point_in_time_market_context",
+                "market_segment": "LISTED",
+                "market_return_5d": 0.01,
+                "market_bias_20d": 0.02,
+                "risk_score": 40.0,
+                "advance_ratio": 0.55,
+                "bull_alignment_pct": 0.50,
+                "regime_surface": {"bull": 0.7, "sideways": 0.3},
+            },
+        }),
         "alpha_allocation": json.dumps({}),
     }
 
@@ -1410,6 +1455,21 @@ def test_execution_replay_label_is_kept_when_prior_s12_ev_was_unavailable():
             },
         }),
         "forecast_data": _ensemble_forecast(0.65, 0.72),
+        "alpha_context": json.dumps({
+            "market_regime_context": {
+                "schema_version": "fusion-market-context-pit-v1",
+                "signal_date": "2026-07-02",
+                "source_date": "2026-07-02",
+                "source": "test_point_in_time_market_context",
+                "market_segment": "LISTED",
+                "market_return_5d": 0.01,
+                "market_bias_20d": 0.02,
+                "risk_score": 40.0,
+                "advance_ratio": 0.55,
+                "bull_alignment_pct": 0.50,
+                "regime_surface": {"bull": 0.7, "sideways": 0.3},
+            },
+        }),
         "alpha_allocation": json.dumps({}),
     }
 
@@ -1587,3 +1647,89 @@ def test_allocator_snapshot_production_writer_is_learning_domain_owned():
     assert "writer = learning_writer" in source
     assert "staged_rows = learning_query(" in source
     assert "published_run = learning_query(" in source
+
+
+def test_training_feature_vector_drops_missing_market_context_tracks_dates_and_keeps_zero_risk(capsys):
+    from services.fusion_market_context import (
+        context_for_market_segment,
+        load_pit_market_contexts,
+        merge_market_context,
+        normalize_market_context,
+    )
+
+    # 1. Missing any of the 4 continuous market features excludes the row and records missing dates.
+    missing_rows = []
+    for field, day in (
+        ("risk_score", "2026-04-24"),
+        ("market_return_5d", "2026-05-13"),
+        ("market_bias_20d", "2026-06-17"),
+        ("advance_ratio", "2026-04-27"),
+    ):
+        row = _row(day, 1)
+        alpha = json.loads(row["alpha_context"])
+        alpha["market_regime_context"][field] = None
+        row["alpha_context"] = json.dumps(alpha)
+        assert _feature_vector(row) is None
+        missing_rows.append(row)
+
+    # 2. Genuine risk_score == 0.0 is kept and never dropped.
+    zero_risk_row = _row("2026-07-02", 2)
+    alpha_zero = json.loads(zero_risk_row["alpha_context"])
+    alpha_zero["market_regime_context"]["risk_score"] = 0.0
+    zero_risk_row["alpha_context"] = json.dumps(alpha_zero)
+    zero_vec = _feature_vector(zero_risk_row)
+    assert zero_vec is not None
+    assert zero_vec["market_risk_score_norm"] == 0.0
+
+    samples, audit = _samples([*missing_rows, zero_risk_row], min_cross_section_samples_per_date=1)
+    assert len(samples) == 1
+    assert audit["market_context_missing_rows"] == 4
+    assert audit["market_context_missing_dates"] == ["2026-04-24", "2026-04-27", "2026-05-13", "2026-06-17"]
+    assert audit["invalid_reason_counts"]["market_context_missing"] == 4
+
+    # 3. Fixed 2026-12-14..2026-12-24 D1 data produces 0 dropped rows.
+    fixture = json.loads(
+        (Path(__file__).resolve().parent / "fixtures" / "fusion_market_context_20261214_20261224.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    def market_q(sql: str, params: list):
+        start, end = str(params[0])[:10], str(params[1])[:10]
+        if "canonical_market_index_daily" in sql:
+            return [r for r in fixture["canonical_market_index_daily"] if start <= r["date"] <= end]
+        if "FROM market_breadth" in sql:
+            return [r for r in fixture["market_breadth"] if start <= r["date"] <= end]
+        raise AssertionError(sql)
+    def core_q(sql: str, params: list):
+        start, end = str(params[0])[:10], str(params[1])[:10]
+        return [r for r in fixture["market_risk"] if start <= r["date"] <= end]
+
+    contexts = load_pit_market_contexts(market_q, fixture["signal_dates"], core_query_fn=core_q)
+    dec_rows = []
+    for day in fixture["signal_dates"]:
+        for idx in range(2):
+            seg = "OTC" if idx == 1 else "LISTED"
+            row = _row(day, idx)
+            alpha = json.loads(row["alpha_context"])
+            recorded = normalize_market_context(
+                {"source_date": day, "source": "recorded", "market_segment": seg, "regime_surface": {"bull": 0.5, "sideways": 0.5}},
+                signal_date=day,
+            )
+            alpha["market_regime_context"] = merge_market_context(
+                recorded,
+                context_for_market_segment(contexts, signal_date=day, market_segment=seg),
+                signal_date=day,
+            )
+            row["alpha_context"] = json.dumps(alpha)
+            dec_rows.append(row)
+
+    dec_samples, dec_audit = _samples(dec_rows, min_cross_section_samples_per_date=1)
+    print(
+        f"card876_d1_1214_1224_market_context_missing_rows={dec_audit['market_context_missing_rows']} "
+        f"dates={dec_audit['market_context_missing_dates']} sample_count={len(dec_samples)}"
+    )
+    captured = capsys.readouterr()
+    assert "card876_d1_1214_1224_market_context_missing_rows=0" in captured.out
+    assert dec_audit["market_context_missing_rows"] == 0
+    assert dec_audit["market_context_missing_dates"] == []
+    assert len(dec_samples) == len(dec_rows)

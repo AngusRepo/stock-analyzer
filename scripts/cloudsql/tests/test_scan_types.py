@@ -101,15 +101,22 @@ class TestScanTypesAndCatchup(unittest.TestCase):
         self.assertEqual(overrides["status"], "pending_sa_signoff")
         self.assertEqual(len(overrides["overrides"]), 1)
 
-    def test_catchup_class_all_7_domains_360_tables(self) -> None:
+    def test_catchup_class_all_7_domains_358_tables(self) -> None:
         if not LOGICAL_REPO_DIR.is_dir():
             self.skipTest("Local scratch logical_repo not present")
         cu = st.classify_catchup_domains(LOGICAL_REPO_DIR)
         self.assertEqual(len(cu["domains"]), 7)
-        self.assertEqual(cu["total_classified_tables"], 360)
-        self.assertEqual(cu["excluded_tables"], [{"domain": "core", "table": "stock_analysis_reports"}])
+        self.assertEqual(cu["total_classified_tables"], 358)
+        self.assertEqual(
+            cu["excluded_tables"],
+            [
+                {"domain": "core", "table": "stock_analysis_reports"},
+                {"domain": "paper", "table": "debate_memory"},
+                {"domain": "research", "table": "debate_ab_log"},
+            ],
+        )
         totals = cu["class_totals"]
-        self.assertEqual(totals["append_only"] + totals["updated_at"] + totals["full"], 360)
+        self.assertEqual(totals["append_only"] + totals["updated_at"] + totals["full"], 358)
         self.assertEqual(cu["f8_retention_delete_replay_tables"], totals["updated_at"])
         self.assertGreater(totals["append_only"], 0)
         self.assertGreater(totals["updated_at"], 0)

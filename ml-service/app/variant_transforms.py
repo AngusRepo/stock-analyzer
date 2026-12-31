@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from datetime import date
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -140,11 +141,24 @@ def _resolve_feature_names(data: dict, ctx: dict | None = None) -> list[str]:
     raise ValueError(f"variant_transform_feature_names_required_for_width:{ncols}")
 
 
+def _is_valid_iso_date(value: Any) -> bool:
+    text = str(value or "").strip()
+    if len(text) != 10:
+        return False
+    try:
+        date.fromisoformat(text)
+        return True
+    except ValueError:
+        return False
+
+
 def _take_aligned(data: dict, keep: np.ndarray) -> dict:
     from .research_data_arms import ROW_KEYS
     out = {key: data[key][keep] for key in ROW_KEYS}
     if "feature_names" in data:
         out["feature_names"] = list(data["feature_names"])
+    if "score_only" in data:
+        out["score_only"] = np.asarray(data["score_only"], dtype=bool)[keep]
     return out
 
 
@@ -158,6 +172,7 @@ def daily_rank_gauss(
     *,
     passthrough: set[str] | frozenset[str] | tuple[str, ...] | list[str] | None = None,
     min_universe_size: int | None = None,
+    score_only: np.ndarray | None = None,
 ) -> tuple[np.ndarray, dict[str, Any]]:
     """Within-day cross-sectional Rank-Gauss transform with SPEC §3.2 passthrough rules.
 
@@ -169,6 +184,10 @@ def daily_rank_gauss(
         and `receipt["constant_day_cells"]` is incremented.
       * Otherwise: `u = (rank_avg - 0.5) / cnt`, `ndtri(clip(u, 1e-4, 1 - 1e-4))` cast to float32
         (bit-exact with `wave1_mac_fast.py:98-123` on non-market, non-constant columns).
+    - When `score_only` is provided (Card #981): trainable rows (`~score_only`) on mixed days are
+      ranked strictly over `~score_only` so adding `score_only` rows NEVER alters any trainable
+      feature value; `score_only` rows on mixed or pure score-only days are ranked over the full
+      day cross-section (matching serving).
     - Strictly invariant to input row permutation.
     - When `min_universe_size` is set (serving guard), any day with fewer rows raises
       `ValueError("variant_rg_universe_incomplete")`.
@@ -183,6 +202,13 @@ def daily_rank_gauss(
     date_keys = np.asarray([str(d)[:10] for d in np.asarray(dates).reshape(-1)])
     if len(date_keys) != n:
         raise ValueError(f"variant_rg_dates_length_mismatch:{len(date_keys)}!={n}")
+    score_only_arr: np.ndarray | None = None
+    if score_only is not None:
+        score_only_arr = np.asarray(score_only, dtype=bool).reshape(-1)
+        if len(score_only_arr) != n:
+            raise ValueError(f"variant_rg_score_only_length_mismatch:{len(score_only_arr)}!={n}")
+        if not score_only_arr.any():
+            score_only_arr = None
 
     pt_set = default_rg_passthrough() if passthrough is None else frozenset(str(c) for c in passthrough)
     pt_mask = np.asarray([name in pt_set for name in names], dtype=bool)
@@ -217,31 +243,59 @@ def daily_rank_gauss(
     transformed_cells = 0
     non_pt_cols = np.flatnonzero(~pt_mask)
 
-    for s, e in zip(starts, ends):
-        idx = order[s:e]
-        m = len(idx)
-        if min_universe_size is not None and m < int(min_universe_size):
-            raise ValueError(f"variant_rg_universe_incomplete:{sorted_dates[s]}:{m}<{min_universe_size}")
-        if m < RG_MIN_DAY_FINITE:
-            low_count_cells += int(len(non_pt_cols))
-            continue
-        block = X_arr[idx]
+    def _apply_day_group(group_idx: np.ndarray, write_mask: np.ndarray | None = None, count_stats: bool = True) -> None:
+        nonlocal constant_day_cells, low_count_cells, transformed_cells
+        gm = len(group_idx)
+        if gm < RG_MIN_DAY_FINITE:
+            if count_stats:
+                low_count_cells += int(len(non_pt_cols))
+            return
+        block = X_arr[group_idx]
         for j in non_pt_cols:
             col = block[:, j]
             fin = np.isfinite(col)
             cnt = int(fin.sum())
             if cnt < RG_MIN_DAY_FINITE:
-                low_count_cells += 1
+                if count_stats:
+                    low_count_cells += 1
                 continue
             vals = col[fin]
             if float(vals.min()) == float(vals.max()):
-                X_out[idx[fin], j] = vals
-                constant_day_cells += 1
+                if write_mask is None:
+                    X_out[group_idx[fin], j] = vals
+                else:
+                    sel = fin & write_mask
+                    X_out[group_idx[sel], j] = col[sel]
+                if count_stats:
+                    constant_day_cells += 1
                 continue
             rk = _rank_average(vals)
             u = (rk - 0.5) / cnt
-            X_out[idx[fin], j] = _ndtri(np.clip(u, RG_CLIP_LO, RG_CLIP_HI)).astype(np.float32)
-            transformed_cells += 1
+            rg_vals = _ndtri(np.clip(u, RG_CLIP_LO, RG_CLIP_HI)).astype(np.float32)
+            if write_mask is None:
+                X_out[group_idx[fin], j] = rg_vals
+            else:
+                sel = write_mask[fin]
+                X_out[group_idx[fin][sel], j] = rg_vals[sel]
+            if count_stats:
+                transformed_cells += 1
+
+    for s, e in zip(starts, ends):
+        idx = order[s:e]
+        m = len(idx)
+        if min_universe_size is not None and m < int(min_universe_size):
+            raise ValueError(f"variant_rg_universe_incomplete:{sorted_dates[s]}:{m}<{min_universe_size}")
+        if score_only_arr is None:
+            _apply_day_group(idx, write_mask=None, count_stats=True)
+            continue
+        so_day = score_only_arr[idx]
+        if not so_day.any() or so_day.all():
+            _apply_day_group(idx, write_mask=None, count_stats=True)
+        else:
+            # Mixed day: compute trainable rows over strictly trainable scope (bit-exact invariance),
+            # and compute score_only rows over full day cross-section without touching trainable rows.
+            _apply_day_group(idx[~so_day], write_mask=None, count_stats=True)
+            _apply_day_group(idx, write_mask=so_day, count_stats=False)
 
     receipt = {
         "schema_version": SCHEMA,
@@ -270,8 +324,11 @@ def daily_rank_gauss_transform(data: dict, *, ctx: dict | None = None) -> tuple[
         feature_names,
         passthrough=ctx.get("passthrough"),
         min_universe_size=ctx.get("min_universe_size"),
+        score_only=data.get("score_only"),
     )
     out = {**{key: data[key] for key in ROW_KEYS}, "X": X_rg, "feature_names": feature_names}
+    if "score_only" in data:
+        out["score_only"] = np.asarray(data["score_only"], dtype=bool)
     receipt = {**rg_receipt, "rows_in": rows, "rows_out": rows}
     return out, receipt
 
@@ -308,6 +365,8 @@ def market_block_transform(data: dict, *, ctx: dict | None = None, arm: str = "m
 
     X_out, names_out, mc_receipt = apply_block(data["X"], data["dates"], feature_names, conditioner)
     out = {**{key: data[key] for key in ROW_KEYS}, "X": X_out, "feature_names": list(names_out)}
+    if "score_only" in data:
+        out["score_only"] = np.asarray(data["score_only"], dtype=bool)
     receipt = {
         "schema_version": SCHEMA,
         "transform": f"market_block:{arm}",
@@ -420,6 +479,8 @@ def _make_feature_pool_transform(pool_name: str):
             include_market=ctx.get("include_market"),
         )
         out = {**{key: data[key] for key in ROW_KEYS}, "X": X_out, "feature_names": selected_names}
+        if "score_only" in data:
+            out["score_only"] = np.asarray(data["score_only"], dtype=bool)
         return out, {**pool_receipt, "rows_in": rows, "rows_out": rows}
 
     _transform.__name__ = f"feature_pool_{pool_name}"
@@ -484,11 +545,17 @@ def horizon_targets(
 
 
 def label_horizon_transform(data: dict, *, ctx: dict | None = None, horizon: int = 20) -> tuple[dict, dict]:
-    """Rebuild `target_returns` and `label_known_dates` for an H-session adjusted target (SPEC §3.6).
+    """Rebuild `target_returns` and `label_known_dates` for an H-session adjusted target (SPEC §3.6; Card #981).
 
     Reads checksum-verified sequence records via `research_data_arms.load_sequence_records` (or
-    `ctx["sequence_records"]` in tests). Drops rows lacking a valid t+1..t+H bar pair so every
-    remaining row has finite `target_returns` and exact `label_known_dates == calendar[t+H]`.
+    `ctx["sequence_records"]` in tests).
+    - Rows with a valid t+1..t+H bar pair keep the H-session target and `score_only = False`.
+    - Rows lacking an H-session target (e.g. the final ~15 days of a 5-day-mature monthly cohort)
+      that have a valid original 5-day target (`finite target_returns` and valid ISO
+      `label_known_date > signal_date`) are retained with their original 5-day `target_returns` and
+      `label_known_dates` and explicitly flagged `score_only = True` so trainers score them in test
+      folds while strictly excluding them from outer train, inner validation, and full-fit.
+    - Rows lacking even a valid original 5-day target remain dropped.
     """
     from .research_data_arms import _checked, load_sequence_records, prep_manifest
     from .sequence_training import CANONICAL_ROUNDTRIP_COST_BPS
@@ -512,25 +579,67 @@ def label_horizon_transform(data: dict, *, ctx: dict | None = None, horizon: int
 
     symbols = np.asarray(data["symbols"]).astype(str)
     dates = np.asarray([str(d)[:10] for d in data["dates"]])
+    orig_returns = np.asarray(data["target_returns"], dtype=float)
+    orig_lkds = np.asarray(data["label_known_dates"], dtype=object)
+
     keep = np.zeros(rows, dtype=bool)
+    score_only = np.zeros(rows, dtype=bool)
     new_returns = np.full(rows, np.nan, dtype=float)
     new_lkd = np.full(rows, "", dtype=object)
+    originally_dropped = 0
 
     for i, (sym, day) in enumerate(zip(symbols, dates)):
         hit = lookup.get(sym, {}).get(day)
         if hit is not None and np.isfinite(hit[0]):
             keep[i] = True
+            score_only[i] = False
             new_returns[i] = hit[0]
             new_lkd[i] = hit[1]
+            continue
+        originally_dropped += 1
+        orig_ret = float(orig_returns[i])
+        orig_lkd = str(orig_lkds[i] or "").strip()[:10]
+        if np.isfinite(orig_ret) and _is_valid_iso_date(orig_lkd) and orig_lkd > day:
+            keep[i] = True
+            score_only[i] = True
+            new_returns[i] = orig_ret
+            new_lkd[i] = orig_lkd
 
     out = _take_aligned(data, keep)
     out["target_returns"] = new_returns[keep]
     out["label_known_dates"] = new_lkd[keep]
+    out["score_only"] = score_only[keep]
     rows_out = int(keep.sum())
-    if rows_out > 0:
-        # Verify global cross-sectional market|date rank materializes cleanly (same scope as formal 5d).
-        recompute_global_cross_sectional_rank(out["target_returns"], out["dates"], out["markets"])
+    so_mask = out["score_only"]
+    trainable_mask = ~so_mask
+    trainable_rows = int(trainable_mask.sum())
+    score_only_rows = int(so_mask.sum())
+    rows_still_dropped = int(rows - rows_out)
+    score_only_date_values = (
+        sorted({str(d)[:10] for d in out["dates"][so_mask]})
+        if score_only_rows > 0
+        else []
+    )
+    if trainable_rows > 0:
+        # Verify global cross-sectional market|date rank materializes cleanly on trainable rows (exact prior scope).
+        recompute_global_cross_sectional_rank(
+            out["target_returns"][trainable_mask],
+            out["dates"][trainable_mask],
+            out["markets"][trainable_mask],
+        )
+    if score_only_rows > 0:
+        recompute_global_cross_sectional_rank(
+            out["target_returns"][so_mask],
+            out["dates"][so_mask],
+            out["markets"][so_mask],
+        )
 
+    trainable_lkds = out["label_known_dates"][trainable_mask].tolist() if trainable_rows > 0 else []
+    lkd_max = (
+        str(max(trainable_lkds))
+        if trainable_lkds
+        else (str(max(out["label_known_dates"].tolist())) if rows_out else None)
+    )
     receipt = {
         "schema_version": SCHEMA,
         "transform": f"label_horizon:{horizon}",
@@ -538,8 +647,18 @@ def label_horizon_transform(data: dict, *, ctx: dict | None = None, horizon: int
         "cost_bps": cost_bps,
         "rows_in": rows,
         "rows_out": rows_out,
-        "rows_dropped_no_horizon_label": int(rows - rows_out),
-        "label_known_date_max": str(max(out["label_known_dates"].tolist())) if rows_out else None,
+        "trainable_rows": trainable_rows,
+        "rows_dropped_no_horizon_label": int(originally_dropped),
+        "rows_converted_to_score_only": int(score_only_rows),
+        "rows_still_dropped_no_base_label": int(rows_still_dropped),
+        "score_only_rows": int(score_only_rows),
+        "score_only_dates": int(len(score_only_date_values)),
+        "score_only_date_range": (
+            [score_only_date_values[0], score_only_date_values[-1]]
+            if score_only_date_values
+            else None
+        ),
+        "label_known_date_max": lkd_max,
         "sequence_gcs_prefix": sequence_prefix,
     }
     return out, receipt

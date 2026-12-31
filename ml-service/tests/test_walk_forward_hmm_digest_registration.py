@@ -102,6 +102,7 @@ def test_save_to_gcs_walk_forward_registers_memory_sha_and_pre_reload_generation
         posts.append({
             "url": req.full_url,
             "auth": req.get_header("Authorization"),
+            "user_agent": req.get_header("User-agent"),
             "timeout": timeout,
             "body": json.loads(req.data.decode("utf-8")),
         })
@@ -121,6 +122,7 @@ def test_save_to_gcs_walk_forward_registers_memory_sha_and_pre_reload_generation
     post = posts[0]
     assert post["url"] == "https://worker.example.invalid/api/admin/artifact-digests"
     assert post["auth"] == "Bearer secret-token-xyz"
+    assert post["user_agent"] == "stockvision-modal/1.0"
     assert post["timeout"] == 10.0
     assert post["body"] == {
         "artifact_path": "walk_forward/w3/hmm_detector.joblib",

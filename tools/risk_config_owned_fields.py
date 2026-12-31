@@ -24,22 +24,25 @@ def kv_owned_fields(source: Path = SOURCE) -> tuple[str, ...]:
     paths = []
     for section, name in LISTS:
         match = re.search(r'export const ' + name + r' = \[(.*?)\] as const', text, re.S)
-        items = re.findall(r"'([A-Za-z0-9_]+)'", match.group(1)) if match else []
+        items = re.findall(r"'([A-Za-z0-9_.]+)'", match.group(1)) if match else []
         if not items:
             raise RuntimeError('kv_owned_fields_unreadable:' + name)
         paths += [section + '.' + item for item in items]
     return tuple(paths)
 
 
+def _get_nested(config, path: str):
+    current = config
+    for segment in path.split('.'):
+        if not isinstance(current, dict) or segment not in current:
+            return None
+        current = current[segment]
+    return current
+
+
 def missing_kv_owned_fields(config) -> list[str]:
-    """KV-owned paths the value lacks (section not an object, field absent or null)."""
-    missing = []
-    for path in kv_owned_fields():
-        section, key = path.split('.')
-        block = config.get(section) if isinstance(config, dict) else None
-        if not isinstance(block, dict) or block.get(key) is None:
-            missing.append(path)
-    return missing
+    """KV-owned paths the value lacks (any ancestor not a dict, or leaf absent / null)."""
+    return [path for path in kv_owned_fields() if _get_nested(config, path) is None]
 
 
 def require_complete_risk_config(config, context: str) -> None:

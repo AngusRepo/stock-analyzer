@@ -311,3 +311,22 @@ async def modal_app_inventory_view():
     except asyncio.TimeoutError:
         raise HTTPException(504, "modal_app_inventory_timeout")
     return {"status": "ok", "apps": len(apps), "flagged": inventory.evaluate_apps(apps, datetime.now(timezone.utc))}
+
+
+# ── Card #954 (P1 learning Batch 4): PG-native SQL (additive; D1 unchanged) ──
+# SQLite EXPLAIN QUERY PLAN scans `idx_pred_model_verified_date(model_name, verified_at, prediction_date)`
+# and sorts via TEMP B-TREE for `generated_at DESC`, so ties follow `(verified_at ASC NULLS FIRST,
+# prediction_date ASC NULLS FIRST, id ASC)`.
+
+MIGRATION_SAFETY_PREDICTION_ROWS_PG_SQL = """
+SELECT stock_id, generated_at, prediction_date, forecast_data
+  FROM learning.predictions
+ WHERE model_name = 'ensemble'
+   AND prediction_date >= $1
+   AND prediction_date <= $2
+ ORDER BY generated_at DESC NULLS LAST,
+          verified_at ASC NULLS FIRST,
+          prediction_date ASC NULLS FIRST,
+          id ASC
+ LIMIT 50000
+""".strip()

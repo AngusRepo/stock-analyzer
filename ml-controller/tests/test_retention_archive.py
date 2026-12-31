@@ -179,3 +179,237 @@ def test_download_retry_budget_env_override(value,retries,warns,monkeypatch,capl
    assert len(calls)==retries+1 and waits==[2.0,4.0,8.0][:retries]
  invalid=[r for r in caplog.records if 'is not a finite non-negative number' in r.getMessage()]
  assert len(invalid)==(1 if warns else 0), 'an invalid override warns once, not on every retry'
+
+
+def _market_regime_ddl() -> str:
+    schema_path = Path(__file__).resolve().parents[2] / 'worker' / 'domain-schemas' / 'market.sql'
+    mem = sqlite3.connect(':memory:')
+    try:
+        mem.executescript(schema_path.read_text(encoding='utf-8'))
+        row = mem.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='canonical_regime_context_daily'"
+        ).fetchone()
+        assert row is not None and row[0]
+        return row[0]
+    finally:
+        mem.close()
+
+
+def _regime_archive(dataset_id: str, rows: list[dict], *, ddl: str | None = None,
+                    include_source_table: bool = True, source_table: object = 'canonical_regime_context_daily',
+                    source_domain: str = 'market', policy_id: str = 'market_short_hot_v1',
+                    artifact_id: str | None = None):
+    payload = {
+        'schema_version': SCHEMA,
+        'policy_id': policy_id,
+        'dataset_id': dataset_id,
+        'source_domain': source_domain,
+        'cutoff_date': '2026-06-01',
+        'source_schema_sql': _market_regime_ddl() if ddl is None else ddl,
+        'rows': rows,
+    }
+    if include_source_table:
+        payload['source_table'] = source_table
+    domain = f'retention_{policy_id}_{dataset_id}'
+    body = {'schema_version': SCHEMA, 'domain': domain, 'payload': payload}
+    raw = json.dumps(body, ensure_ascii=False, separators=(',', ':')).encode()
+    manifest = {
+        'artifact_id': artifact_id or f'art-{dataset_id}',
+        'checksum': 'sha256:' + hashlib.sha256(raw).hexdigest(),
+        'domain': domain,
+        'schema_version': SCHEMA,
+        'row_count': len(rows),
+    }
+    return raw, manifest
+
+
+def _regime_row(cursor_key: int, date: str, dataset: str, field: str, value: float) -> dict:
+    return {
+        '__cursor_key': cursor_key,
+        '__archive_date': date,
+        'date': date,
+        'dataset': dataset,
+        'field': field,
+        'category': 'market',
+        'value': value,
+        'text_value': None,
+        'source': 'finlab',
+        'lineage_json': '{}',
+        'as_of_date': date,
+        'created_at': '2025-01-02 00:00:00',
+        'lineage_id': None,
+    }
+
+
+def test_card_983_regime_dual_datasets_restore_individually_and_together_with_colliding_rowids(tmp_path):
+    daily_rows = [
+        _regime_row(1, '2025-01-05', 'tw_margin', 'balance', 100.5),
+        _regime_row(2, '2025-01-06', 'tw_margin', 'balance', 101.25),
+    ]
+    # Deliberately collide __cursor_key (1, 2) with daily_rows AND add a 3rd chunk whose key=3 collides
+    # with the auto-assigned rowid allocated to biz_rows[0] (rowid=3) when restored together!
+    biz_rows = [
+        _regime_row(1, '2025-01-05', 'tw_business_indicators', 'score', 28.0),
+        _regime_row(2, '2025-01-06', 'tw_business_indicators', 'score', 31.0),
+    ]
+    daily_followup = [
+        _regime_row(3, '2025-01-07', 'tw_margin', 'balance', 102.0),
+    ]
+    daily_chunk = _regime_archive('canonical_regime_context_daily', daily_rows, artifact_id='art-daily-1')
+    biz_chunk = _regime_archive('canonical_regime_context_tw_business_indicators', biz_rows, artifact_id='art-biz-1')
+    followup_chunk = _regime_archive('canonical_regime_context_daily', daily_followup, artifact_id='art-daily-2')
+
+    # 1. Both datasets restore individually -> verified
+    r_daily = restore_archives([daily_chunk], tmp_path / 'daily_only.sqlite')
+    assert r_daily['status'] == 'verified'
+    assert r_daily['tables'] == {'canonical_regime_context_daily': 2}
+
+    r_biz = restore_archives([biz_chunk], tmp_path / 'biz_only.sqlite')
+    assert r_biz['status'] == 'verified'
+    assert r_biz['tables'] == {'canonical_regime_context_daily': 2}
+
+    # 2. Restoring BOTH datasets together (plus follow-up chunk) into the SAME table succeeds with
+    #    0 rowid collisions and 100% row parity!
+    combined_path = tmp_path / 'combined.sqlite'
+    r_combined = restore_archives([daily_chunk, biz_chunk, followup_chunk], combined_path)
+    assert r_combined['status'] == 'verified'
+    assert r_combined['tables'] == {'canonical_regime_context_daily': 5}
+    assert len(r_combined['chunks']) == 3
+    assert [c['rowids_reassigned'] for c in r_combined['chunks']] == [0, 2, 1]
+    with sqlite3.connect(combined_path) as db:
+        rows = db.execute(
+            'SELECT date, dataset, field, value FROM canonical_regime_context_daily ORDER BY date, dataset'
+        ).fetchall()
+        assert rows == [
+            ('2025-01-05', 'tw_business_indicators', 'score', 28.0),
+            ('2025-01-05', 'tw_margin', 'balance', 100.5),
+            ('2025-01-06', 'tw_business_indicators', 'score', 31.0),
+            ('2025-01-06', 'tw_margin', 'balance', 101.25),
+            ('2025-01-07', 'tw_margin', 'balance', 102.0),
+        ]
+
+
+def test_card_983_legacy_archive_without_source_table_maps_only_known_regime_dataset(tmp_path):
+    legacy_biz = _regime_archive(
+        'canonical_regime_context_tw_business_indicators',
+        [_regime_row(1, '2025-01-05', 'tw_business_indicators', 'score', 29.0)],
+        include_source_table=False,
+        artifact_id='art-legacy-biz',
+    )
+    legacy_daily = _regime_archive(
+        'canonical_regime_context_daily',
+        [_regime_row(1, '2025-01-05', 'tw_margin', 'balance', 99.5)],
+        include_source_table=False,
+        artifact_id='art-legacy-daily',
+    )
+    # Single + combined legacy restore both succeed
+    assert restore_archives([legacy_biz], tmp_path / 'legacy_biz.sqlite')['status'] == 'verified'
+    r_both = restore_archives([legacy_daily, legacy_biz], tmp_path / 'legacy_both.sqlite')
+    assert r_both['status'] == 'verified'
+    assert r_both['tables'] == {'canonical_regime_context_daily': 2}
+
+    # Wrong domain without source_table MUST fail closed (legacy mapping is scoped to market)
+    wrong_domain = _regime_archive(
+        'canonical_regime_context_tw_business_indicators',
+        [_regime_row(1, '2025-01-05', 'tw_business_indicators', 'score', 29.0)],
+        include_source_table=False,
+        source_domain='learning',
+    )
+    with pytest.raises(ValueError, match='retention_archive_restore_schema_missing'):
+        restore_archives([wrong_domain], tmp_path / 'wrong_domain.sqlite')
+
+    # Arbitrary other dataset without source_table MUST NOT map to canonical_regime_context_daily
+    other_alias = _regime_archive(
+        'some_other_aliased_dataset',
+        [_regime_row(1, '2025-01-05', 'tw_business_indicators', 'score', 29.0)],
+        include_source_table=False,
+    )
+    with pytest.raises(ValueError, match='retention_archive_restore_schema_missing'):
+        restore_archives([other_alias], tmp_path / 'other_alias.sqlite')
+
+    # Legacy regime archive with wrong DDL table name MUST still fail closed
+    wrong_ddl_legacy = _regime_archive(
+        'canonical_regime_context_tw_business_indicators',
+        [_regime_row(1, '2025-01-05', 'tw_business_indicators', 'score', 29.0)],
+        include_source_table=False,
+        ddl='CREATE TABLE wrong_table (date TEXT PRIMARY KEY)',
+    )
+    with pytest.raises(ValueError, match='retention_archive_restore_schema_missing'):
+        restore_archives([wrong_ddl_legacy], tmp_path / 'wrong_ddl_legacy.sqlite')
+
+
+@pytest.mark.parametrize('kwargs,match', [
+    ({'source_table': 'wrong_table'}, 'retention_archive_restore_schema_missing'),
+    ({'source_table': 'canonical_regime_context_daily', 'ddl': 'CREATE TABLE wrong_table (date TEXT)'}, 'retention_archive_restore_schema_missing'),
+    ({'source_table': 'canonical_regime_context_daily', 'ddl': 'CREATE TABLE market.canonical_regime_context_daily (date TEXT)'}, 'retention_archive_restore_schema_missing'),
+    ({'source_table': ''}, 'retention_archive_identifier_invalid'),
+    ({'source_table': None}, 'retention_archive_identifier_invalid'),
+    ({'source_table': 123}, 'retention_archive_identifier_invalid'),
+    ({'source_table': 'canonical_regime_context_daily; DROP TABLE x'}, 'retention_archive_identifier_invalid'),
+])
+def test_card_983_source_table_fail_closed_rejections(kwargs, match):
+    raw, manifest = _regime_archive(
+        'canonical_regime_context_tw_business_indicators',
+        [_regime_row(1, '2025-01-05', 'tw_business_indicators', 'score', 29.0)],
+        **kwargs,
+    )
+    with pytest.raises(ValueError, match=match):
+        verify_archive(raw, manifest)
+
+
+def test_card_983_duplicate_business_pk_still_fails_closed_and_rolls_back(tmp_path):
+    dup_row = _regime_row(1, '2025-01-05', 'tw_business_indicators', 'score', 28.0)
+    chunk_a = _regime_archive('canonical_regime_context_daily', [dup_row], artifact_id='art-a')
+    chunk_b = _regime_archive('canonical_regime_context_tw_business_indicators', [dup_row], artifact_id='art-b')
+    out = tmp_path / 'dup_pk.sqlite'
+    with pytest.raises(sqlite3.IntegrityError):
+        restore_archives([chunk_a, chunk_b], out)
+    with sqlite3.connect(out) as db:
+        assert db.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='table'").fetchone()[0] == 0
+
+
+def test_card_983_no_pk_table_never_silently_reassigns_rowid(tmp_path):
+    raw, manifest = archive(
+        rows=[{'__cursor_key': 1, '__archive_date': '2025-01-01', 'note': 'dup'}],
+        source_schema_sql='CREATE TABLE samples(note TEXT)',
+    )
+    out = tmp_path / 'no_pk_dup.sqlite'
+    with pytest.raises(sqlite3.IntegrityError):
+        restore_archives([(raw, manifest), (raw, manifest)], out)
+    with sqlite3.connect(out) as db:
+        assert db.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='table'").fetchone()[0] == 0
+
+
+def test_card_983_null_text_pk_never_duplicates_a_repeated_chunk(tmp_path):
+    raw, manifest = archive(
+        rows=[{'__cursor_key': 1, '__archive_date': '2025-01-01', 'id': None, 'note': 'x'}],
+        source_schema_sql='CREATE TABLE samples(id TEXT PRIMARY KEY, note TEXT)',
+    )
+    with pytest.raises(sqlite3.IntegrityError):
+        restore_archives([(raw, manifest), (raw, manifest)], tmp_path / 'null_pk_dup.sqlite')
+
+
+def test_card_983_create_history_projection_table_uses_source_table():
+    from services.retention_archive import create_history_projection_table
+    ddl = _market_regime_ddl()
+    for payload in [
+        {
+            'dataset_id': 'canonical_regime_context_tw_business_indicators',
+            'source_domain': 'market',
+            'source_table': 'canonical_regime_context_daily',
+            'source_schema_sql': ddl,
+            'rows': [_regime_row(1, '2025-01-05', 'tw_business_indicators', 'score', 28.0)],
+        },
+        {
+            'dataset_id': 'canonical_regime_context_tw_business_indicators',
+            'source_domain': 'market',
+            'source_schema_sql': ddl,
+            'rows': [_regime_row(1, '2025-01-05', 'tw_business_indicators', 'score', 28.0)],
+        },
+    ]:
+        with sqlite3.connect(':memory:') as db:
+            create_history_projection_table(db, payload, lambda *_: [])
+            created = db.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='canonical_regime_context_daily'"
+            ).fetchone()
+            assert created == ('canonical_regime_context_daily',)

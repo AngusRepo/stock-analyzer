@@ -200,8 +200,8 @@ def test_worker_only_release_runs_the_risk_config_gate():
     root = Path(__file__).resolve().parents[2]
     workflow = yaml.safe_load((root / '.github/workflows/deploy-cloudflare.yml').read_text(encoding='utf-8'))
     job = workflow['jobs']['cloudflare']
-    # The job runs for a Worker-only plan; nothing in it waits on the controller workflow.
-    assert job['needs'] == 'plan' and "needs.plan.outputs.worker == 'true'" in job['if']
+    # The job runs for a Worker-only plan (with optional pg-migrate); nothing in it waits on the controller workflow.
+    assert job['needs'] in ('plan', ['plan', 'pg-migrate']) and "needs.plan.outputs.worker == 'true'" in job['if']
     steps = job['steps']
     names = [step.get('name') for step in steps]
     gate = names.index('Verify Worker risk config')

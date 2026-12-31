@@ -85,3 +85,39 @@ export async function observeRouteCanonicalUse(env: Bindings, input: Publication
   if (await atomicNavDigest(runs) !== await atomicNavDigest(final)) fail('canonical_changed')
   return result
 }
+
+// Card #956 (P3 ops 956-b3): Additive PG-native SQL constants (D1 runtime untouched).
+// Explicit 13-column projection (zero SELECT *) + tie-breaker matching SQLite
+// idx_strategy_production_policy_history_v1_cutoff (policy_id, status, knowledge_cutoff_date DESC, created_at DESC, rowid ASC).
+export const NAV_SCREENER_OBSERVATION_PG_SQL = {
+  findOriginalPolicyHistoryBySourceChecksum: {
+    statementKey: 'learning:read:a09e94468f43144c',
+    pgSql: `SELECT policy_id, knowledge_cutoff_date, version, status, strategy_weights_json,
+       quarantined_strategy_ids_json, candidate_ready_strategy_ids_json,
+       base_weight_source, base_weight_run_id, evidence_json, canonical_payload,
+       checksum, created_at
+  FROM learning.strategy_production_policy_history_v1
+ WHERE policy_id = $1
+   AND sv_compat.json_extract(canonical_payload, '$.evidence_owner.weight_source.source_checksum') = $2
+ ORDER BY status ASC NULLS FIRST, knowledge_cutoff_date DESC NULLS LAST, created_at DESC NULLS LAST, legacy_rowid ASC
+ LIMIT 2`,
+  },
+  listCanonicalScreenerRunsBefore: {
+    statementKey: 'ops:read:1dad0f20f68f52b4',
+    pgSql: `SELECT run_id
+  FROM ops.pipeline_runs
+ WHERE business_date = $1
+   AND domain = 'screener'
+   AND status = 'canonical'
+   AND canonical_at IS NOT NULL`,
+  },
+  listCanonicalScreenerRunsAfter: {
+    statementKey: 'ops:read:2ad138ffc4e9b825',
+    pgSql: `SELECT run_id
+  FROM ops.pipeline_runs
+ WHERE business_date = $1
+   AND domain = 'screener'
+   AND status = 'canonical'
+   AND canonical_at IS NOT NULL`,
+  },
+} as const

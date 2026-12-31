@@ -32,6 +32,14 @@ DEFAULT_TOTP_ACCOUNT = "totp-secret"
 DEFAULT_DISCORD_WEBHOOK_ACCOUNT = "discord-webhook-url"
 DEFAULT_BUCKET_NAME_ACCOUNT = "gcs-models-bucket"
 DEFAULT_POLLER_SECRETS_FILENAME = "r33_colab_poller_secrets.json"
+DEFAULT_SHARED_BOOT_LEDGER_PATH = Path("/Users/Shared/stockvision-r33-boot/boot_attempts.jsonl")
+DEFAULT_SHARED_BOOT_GROUP = "r33boot"
+PUBLIC_API_QUOTA_PROJECT_ENV_VARS: tuple[str, ...] = (
+    "COLAB_PUBLIC_API_QUOTA_PROJECT",
+    "GOOGLE_CLOUD_QUOTA_PROJECT",
+    "GOOGLE_CLOUD_PROJECT",
+    "GCLOUD_PROJECT",
+)
 SECURITY_BIN = "/usr/bin/security"
 SYSCTL_BIN = "/usr/sbin/sysctl"
 ERR_SEC_ITEM_NOT_FOUND = 44
@@ -166,13 +174,127 @@ def verify_private_file_fstat(
 
 @dataclass(frozen=True)
 class PollerSecretsConfig:
-    """Discord webhook URL and GCS models bucket loaded from a strict 0600 poller-owned file."""
+    """Discord webhook URL, GCS models bucket, and optional Public API quota project from 0600 poller file."""
 
     discord_webhook_url: str = field(repr=False)
     gcs_models_bucket: str = field(repr=False)
+    colab_public_api_quota_project: str = field(default="", repr=False)
 
     def __str__(self) -> str:
-        return "PollerSecretsConfig(discord_webhook_url='<REDACTED_DISCORD_WEBHOOK>', gcs_models_bucket='<REDACTED_BUCKET>')"
+        return (
+            "PollerSecretsConfig(discord_webhook_url='<REDACTED_DISCORD_WEBHOOK>', "
+            "gcs_models_bucket='<REDACTED_BUCKET>', "
+            "colab_public_api_quota_project='<REDACTED_PROJECT>')"
+        )
+
+
+def resolve_public_api_quota_project(
+    secrets_cfg: PollerSecretsConfig | None = None,
+    *,
+    env: dict[str, str] | os._Environ[str] | None = None,
+) -> str | None:
+    """Read Public API quota project strictly from `r33poller`'s own env or 0600 secrets file (Card #992 §3).
+
+    Never reads from non-secret config, plist, or confirmation cards.
+    """
+    eff_env = os.environ if env is None else env
+    for key in PUBLIC_API_QUOTA_PROJECT_ENV_VARS:
+        val = str(eff_env.get(key) or "").strip()
+        if val:
+            return val
+    if secrets_cfg is not None:
+        val = str(secrets_cfg.colab_public_api_quota_project or "").strip()
+        if val:
+            return val
+    return None
+
+
+def validate_shared_boot_ledger_permissions(
+    ledger_path: Path,
+    *,
+    expected_group: str | None = None,
+) -> list[str]:
+    """Fail-closed permission check for the cross-user (`angus` + `r33poller`) shared boot ledger (Card #992 §4).
+
+    Guarantees:
+    - Ledger file exists, is a regular file (NEVER symlink), and has ZERO `others` permissions
+      (e.g. `0660` for shared group or `0600` single-user).
+    - Parent directory exists, is NOT a symlink, and has ZERO `others` permissions (`0770`/`2770`/`0700`).
+    - If `<ledger>.lock` exists, it is a regular file (NEVER symlink) with ZERO `others` permissions.
+    - When `expected_group` is configured (e.g. `r33boot`), both ledger file and directory belong to it.
+    - Current process has read + write access to the ledger and parent directory.
+    """
+    errors: list[str] = []
+    target = Path(ledger_path)
+    parent = target.parent
+
+    if parent.is_symlink():
+        errors.append("shared_boot_ledger_dir_is_symlink")
+    elif not parent.is_dir():
+        errors.append("shared_boot_ledger_dir_missing")
+    else:
+        try:
+            dir_st = parent.stat()
+            dir_mode = stat.S_IMODE(dir_st.st_mode)
+            if dir_mode & 0o007:
+                errors.append(f"shared_boot_ledger_dir_world_accessible:mode={oct(dir_mode)}")
+            if not os.access(parent, os.R_OK | os.W_OK | os.X_OK):
+                errors.append("shared_boot_ledger_dir_not_rw")
+            if expected_group:
+                try:
+                    dir_grp = grp.getgrgid(dir_st.st_gid).gr_name
+                except KeyError:
+                    dir_grp = str(dir_st.st_gid)
+                if dir_grp != expected_group:
+                    errors.append(f"shared_boot_ledger_dir_group_mismatch:expected={expected_group}")
+        except OSError:
+            errors.append("shared_boot_ledger_dir_unreadable")
+
+    if target.is_symlink():
+        errors.append("shared_boot_ledger_is_symlink")
+        return errors
+    if not target.exists():
+        errors.append("shared_boot_ledger_missing")
+        return errors
+    if not target.is_file():
+        errors.append("shared_boot_ledger_not_regular_file")
+        return errors
+
+    try:
+        st = target.stat()
+        mode = stat.S_IMODE(st.st_mode)
+        if mode & 0o007:
+            errors.append(f"shared_boot_ledger_world_accessible:mode={oct(mode)}")
+        if not os.access(target, os.R_OK | os.W_OK):
+            errors.append("shared_boot_ledger_not_rw")
+        if expected_group:
+            try:
+                file_grp = grp.getgrgid(st.st_gid).gr_name
+            except KeyError:
+                file_grp = str(st.st_gid)
+            if file_grp != expected_group:
+                errors.append(f"shared_boot_ledger_group_mismatch:expected={expected_group}")
+    except OSError:
+        errors.append("shared_boot_ledger_unreadable")
+
+    lock_path = target.parent / f"{target.name}.lock"
+    if lock_path.is_symlink():
+        errors.append("shared_boot_ledger_lock_is_symlink")
+    elif lock_path.exists():
+        try:
+            lock_st = lock_path.stat()
+            if not stat.S_ISREG(lock_st.st_mode):
+                errors.append("shared_boot_ledger_lock_not_regular_file")
+            else:
+                lock_mode = stat.S_IMODE(lock_st.st_mode)
+                if lock_mode & 0o007:
+                    errors.append(f"shared_boot_ledger_lock_world_accessible:mode={oct(lock_mode)}")
+                if not os.access(lock_path, os.R_OK | os.W_OK):
+                    errors.append("shared_boot_ledger_lock_not_rw")
+        except OSError:
+            errors.append("shared_boot_ledger_lock_unreadable")
+
+    return errors
 
 
 class KeychainReader(Protocol):
@@ -412,9 +534,11 @@ def load_poller_secrets_config(
         raise PollerSecretsConfigError("secrets_config_discord_webhook_invalid_scheme")
     if not bucket:
         raise PollerSecretsConfigError("secrets_config_gcs_bucket_missing")
+    quota_project = str(doc.get("colab_public_api_quota_project") or "").strip()
     return PollerSecretsConfig(
         discord_webhook_url=webhook,
         gcs_models_bucket=bucket,
+        colab_public_api_quota_project=quota_project,
     )
 
 

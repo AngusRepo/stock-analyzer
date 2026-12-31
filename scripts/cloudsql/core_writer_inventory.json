@@ -563,7 +563,7 @@
     },
     {
       "file": "worker/src/lib/localMaintenance.ts",
-      "line": 320,
+      "line": 491,
       "verb": "DELETE FROM",
       "table": "alert_notifications",
       "context": "W1",
@@ -586,7 +586,7 @@
     },
     {
       "file": "worker/src/lib/localMaintenance.ts",
-      "line": 393,
+      "line": 564,
       "verb": "UPDATE",
       "table": "alert_rules",
       "context": "W1",
@@ -609,7 +609,7 @@
     },
     {
       "file": "worker/src/lib/localMaintenance.ts",
-      "line": 397,
+      "line": 568,
       "verb": "INSERT INTO",
       "table": "alert_notifications",
       "context": "W1",
@@ -630,7 +630,7 @@
     },
     {
       "file": "worker/src/lib/marketRiskMaterialization.ts",
-      "line": 24,
+      "line": 26,
       "verb": "INSERT OR REPLACE INTO",
       "table": "market_risk_stress_v2",
       "context": "W1",
@@ -653,7 +653,7 @@
     },
     {
       "file": "worker/src/lib/marketRiskMaterialization.ts",
-      "line": 86,
+      "line": 193,
       "verb": "INSERT OR REPLACE INTO",
       "table": "market_risk",
       "context": "W1",
@@ -676,7 +676,7 @@
     },
     {
       "file": "worker/src/lib/marketRiskMaterialization.ts",
-      "line": 111,
+      "line": 218,
       "verb": "INSERT OR REPLACE INTO",
       "table": "market_risk_quality_v1",
       "context": "W1",
@@ -699,7 +699,7 @@
     },
     {
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 1381,
+      "line": 1835,
       "verb": "DELETE FROM",
       "table": "daily_recommendations",
       "context": "W1+S",
@@ -722,7 +722,7 @@
     },
     {
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 1396,
+      "line": 1850,
       "verb": "DELETE FROM",
       "table": "daily_recommendations",
       "context": "W1+S",
@@ -747,7 +747,7 @@
     },
     {
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 3209,
+      "line": 3663,
       "verb": "UPDATE",
       "table": "stocks",
       "context": "W1+S",
@@ -770,7 +770,7 @@
     },
     {
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 3222,
+      "line": 3676,
       "verb": "UPDATE",
       "table": "stocks",
       "context": "W1+S",
@@ -793,7 +793,7 @@
     },
     {
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 3234,
+      "line": 3688,
       "verb": "INSERT INTO",
       "table": "stocks",
       "context": "W1+S",
@@ -819,7 +819,7 @@
     },
     {
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 5578,
+      "line": 6036,
       "verb": "UPDATE",
       "table": "stocks",
       "context": "W1+S",
@@ -913,7 +913,7 @@
     },
     {
       "file": "worker/src/routes/auth.ts",
-      "line": 175,
+      "line": 211,
       "verb": "UPDATE",
       "table": "users",
       "context": "W1",
@@ -936,7 +936,7 @@
     },
     {
       "file": "worker/src/routes/auth.ts",
-      "line": 193,
+      "line": 229,
       "verb": "INSERT INTO",
       "table": "users",
       "context": "W1",
@@ -959,7 +959,7 @@
     },
     {
       "file": "worker/src/routes/auth.ts",
-      "line": 334,
+      "line": 370,
       "verb": "UPDATE",
       "table": "users",
       "context": "W1",
@@ -982,7 +982,7 @@
     },
     {
       "file": "worker/src/routes/auth.ts",
-      "line": 360,
+      "line": 396,
       "verb": "UPDATE",
       "table": "users",
       "context": "W1",
@@ -1005,7 +1005,7 @@
     },
     {
       "file": "worker/src/routes/auth.ts",
-      "line": 384,
+      "line": 420,
       "verb": "UPDATE",
       "table": "users",
       "context": "W1",
@@ -1028,7 +1028,7 @@
     },
     {
       "file": "worker/src/routes/other.ts",
-      "line": 2407,
+      "line": 2449,
       "verb": "INSERT INTO",
       "table": "watchlist",
       "context": "W1",
@@ -1052,7 +1052,7 @@
     },
     {
       "file": "worker/src/routes/other.ts",
-      "line": 2422,
+      "line": 2464,
       "verb": "INSERT OR IGNORE INTO",
       "table": "watchlist",
       "context": "W1",
@@ -1075,7 +1075,7 @@
     },
     {
       "file": "worker/src/routes/other.ts",
-      "line": 2433,
+      "line": 2475,
       "verb": "DELETE FROM",
       "table": "watchlist",
       "context": "W1",
@@ -1098,7 +1098,7 @@
     },
     {
       "file": "worker/src/routes/other.ts",
-      "line": 2461,
+      "line": 2503,
       "verb": "INSERT INTO",
       "table": "alert_rules",
       "context": "W1",
@@ -1121,7 +1121,7 @@
     },
     {
       "file": "worker/src/routes/other.ts",
-      "line": 2469,
+      "line": 2511,
       "verb": "UPDATE",
       "table": "alert_rules",
       "context": "W1",
@@ -1144,7 +1144,7 @@
     },
     {
       "file": "worker/src/routes/other.ts",
-      "line": 3041,
+      "line": 3084,
       "verb": "INSERT INTO",
       "table": "chat_sessions",
       "context": "W1",
@@ -1165,7 +1165,7 @@
     },
     {
       "file": "worker/src/routes/other.ts",
-      "line": 3069,
+      "line": 3112,
       "verb": "INSERT INTO",
       "table": "chat_messages",
       "context": "W1",
@@ -1189,7 +1189,7 @@
     },
     {
       "file": "worker/src/routes/other.ts",
-      "line": 3072,
+      "line": 3115,
       "verb": "UPDATE",
       "table": "chat_sessions",
       "context": "W1",
@@ -1213,7 +1213,7 @@
     },
     {
       "file": "worker/src/routes/other.ts",
-      "line": 3091,
+      "line": 3134,
       "verb": "DELETE FROM",
       "table": "chat_sessions",
       "context": "W1",
@@ -1236,7 +1236,7 @@
     },
     {
       "file": "worker/src/routes/other.ts",
-      "line": 3215,
+      "line": 3228,
       "verb": "UPDATE",
       "table": "alert_notifications",
       "context": "W1",
@@ -2122,7 +2122,7 @@
     },
     {
       "file": "ml-controller/scripts/backfill_research_trial_ledger.py",
-      "line": 115,
+      "line": 117,
       "verb": "INSERT INTO",
       "expr": "{table}",
       "context": "T1",
@@ -2241,7 +2241,7 @@
     },
     {
       "file": "ml-controller/services/paired_nav_cold.py",
-      "line": 446,
+      "line": 474,
       "verb": "INSERT INTO",
       "expr": "{TABLE}",
       "context": "C1/C2",
@@ -2377,7 +2377,7 @@
     },
     {
       "file": "ml-controller/services/r33_monthly_lifecycle.py",
-      "line": 627,
+      "line": 638,
       "verb": "INSERT INTO",
       "expr": "{SELECTION_TABLE}",
       "context": "C1/C2",
@@ -2400,7 +2400,7 @@
     },
     {
       "file": "ml-controller/services/research_trial_ledger.py",
-      "line": 51,
+      "line": 137,
       "verb": "INSERT INTO",
       "expr": "{table}",
       "context": "C1/C2",
@@ -2421,7 +2421,7 @@
     },
     {
       "file": "ml-controller/services/retention_archive.py",
-      "line": 88,
+      "line": 109,
       "verb": "INSERT INTO",
       "expr": "{_ident(table)}",
       "context": "C1/C2",
@@ -2444,7 +2444,7 @@
     },
     {
       "file": "ml-controller/services/retention_archive.py",
-      "line": 256,
+      "line": 297,
       "verb": "INSERT INTO",
       "expr": "{_ident(table)}",
       "context": "C1/C2",
@@ -2574,7 +2574,7 @@
     },
     {
       "file": "worker/src/lib/artifactLifecycle.ts",
-      "line": 598,
+      "line": 599,
       "verb": "UPDATE",
       "expr": "${row.target_table}",
       "context": "W1+APST",
@@ -2996,7 +2996,7 @@
     },
     {
       "file": "worker/src/lib/retentionExactRows.ts",
-      "line": 47,
+      "line": 70,
       "verb": "DELETE FROM",
       "expr": "${table}",
       "context": "W1",

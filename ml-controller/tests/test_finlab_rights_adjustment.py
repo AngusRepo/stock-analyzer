@@ -484,3 +484,49 @@ def test_sealed_raw_source_cannot_apply_canonical_d1(monkeypatch):
     monkeypatch.setattr(tool, "materialize_specs", lambda **kwargs: pytest.fail("must exit before fetching"))
     with pytest.raises(SystemExit, match="cannot be combined with --apply-canonical-d1"):
         tool.main()
+
+
+def test_pg_dialect_emits_schema_qualified_pg_sql_and_rejects_sqlite_replay(tmp_path):
+    tool = _tool()
+    root, ann = _capture(tmp_path, tool)
+    ids = _ids(tmp_path)
+    out_d1 = tmp_path / "out_d1"
+    out_pg = tmp_path / "out_pg"
+    assert tool.main([str(root), "--announcements", str(ann), "--out", str(out_d1), "--stock-ids", str(ids)]) == 0
+    assert tool.main([str(root), "--announcements", str(ann), "--out", str(out_pg), "--stock-ids", str(ids),
+                      "--dialect", "pg"]) == 0
+    r_d1 = json.loads((out_d1 / "receipt.json").read_text())
+    r_pg = json.loads((out_pg / "receipt.json").read_text())
+    assert r_d1["dialect"] == "d1" and r_pg["dialect"] == "pg"
+    assert r_d1["statements"] == r_pg["statements"]
+    assert (out_d1 / "statements.csv").read_text() == (out_pg / "statements.csv").read_text()
+
+    first_pg = (out_pg / "first_stored.sql").read_text()
+    assert "FROM market.canonical_market_daily" in first_pg
+    assert "FROM market.stock_prices" in first_pg
+    preview_pg = (out_pg / "preview.sql").read_text()
+    assert "WITH _rebase_meta AS" in preview_pg
+    assert "json_type(" not in preview_pg and "json_extract(" not in preview_pg and "group_concat(" not in preview_pg
+    for kind in ("apply", "rollback"):
+        sql_pg = (out_pg / f"{kind}.sql").read_text()
+        assert "UPDATE market.canonical_market_daily SET" in sql_pg
+        assert "UPDATE market.stock_prices SET" in sql_pg
+    explain_pg = (out_pg / "explain.sql").read_text()
+    assert "EXPLAIN UPDATE market." in explain_pg
+    assert "EXPLAIN QUERY PLAN" not in explain_pg
+
+    # --preview-results works identically on --dialect pg
+    preview_rows = [
+        {"tbl": "canonical_market_daily", "symbol": "3149", "ex_date": EX, "state": "pending", "rows_before_ex": 4},
+        {"tbl": "stock_prices", "symbol": "3149", "ex_date": EX, "state": "applied", "rows_before_ex": 4},
+    ]
+    pv_json = tmp_path / "pv.json"
+    pv_json.write_text(json.dumps(preview_rows))
+    assert tool.main([str(root), "--announcements", str(ann), "--out", str(out_pg), "--stock-ids", str(ids),
+                      "--dialect", "pg", "--preview-results", str(pv_json)]) == 0
+    assert "UPDATE market.canonical_market_daily SET" in (out_pg / "apply_pending.sql").read_text()
+    assert "UPDATE market.stock_prices SET" not in (out_pg / "apply_pending.sql").read_text()
+
+    # --replay only supports local SQLite (--dialect d1)
+    with pytest.raises(SystemExit):
+        tool.main([str(root), "--announcements", str(ann), "--out", str(tmp_path / "bad"), "--dialect", "pg", "--replay"])

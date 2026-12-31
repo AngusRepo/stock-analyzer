@@ -206,3 +206,34 @@ def _refresh_opb_arm_prior_sync(req: OpbArmPriorRefreshReq) -> dict[str, Any]:
 async def refresh_opb_arm_prior(req: OpbArmPriorRefreshReq) -> dict[str, Any]:
     async with _OPB_ARM_PRIOR_LOCK:
         return await asyncio.to_thread(_refresh_opb_arm_prior_sync, req)
+
+
+# ── Card #954 (P1 learning Batch 3): PG-native SQL (additive; D1 unchanged) ──
+# Read-only module (2 SELECT statements, 0 writes). Explicit 26-column projection
+# avoids A10 `SELECT *` on legacy_rowid table `learning.model_artifact_registry`.
+
+OPB_ARM_PRIOR_REGISTRY_COLUMNS_PG = (
+    "artifact_id, model_name, version, candidate_type, state, artifact_path, "
+    "metadata_path, training_run_id, training_manifest_path, trained_from_snapshot, "
+    "evaluation_baseline_version, final_compared_to, feature_policy_version, "
+    "checksum, source_run_date, is_monthly, offline_gate_status, "
+    "offline_gate_decision, offline_gate_failed_gates, offline_evidence_json, "
+    "live_gate_status, live_evidence_json, promotion_decision, approval_state, "
+    "created_at, updated_at"
+)
+
+OPB_ARM_PRIOR_READ_RECORD_PG_SQL = (
+    f"SELECT {OPB_ARM_PRIOR_REGISTRY_COLUMNS_PG}\n"
+    "  FROM learning.model_artifact_registry\n"
+    " WHERE artifact_id = $1\n"
+    " ORDER BY artifact_id ASC\n"
+    " LIMIT 2"
+)
+
+OPB_ARM_PRIOR_REUSE_RECORDS_PG_SQL = (
+    f"SELECT {OPB_ARM_PRIOR_REGISTRY_COLUMNS_PG}\n"
+    "  FROM learning.model_artifact_registry\n"
+    " WHERE model_name = $1\n"
+    "   AND training_run_id = $2\n"
+    " ORDER BY created_at ASC NULLS FIRST, artifact_id ASC"
+)

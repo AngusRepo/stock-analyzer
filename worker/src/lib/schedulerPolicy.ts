@@ -64,7 +64,6 @@ export const TASK_POLICIES: Record<string, SchedulerTaskPolicy> = {
   'dataset-snapshot-export': { kind: 'maintenance', holidayGated: false, description: 'detached immutable research snapshot callback and durable Active-8 evidence handoff' },
   update: { kind: 'trading_day', holidayGated: true, description: 'post-market TWSE/TPEX market data update' },
   'indicator-queue': { kind: 'trading_day', holidayGated: true, description: 'post-market full-market technical indicator queue' },
-  'ml-warmup': { kind: 'trading_day', holidayGated: true, description: 'post-market ML control-plane warmup' },
   'post-pipeline-chain': { kind: 'trading_day', holidayGated: true, description: 'callback-driven verify chain after pipeline' },
   'post-verify-chain': { kind: 'trading_day', holidayGated: true, description: 'callback-driven IC/adapt/report chain after verify' },
   'post-screener-pipeline': { kind: 'trading_day', holidayGated: true, description: 'manual repair continuation from successful screener into regime and pipeline' },
@@ -534,6 +533,7 @@ export interface TwTradingSession {
   trading: boolean
   reason: 'weekend' | 'holiday_kv' | 'twse_schedule' | 'twse_adhoc_closure' | 'trading'
   adHocCheck: 'closed' | 'cached_closed' | 'open' | 'cached_open' | 'unavailable' | 'not_needed'
+  holidaySchedule?: 'loaded' | 'unavailable' | 'not_needed'
 }
 
 export type TradingSessionAlertEnv = ReportDeliveryEnv
@@ -579,22 +579,24 @@ export async function resolveTwTradingSession(
   alertEnv?: TradingSessionAlertEnv,
 ): Promise<TwTradingSession> {
   const day = new Date(`${twDate}T12:00:00+08:00`).getUTCDay()
-  if (day === 0 || day === 6) return { trading: false, reason: 'weekend', adHocCheck: 'not_needed' }
+  if (day === 0 || day === 6) return { trading: false, reason: 'weekend', adHocCheck: 'not_needed', holidaySchedule: 'not_needed' }
   const holidayKey = `holiday:${twDate}`
   const holiday = await kv.get(holidayKey)
   const adHocHoliday = Boolean(holiday && isAdHocHoliday(holiday))
-  if (holiday && !adHocHoliday) return { trading: false, reason: 'holiday_kv', adHocCheck: 'not_needed' }
+  if (holiday && !adHocHoliday) return { trading: false, reason: 'holiday_kv', adHocCheck: 'not_needed', holidaySchedule: 'not_needed' }
+  let holidaySchedule: NonNullable<TwTradingSession['holidaySchedule']> = 'not_needed'
   if (!adHocHoliday) {
     const schedule = await loadTwseHolidaySchedule(kv, Number(twDate.slice(0, 4)))
-    if (schedule?.dates.includes(twDate)) return { trading: false, reason: 'twse_schedule', adHocCheck: 'not_needed' }
+    holidaySchedule = schedule ? 'loaded' : 'unavailable'
+    if (schedule?.dates.includes(twDate)) return { trading: false, reason: 'twse_schedule', adHocCheck: 'not_needed', holidaySchedule: 'loaded' }
   }
-  const closed = (adHocCheck: TwTradingSession['adHocCheck']): TwTradingSession => ({ trading: false, reason: 'twse_adhoc_closure', adHocCheck })
+  const closed = (adHocCheck: TwTradingSession['adHocCheck']): TwTradingSession => ({ trading: false, reason: 'twse_adhoc_closure', adHocCheck, holidaySchedule })
   const checkKey = `market:twse_adhoc_closure_check:v1:${twDate}`
   const cached = await kv.get(checkKey)
-  if (cached === 'unavailable') return adHocHoliday ? closed('unavailable') : { trading: true, reason: 'trading', adHocCheck: 'unavailable' }
+  if (cached === 'unavailable') return adHocHoliday ? closed('unavailable') : { trading: true, reason: 'trading', adHocCheck: 'unavailable', holidaySchedule }
   if (adHocHoliday && cached === 'closed') return closed('cached_closed')
   // Any other cached value is an open result (older releases stored a timestamp).
-  if (!adHocHoliday && cached && cached !== 'closed') return { trading: true, reason: 'trading', adHocCheck: 'cached_open' }
+  if (!adHocHoliday && cached && cached !== 'closed') return { trading: true, reason: 'trading', adHocCheck: 'cached_open', holidaySchedule }
   // KV writes are best-effort: the decision for this run stands either way.
   const cache = (value: 'open' | 'closed' | 'unavailable', ttl = ADHOC_CLOSURE_CHECK_TTL_SECONDS) =>
     kv.put(checkKey, value, { expirationTtl: ttl })
@@ -615,7 +617,7 @@ export async function resolveTwTradingSession(
     // A recorded closure stays closed while the feed is down.
     if (adHocHoliday) return closed('unavailable')
     await alertAdHocCheckUnavailable(kv, twDate, error, alertEnv)
-    return { trading: true, reason: 'trading', adHocCheck: 'unavailable' }
+    return { trading: true, reason: 'trading', adHocCheck: 'unavailable', holidaySchedule }
   }
   const closure = notices.closures.find((row) => row.date === twDate)
   if (closure) {
@@ -636,7 +638,7 @@ export async function resolveTwTradingSession(
       .catch((error) => console.error(`[schedulerPolicy] reversed holiday key delete failed for ${twDate}:`, error))
   }
   await cache('open')
-  return { trading: true, reason: 'trading', adHocCheck: 'open' }
+  return { trading: true, reason: 'trading', adHocCheck: 'open', holidaySchedule }
 }
 
 /** Walk past known closures and check the first unknown session for an ad-hoc closure. */
@@ -846,3 +848,17 @@ export async function getNextRunApproxWithPolicy(input: {
 
   return 'N/A'
 }
+
+// ============================================================================
+// Card #955 Item B (955-wait) — Additive PG-Native SQL Constants (D1 untouched)
+// ============================================================================
+
+export const SCHEDULER_POLICY_NEXT_TW_TRADING_DATE_SESSION_PG_SQL = `
+SELECT 1 AS present
+  FROM market.canonical_market_daily
+ WHERE stock_id = '0050'
+   AND source = 'finlab.price'
+   AND sv_compat.sqlite_date(date) = sv_compat.sqlite_date($1)
+ ORDER BY date ASC
+ LIMIT 1
+`.trim()

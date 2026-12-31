@@ -841,8 +841,9 @@ test('MK-6a C-8 floor triggers + W-2 tw_business_indicators 250-session split pr
     `)
     ops.exec(`UPDATE data_retention_dataset_gates SET status='active', action='archive_delete'
       WHERE policy_id='market_short_hot_v1' AND dataset_id IN ('canonical_regime_context_daily','canonical_regime_context_tw_business_indicators')`)
+    const r2 = createMemoryR2()
     const res = await runRetentionHotWindowDrain(
-      { MULTI_D1_ACTIVE_DOMAINS: 'ops,paper,core,market,learning', MULTI_D1_STRICT: 'true', OPS_DB: wrapSqlite(ops), MARKET_DB: wrapSqlite(market), ARTIFACTS: createMemoryR2() } as any,
+      { MULTI_D1_ACTIVE_DOMAINS: 'ops,paper,core,market,learning', MULTI_D1_STRICT: 'true', OPS_DB: wrapSqlite(ops), MARKET_DB: wrapSqlite(market), ARTIFACTS: r2 } as any,
       {
         businessDate: '2026-10-20',
         policyIds: [MARKET_SHORT_DRAIN_POLICY_ID],
@@ -852,6 +853,29 @@ test('MK-6a C-8 floor triggers + W-2 tw_business_indicators 250-session split pr
     )
     assert.equal(res.status, 'success')
     assert.equal(res.deleted_rows, 2) // 2026-05-01 tw_margin (>90s) + 2026-01-05 tw_business_indicators (>250s)
+    // Card #983: both regime datasets embed physical `source_table: 'canonical_regime_context_daily'` in the
+    // archive file payload (no new D1 table/column) so ml-controller restore_archives restores both together.
+    const archivedManifests = ops.prepare(
+      `SELECT artifact_id, domain, r2_key, checksum, schema_version, row_count
+         FROM run_artifacts
+        WHERE domain IN (
+          'retention_market_short_hot_v1_canonical_regime_context_daily',
+          'retention_market_short_hot_v1_canonical_regime_context_tw_business_indicators'
+        )
+        ORDER BY domain`,
+    ).all() as Array<{ artifact_id: string; domain: string; r2_key: string; checksum: string; schema_version: string; row_count: number }>
+    assert.equal(archivedManifests.length, 2)
+    for (const m of archivedManifests) {
+      const obj = await r2.get(m.r2_key)
+      assert.ok(obj, `missing R2 archive object for ${m.domain}`)
+      const parsed = JSON.parse(await obj.text())
+      assert.equal(parsed.payload.source_table, 'canonical_regime_context_daily')
+      assert.match(String(parsed.payload.source_schema_sql), /^CREATE TABLE canonical_regime_context_daily\b/i)
+      assert.equal(
+        parsed.payload.dataset_id,
+        m.domain.replace(/^retention_market_short_hot_v1_/, ''),
+      )
+    }
     // 2026-05-01 tw_business_indicators (~170s old) MUST remain hot!
     const kept = market.prepare('SELECT date, dataset FROM canonical_regime_context_daily').all() as any[]
     assert.deepEqual(kept.map((r) => [r.date, r.dataset]), [['2026-05-01', 'tw_business_indicators']])

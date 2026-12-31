@@ -241,3 +241,15 @@ def format_summary(result: dict[str, Any]) -> str:
     return (f"run_id={result['run_id']} snapshot={result['snapshot_id']} history={result['history_start']}~"
             f"{result['history_end']} sessions={result['sessions']} blocked_issuers={result['blocked_issuers']} "
             f"max_exclusion={worst['window_days']}d:{worst['excluded_count']}/{worst['holdable_symbols']}")
+
+
+# ---------------------------------------------------------------------------
+# PG-native SQL constants (Card #955 Batch `955-b4`, Phase 1 — additive only;
+# NOT wired into live execution).
+# ---------------------------------------------------------------------------
+
+SESSIONS_PG_SQL = (
+    "SELECT session_date FROM market.market_trading_sessions "
+    "WHERE session_date > $1 AND session_date <= $2 "
+    "ORDER BY session_date ASC"
+)

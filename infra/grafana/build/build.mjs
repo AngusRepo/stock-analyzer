@@ -1401,10 +1401,12 @@ function model5(q) {
       desc: '每個 Cloud Run Job 一列、每天一格：綠＝當天的執行都成功，紅＝當天有失敗，空白＝當天沒跑。滑鼠停在格子上看當天跑了幾次、共幾分鐘。'
         + '尚未接資料：每個 Job 每天的成敗要監控 Worker 新增一條 route（資料來源待查），目前畫的是示範資料。' }),
     Object.assign(kv, { gridPos: gp(0, 21, 12, 4) }),
-    gauges('證據累積（距 20 日門檻）', q(CLOCKS, { root: `rows.{ 'name': $lookup(${CLOCK_SHORT}, mechanism), 'days': distinct_dates }`,
+    gauges('證據累積（距 20 日門檻）', q(CLOCKS, { root: `rows.{ 'name': $lookup(${CLOCK_SHORT}, mechanism), 'days': status = 'owner_read_unavailable' ? -1 : distinct_dates }`,
       columns: [S('name', 'name'), N('days', 'days')] }), 'name', 'days', 12, 21, 12, 4,
     { unit: 'suffix: 日', max: 20, th: th([C.run, null], [C.ok, 20]),
-      desc: '各影子機制已累積的證據日數，滿 20 日轉綠（可以下判斷）。影子 A＝Shadow A；RFS 配置＝RFS allocator；執行一致＝Execution parity，要有真實下單才會開始累積。'
+      mappings: [{ type: 'value', options: { '-1': { text: '讀不到', color: C.warn, index: 0 } } }],
+      empty: '讀不到',
+      desc: '各影子機制已累積的證據日數，滿 20 日轉綠（可以下判斷）；讀不到來源時顯示「讀不到」（琥珀），不會顯示成 0。影子 A＝Shadow A；RFS 配置＝RFS allocator；執行一致＝Execution parity，要有真實下單才會開始累積。'
         + 'RFS allocator 的證據日數、被擋的收據與滿 20 日的日數要等 RFS 比較表加上 D1 索引後 Worker 才提供（目前固定回 0），所以這一格先停在 0。' }),
   ]
 }

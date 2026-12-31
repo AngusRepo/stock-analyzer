@@ -1,4 +1,4 @@
-"""R33 serving-parity check: prove the R33 branch does not change daily Modal inference.
+"""R33 serving-parity check: verify daily Modal inference matches base for legacy models without a PIT version; does not cover the R33 production serving path.
 
 Read-only, local CPU. Two parts:
 
@@ -480,84 +480,109 @@ def main() -> int:
                # W4a S1: FEATURE_COLS at import and a second loader call (probes formal_cols:*), each
                # tree reading its own data/feature_registry (probe formal_cols:registry).
                "FEATURE_COLS", "_load_formal_feature_cols", "FORMAL_FEATURE_DECLARATION"}
-    r33_only = ("The controller sets it only when r33_prep = prep_only and not inference_only and profile == R33 "
-                "(ml-controller/routers/retrain_trigger.py:1497, :1936, :2072, :2109), so daily inference_only "
-                "prep never sees it.")
-    # Reachable but proven inert for serving by code (not executed: needs FinLab/D1 inputs).
+    r33_only = ("The controller sets R33 prep fields directly only for R33 training preps "
+                "(r33_prep = prep_only and not inference_only and profile == R33 at "
+                "ml-controller/routers/retrain_trigger.py:1716, :2202, :2388-2395, :2418-2425). "
+                "The primary daily inference_only prep omits them, but when pit_variants is set "
+                "(retrain_trigger.py:1628-1637, :2394-2395, :2424-2425), prep_universal_batch_with_variants "
+                "calls prep_universal_batch again with each variant's pit_contract_version and sha256 "
+                "(ml-service/app/universal_training.py:1094-1096); that PIT variant path is outside this proof.")
+    # Unchanged for models and preps without a PIT version; the live R33 serving path is outside this proof.
     proven = {"prep_universal_batch": (
-        "ml-service/app/universal_training.py:790-792 slices rows only when req.feature_warmup_rows is truthy; "
-        "default 0 at :87 (probe prep_warmup_noop). pit_contract_version and pit_contract_sha256 default None at "
-        ":88-89 (probe prep_pit_contract_none); a sha without a version is refused and the contract is loaded and checked (:721-729) "
-        "and forwarded (:763/:894-896) only when pit_contract_version is not None; market_since changes _market only when the "
-        "payload carries it (:776-780). " + r33_only),
+        "ml-service/app/universal_training.py:880-882 slices rows only when req.feature_warmup_rows is truthy; "
+        "default 0 at :95 (probe prep_warmup_noop). pit_contract_version and pit_contract_sha256 default None at "
+        ":96-97 (probe prep_pit_contract_none); a sha without a version is refused and the contract is loaded and checked (:808-818) "
+        "and forwarded (:853/:993-995) only when pit_contract_version is not None; market_since changes _market only when the "
+        "payload carries it (:866-870). " + r33_only),
         "rebuild_canonical_adjusted_prep": (
-        "ml-service/app/canonical_adjusted_prep.py:287 labels each row by its own market; with one venue per "
-        "symbol that equals the old _market_map mode (probe label_markets). Rows differ only when the source prep "
-        "carries a per-row UNKNOWN venue, written only from market_since, or when a legacy source prep lists one "
-        "symbol under two ranked venues (the old mode gave all its rows one venue; per-row labels keep each row's "
-        "own). Canonical prep is training input, not a serving path. The manifest gains pit_contract_version "
-        "(:369-370) only when the source receipt has it. " + r33_only)}
-    # The TimeXer and frozen-forward guards compare versions that only R33 preps and receipts write.
+        "Identical when conditions hold, with two exceptions: when the source prep carries a per-row UNKNOWN venue "
+        "(written only from market_since) or lists one symbol under two ranked venues (the old _market_map mode gave "
+        "all its rows one venue; per-row labels keep each row's own). ml-service/app/canonical_adjusted_prep.py:300 "
+        "labels each row by its own market; with one venue per symbol that equals the old _market_map mode (probe "
+        "label_markets). Canonical prep is training input, not a serving path. The manifest gains pit_contract_version "
+        "(:382-383) only when the source receipt has it. " + r33_only)}
+    # The TimeXer and frozen-forward guards compare versions written by R33 training preps and daily PIT variants.
     guard = ("compares the artifact's recorded pit_contract_version (artifact_contract_version; no pre-C28-02 "
-             "artifact records one) with the feature receipt's or prep manifest's pit_contract_version, which only "
-             "R33 preps write. Legacy artifacts on legacy preps compare None == None and run unchanged; a mismatch "
-             "raises before any weight read (tests test_timexer_feature_receipt, test_timexer_identity_boundary, "
-             "test_feature_alignment_precision). ")
+             "artifact records one) with the feature receipt's or prep manifest's pit_contract_version, which both "
+             "R33 training preps and daily PIT variants write (universal_training.py:993-995, :1094-1100). "
+             "In timexer_forward.py:28-31 and oof_forward_extension.py:166-169, the guard blocks only when the "
+             "artifact version is not None and does not equal the prep version, so legacy artifacts always pass "
+             "while versioned artifacts must match exactly (timexer_inference.py:116-117 checks exact equality); "
+             "a mismatch raises before any weight read (tests test_timexer_feature_receipt, "
+             "test_timexer_identity_boundary, test_feature_alignment_precision). ")
     proven.update({
-        "batch_predict": ("ml-service/app/timexer_inference.py:85-91 swaps feature_source for the request's "
-                          "timexer_pit_feature_sources only when the artifact records a pit_contract_version; :109 "
+        "batch_predict": ("ml-service/app/timexer_inference.py:91-98 swaps feature_source for the request's "
+                          "timexer_pit_feature_sources only when the artifact records a pit_contract_version "
+                          "(versioned TimeXer artifacts take this path and are outside this proof); :116-117 "
                           + guard + r33_only),
         "predict_forward": "ml-service/app/timexer_forward.py:28-31 " + guard + r33_only,
         "_align_features": "ml-service/app/oof_forward_extension.py:166-169 " + guard + r33_only,
-        "build_frozen_forward_extension": "ml-service/app/oof_forward_extension.py:282-283 " + guard + r33_only})
-    # pit_contract runs only when a caller passes pit_contract_version (features/__init__.py:214-218).
-    proven.update({name: "ml-service/app/features/__init__.py:214-218 calls app.pit_contract only when "
+        "build_frozen_forward_extension": "ml-service/app/oof_forward_extension.py:291-293 " + guard + r33_only})
+    # pit_contract runs whenever pit_contract_version is not None (features/__init__.py:215-219),
+    # including per-artifact PIT views built for versioned models.
+    proven.update({name: "ml-service/app/features/__init__.py:215-219 calls app.pit_contract only when "
                          "pit_contract_version is not None; PredictRequest defaults it to None (probe "
-                         "predict_pit_contract_none) and the Worker does not send it."
+                         "predict_pit_contract_none) and the Worker does not send it, so legacy artifacts "
+                         "without a recorded version skip it. However, _feature_view (batch_prediction.py:400-419) "
+                         "calls _latest_feature_row with the artifact's recorded version or reads that version's "
+                         "prep; feature_windows and its three companion symbols (NEW-75, tech_obv window) are "
+                         "active for versioned models and are not proven unchanged for them."
                    for name in ("CONTRACT_VERSION", "_FILES", "load", "feature_lags", "_FEATURE_LAGS_SHA256",
                                 "feature_windows", "_WINDOW_FILES", "_FEATURE_WINDOWS_SHA256", "_WINDOWED_FEATURES",
                                 "feature_definitions", "_DEFINITION_FILES", "_FEATURE_DEFINITIONS_SHA256",
                                 "_DEFINED_FEATURES")})
-    proven.update({name: "ml-service/app/universal_training.py:724-727 hashes the contract only when "
+    proven.update({name: "ml-service/app/universal_training.py:812-817 hashes the contract only when "
                          "req.pit_contract_version is not None (probe prep_pit_contract_none). " + r33_only
                    for name in ("APPROVAL_KEYS", "canonical_sha256", "content_sha256")})
-    # C28-02 P2: per-artifact PIT views and PIT TimeXer daily prep act only for an artifact that records a version.
-    views = ("ml-service/app/batch_prediction.py:312-316 keeps only contexts whose pit_views is non-empty, and "
-             "_feature_view (:346-365) fills pit_views only for a version other than the request's; a legacy "
-             "artifact (no recorded version) on a request without one never does (probe serving_pit_views). :1066 "
-             "and :1373 add pit_serving only when _pit_serving_metrics is non-empty (probe serving_pit_metrics).")
+    # C28-02 P2: per-artifact PIT views and PIT daily prep act only for artifacts that record a version.
+    views = ("ml-service/app/batch_prediction.py:329-336 keeps only contexts whose pit_views is non-empty, and "
+             "_feature_view (:400-419) fills pit_views only for a version other than the request's; a legacy "
+             "artifact (no recorded version) on a request without one never does (probe serving_pit_views). :1451/:1462 "
+             "and :1733/:1774 add pit_serving only when _pit_serving_metrics is non-empty (probe serving_pit_metrics). "
+             "R33 versioned models do populate pit_views and emit pit_serving (outside this legacy-only proof).")
     proven.update({name: views for name in ("_record_pit_views", "_PIT_SERVING_TELEMETRY",
                                             "predict_stock_v2_batch_with_metrics",
                                             "_build_feature_model_batch_runtime_overrides",
                                             "predict_gnn_graphsage_batch")})
-    proven.update({name: ("ml-service/app/batch_prediction.py:333-338 calls it only for a built non-request "
-                          "view inside _pit_serving_metrics; legacy contexts have none (probe serving_pit_metrics).")
+    proven.update({name: ("ml-service/app/batch_prediction.py:383-396 calls it only for a built non-request "
+                          "view inside _pit_serving_metrics; legacy contexts have none (probe serving_pit_metrics). "
+                          "R33 versioned models execute this path, but it only records telemetry inside try/except "
+                          "and does not affect scores.")
                    for name in ("revision_mask_cells", "reported_quarter")})
-    proven["_registry_file"] = ("ml-service/app/pit_contract.py:47-74 is the path lookup load() already used; "
-                                "load runs only when pit_contract_version is not None (features/__init__.py:214-218).")
+    proven["_registry_file"] = ("ml-service/app/pit_contract.py:55-61 is the unchanged path lookup load() "
+                                "(:64-74) already used; load runs whenever pit_contract_version is not None "
+                                "(features/__init__.py:215-219), including per-artifact PIT views for versioned "
+                                "models (batch_prediction.py:400-419).")
     proven["_compute_pipeline_prediction_bundle"] = (
-        "ml-service/modal_app.py:1996-1998 adds pit_feature_sources to the TimeXer GPU input only when the request "
+        "ml-service/modal_app.py:2493-2495 adds pit_feature_sources to the TimeXer GPU input only when the request "
         "carries timexer_pit_feature_sources, which the controller sends only with a ready PIT TimeXer source "
-        "(daily_pipeline_v2._pit_feature_source_sets); otherwise the GPU stage input is unchanged.")
-    variants = ("ml-service/app/universal_training.py:1008-1009 returns prep_universal_batch(req) when req.pit_variants "
+        "(daily_pipeline_v2._pit_feature_source_sets); on days with a PIT TimeXer artifact the GPU input changes "
+        "(outside this legacy-only proof), otherwise it is unchanged.")
+    variants = ("ml-service/app/universal_training.py:1072-1073 returns prep_universal_batch(req) when req.pit_variants "
                 "is empty (default [], probe prep_pit_variants_none); deadline is read only for variants "
-                "(modal_app.py:2464-2484). The controller sends pit_variants only when a served TimeXer artifact "
-                "records a PIT version (ml-controller/services/pit_daily_sources.required_versions).")
+                "(modal_app.py:3113-3139). The controller sends pit_variants whenever any served model in the published "
+                "roster that reads daily feature prep (all published models except NEURALFORECAST_MODELS, plus TimeXer "
+                "in models/shadow/NAV candidates) records a PIT version "
+                "(ml-controller/services/pit_daily_sources.py:55-80 required_versions); that PIT variant path is "
+                "outside this legacy-only proof.")
     proven.update({name: variants for name in ("prep_universal_batch_with_variants", "prep_universal_batch_event")})
     proven["prep_universal_batch"] += " The Modal wrapper of the same name: " + variants
     servable = ("SERVABLE_MODELS = SUPPORTED_MODELS | R33_CHALLENGER_MODELS (alpha_model_roster.py); the membership "
-                "test differs only for a challenger alias, which no base pool, manifest or registry row names "
-                "(probe by_design:servable:*). ")
-    proven["_artifact_block_reason"] = "ml-service/app/serving_resolver.py:863 " + servable
-    proven["_model_pool_status"] = ("ml-service/app/batch_prediction.py:928 passes pool.get('model_order') to "
-                                    "_pool_model_order, as _require_model_pool_contract does (probe pool_order:*).")
+                "test differs only for a challenger alias, which was absent at the base revision (probe "
+                "by_design:servable:*) but is active in the live production roster (7 challenger aliases since "
+                "2026-12-07; live R33 challenger serving is outside this legacy-only proof). ")
+    proven["_artifact_block_reason"] = "ml-service/app/serving_resolver.py:879 " + servable
+    proven["_model_pool_status"] = ("ml-service/app/batch_prediction.py:1183-1210 imports _pool_model_order from "
+                                    "app.prediction_runtime (:1184) and passes pool.get('model_order') at :1210, "
+                                    "as _require_model_pool_contract does (probe pool_order:*).")
     proven["build_pool_from_frozen_manifest"] = (
-        "ml-service/app/serving_resolver.py:295-296 orders by serving_roster_order with the manifest's own "
+        "ml-service/app/serving_resolver.py:311-312 orders by serving_roster_order with the manifest's own "
         "active8_ensemble.model_order: an eight-model manifest returns the same order as model_order(complete=True) "
-        "(probe rosters model_order:*), an R33 manifest must equal its published roster; :320-321 adds "
-        "pool.model_order only for a non-eight roster, which the base runtime ignores (probe pool_order:core4_published).")
+        "(probe rosters model_order:*), an R33 manifest must equal its published roster; :336-340 adds "
+        "pool.model_order whenever order is not in (LEGACY_MODELS, TIMEXER_MODELS) (so an eight-name R33 roster also "
+        "sets pool.model_order), which the base runtime ignores (probe pool_order:core4_published).")
     proven["build_pool_from_champion_pointers"] = (
-        "ml-service/app/serving_resolver.py:1041-1043 adds pool.model_order only when required_models is an R33 "
+        "ml-service/app/serving_resolver.py:1078-1079 adds pool.model_order only when required_models is an R33 "
         "roster; an eight-model pool is unchanged (probe pool_order:legacy8/timexer8).")
     uncovered = [row for row in reachable_changes if row["symbol"] not in covered | set(proven)]
     report = {"schema_version": "r33-serving-parity-v1", "base": args.base, "static": static,

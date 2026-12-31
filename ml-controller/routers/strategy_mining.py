@@ -149,6 +149,11 @@ async def run_monthly_pymoo_strategy_mining(req: MonthlyPymooRunReq):
 async def _run_monthly_pymoo_strategy_mining_impl(req: MonthlyPymooRunReq):
     packet = await asyncio.to_thread(_preflight_packet, req)
     if packet["status"] != "preflight_ready":
+        if not req.dry_run:
+            raise HTTPException(
+                status_code=503,
+                detail=f"strategy_mining_preflight_blocked:{','.join(packet.get('errors') or ['unknown'])}",
+            )
         return packet
 
     execution_enabled = os.environ.get("STRATEGY_MINING_EXECUTION_ENABLED", "").strip().lower() in {"1", "true", "yes"}
@@ -166,6 +171,23 @@ async def _run_monthly_pymoo_strategy_mining_impl(req: MonthlyPymooRunReq):
 
     backend = os.environ.get("STRATEGY_MINING_BACKEND", "modal").strip().lower() or "modal"
     if backend != "cloud_run":
+        from services import kv_client
+        from services.pg_native_routing import (
+            DomainRoutingConfigError,
+            parse_domain_routing_raw,
+            routing_kv_key,
+        )
+
+        try:
+            research_routing_raw = await asyncio.to_thread(
+                lambda: kv_client.get(routing_kv_key("research"), timeout=5.0, strict=True)
+            )
+            parse_domain_routing_raw("research", research_routing_raw)
+        except DomainRoutingConfigError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from None
+        except Exception:
+            raise HTTPException(status_code=503, detail="routing_config_unreadable:research") from None
+
         now_tw = datetime.now(ZoneInfo("Asia/Taipei"))
         mining_run_date = req.run_date or now_tw.date().isoformat()
         run_id = req.run_id or (
@@ -178,6 +200,7 @@ async def _run_monthly_pymoo_strategy_mining_impl(req: MonthlyPymooRunReq):
                 "cadence": req.cadence,
                 "persist": req.persist,
                 "trigger_source": req.trigger_source,
+                "research_routing_raw": research_routing_raw,
             }, fire_and_forget=True)
         except Exception as exc:
             if backend in {"modal", "modal_only"}:

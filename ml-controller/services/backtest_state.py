@@ -75,6 +75,42 @@ class USMarketRow:
 
 REGIME_OBSERVATION_COLUMNS = ('run_date', 'state_json', 'state_checksum', 'computed_at', 'recorded_at')
 
+# Card #955 Batch 955-b3 (Phase 1 PG-native SQL — additive, not wired into live execution).
+# Shared tables: market.market_regime_state_revisions_v1, market.market_regime_state_history_v1,
+# core.market_risk, market.market_breadth, market.us_market_signals, learning.predictions (read-only).
+BACKTEST_STATE_REGIME_OBSERVATIONS_PG_SQL = (
+    "SELECT run_date, state_json, state_checksum, computed_at, recorded_at "
+    "FROM market.market_regime_state_revisions_v1 WHERE run_date <= $1 "
+    "UNION ALL "
+    "SELECT run_date, state_json, state_checksum, computed_at, persisted_at AS recorded_at "
+    "FROM market.market_regime_state_history_v1 WHERE run_date <= $2 "
+    "ORDER BY run_date ASC"
+)
+
+BACKTEST_STATE_MARKET_RISK_PG_SQL = (
+    "SELECT date, risk_level, risk_score, vix, foreign_consecutive_sell, "
+    "twii_vol20, bull_alignment_pct "
+    "FROM core.market_risk WHERE date BETWEEN $1 AND $2 ORDER BY date ASC"
+)
+
+BACKTEST_STATE_MARKET_BREADTH_PG_SQL = (
+    "SELECT date, bull_alignment_pct, advance_ratio, new_high_count, new_low_count "
+    "FROM market.market_breadth WHERE date BETWEEN $1 AND $2 ORDER BY date ASC"
+)
+
+BACKTEST_STATE_US_MARKET_PG_SQL = (
+    "SELECT date, gspc_return, sox_return, sentiment "
+    "FROM market.us_market_signals WHERE date BETWEEN $1 AND $2 ORDER BY date ASC"
+)
+
+BACKTEST_STATE_VERIFIED_PREDICTIONS_PG_SQL = (
+    "SELECT id, generated_at, direction_correct, verified_at, verification_label_known_date "
+    "FROM learning.predictions "
+    "WHERE generated_at BETWEEN $1 AND $2 "
+    "AND direction_correct IN (0, 1) "
+    "ORDER BY generated_at ASC, id ASC"
+)
+
 
 def _instant(value: Any) -> datetime:
     parsed = datetime.fromisoformat(str(value).replace('Z', '+00:00'))

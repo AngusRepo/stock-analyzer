@@ -20,7 +20,7 @@ import { markRowImageStatement } from './learningMirrorRecorder'
 import {
   DECISION_LOG_FLOOR_DATASET,
   decisionLogDateReleased,
-  loadReleasedDateFloor,
+  loadReleasedDateFloorState,
 } from './learningReleasedDateFloor'
 import { readHistoricalHmmRegimeFamily } from './marketRegimeState'
 import { STRATEGY_AFFINITY_CHALLENGER_VERSION } from './multiStrategyPleRouter'
@@ -59,8 +59,175 @@ export const STRATEGY_0193_ID = 'alpha_miner_pymoo_nsga3_novelty_0193' as const
 export const NEUTRAL_MARKET_SIGNAL_UNAVAILABLE_REASON =
   'non_discriminative_feature_ref:us_sentiment_score:neutral_market_signal' as const
 export const NEUTRAL_RELABEL_MIN_SIGNAL_DATE = '2026-10-30' as const
+export const NEUTRAL_RELABEL_MIN_TRADING_DAYS_ABOVE_FLOOR = 5
 export const NEUTRAL_RELABEL_MAX_DATES_PER_REQUEST = 5
 export const NEUTRAL_RELABEL_MAX_NIGHTLY_DATES = 7
+
+export interface NeutralRelabelFloorGuardResult {
+  ok: boolean
+  kind: 'ok' | 'below_floor' | 'too_close_to_floor' | 'floor_unavailable'
+  floor: string | null
+  tradingDaysAboveFloor: number | null
+  reason: string | null
+}
+
+/**
+ * Board #1036: Fail-closed released-floor & 5-trading-day safety margin guard for relabel.
+ * - Rejects if signalDate < NEUTRAL_RELABEL_MIN_SIGNAL_DATE or strictly below released floor.
+ * - Rejects (fail-closed, NEVER allows) if the released floor cannot be read or is missing.
+ * - Rejects if fewer than `minTradingDays` (default 5) trading sessions exist in
+ *   `market_trading_sessions` between `[releasedFloor, signalDate)`.
+ */
+export async function checkNeutralRelabelReleasedFloorGuard(
+  learningDb: D1Database,
+  marketDb: D1Database,
+  signalDate: string,
+  options: { minTradingDays?: number } = {},
+): Promise<NeutralRelabelFloorGuardResult> {
+  const minTradingDays = options.minTradingDays ?? NEUTRAL_RELABEL_MIN_TRADING_DAYS_ABOVE_FLOOR
+  if (signalDate < NEUTRAL_RELABEL_MIN_SIGNAL_DATE) {
+    return {
+      ok: false,
+      kind: 'below_floor',
+      floor: NEUTRAL_RELABEL_MIN_SIGNAL_DATE,
+      tradingDaysAboveFloor: null,
+      reason: `neutral_relabel_date_below_released_floor:${signalDate}:floor=${NEUTRAL_RELABEL_MIN_SIGNAL_DATE}`,
+    }
+  }
+  let floorState: { floor: string | null; receiptsTable: boolean }
+  try {
+    floorState = await loadReleasedDateFloorState(learningDb, DECISION_LOG_FLOOR_DATASET)
+  } catch (error) {
+    const detail = error instanceof Error ? error.message.slice(0, 160) : String(error).slice(0, 160)
+    return {
+      ok: false,
+      kind: 'floor_unavailable',
+      floor: null,
+      tradingDaysAboveFloor: null,
+      reason: `neutral_relabel_released_floor_unavailable:${signalDate}:${detail || 'read_failed'}`,
+    }
+  }
+  if (!floorState.receiptsTable) {
+    return {
+      ok: false,
+      kind: 'floor_unavailable',
+      floor: null,
+      tradingDaysAboveFloor: null,
+      reason: `neutral_relabel_released_floor_unavailable:${signalDate}:receipts_table_missing`,
+    }
+  }
+  if (!floorState.floor) {
+    return {
+      ok: false,
+      kind: 'floor_unavailable',
+      floor: null,
+      tradingDaysAboveFloor: null,
+      reason: `neutral_relabel_released_floor_unavailable:${signalDate}:floor_marker_missing`,
+    }
+  }
+  const releasedFloor = floorState.floor
+  if (decisionLogDateReleased(signalDate, releasedFloor)) {
+    return {
+      ok: false,
+      kind: 'below_floor',
+      floor: releasedFloor,
+      tradingDaysAboveFloor: 0,
+      reason: `neutral_relabel_date_below_released_floor:${signalDate}:floor=${releasedFloor}`,
+    }
+  }
+  let tradingDaysAboveFloor: number
+  try {
+    const row = await marketDb.prepare(`
+      SELECT COUNT(*) AS trading_days
+        FROM market_trading_sessions
+       WHERE session_date >= ? AND session_date < ?
+    `).bind(releasedFloor, signalDate).first<{ trading_days: number | string | null }>()
+    const parsed = Number(row?.trading_days)
+    if (!row || !Number.isFinite(parsed) || parsed < 0) {
+      return {
+        ok: false,
+        kind: 'floor_unavailable',
+        floor: releasedFloor,
+        tradingDaysAboveFloor: null,
+        reason: `neutral_relabel_released_floor_buffer_unavailable:${signalDate}:floor=${releasedFloor}:invalid_session_count`,
+      }
+    }
+    tradingDaysAboveFloor = Math.floor(parsed)
+  } catch (error) {
+    const detail = error instanceof Error ? error.message.slice(0, 160) : String(error).slice(0, 160)
+    return {
+      ok: false,
+      kind: 'floor_unavailable',
+      floor: releasedFloor,
+      tradingDaysAboveFloor: null,
+      reason: `neutral_relabel_released_floor_buffer_unavailable:${signalDate}:floor=${releasedFloor}:${detail || 'session_query_failed'}`,
+    }
+  }
+  if (tradingDaysAboveFloor < minTradingDays) {
+    return {
+      ok: false,
+      kind: 'too_close_to_floor',
+      floor: releasedFloor,
+      tradingDaysAboveFloor,
+      reason:
+        `neutral_relabel_too_close_to_released_floor:${signalDate}`
+        + `:floor=${releasedFloor}:trading_days=${tradingDaysAboveFloor}:min_required=${minTradingDays}`,
+    }
+  }
+  return {
+    ok: true,
+    kind: 'ok',
+    floor: releasedFloor,
+    tradingDaysAboveFloor,
+    reason: null,
+  }
+}
+
+async function checkNeutralRestoreReleasedFloorGuard(
+  learningDb: D1Database,
+  signalDate: string,
+): Promise<{ ok: boolean; floor: string | null; reason: string | null }> {
+  if (signalDate < NEUTRAL_RELABEL_MIN_SIGNAL_DATE) {
+    return {
+      ok: false,
+      floor: NEUTRAL_RELABEL_MIN_SIGNAL_DATE,
+      reason: `neutral_restore_date_below_released_floor:${signalDate}:floor=${NEUTRAL_RELABEL_MIN_SIGNAL_DATE}`,
+    }
+  }
+  let floorState: { floor: string | null; receiptsTable: boolean }
+  try {
+    floorState = await loadReleasedDateFloorState(learningDb, DECISION_LOG_FLOOR_DATASET)
+  } catch (error) {
+    const detail = error instanceof Error ? error.message.slice(0, 160) : String(error).slice(0, 160)
+    return {
+      ok: false,
+      floor: null,
+      reason: `neutral_restore_released_floor_unavailable:${signalDate}:${detail || 'read_failed'}`,
+    }
+  }
+  if (!floorState.receiptsTable) {
+    return {
+      ok: false,
+      floor: null,
+      reason: `neutral_restore_released_floor_unavailable:${signalDate}:receipts_table_missing`,
+    }
+  }
+  if (!floorState.floor) {
+    return {
+      ok: false,
+      floor: null,
+      reason: `neutral_restore_released_floor_unavailable:${signalDate}:floor_marker_missing`,
+    }
+  }
+  if (decisionLogDateReleased(signalDate, floorState.floor)) {
+    return {
+      ok: false,
+      floor: floorState.floor,
+      reason: `neutral_restore_date_below_released_floor:${signalDate}:floor=${floorState.floor}`,
+    }
+  }
+  return { ok: true, floor: floorState.floor, reason: null }
+}
 
 /**
  * TW 01:00–07:00 learning D1 write-freeze window (SPEC §5.3 #3 / CR S5).
@@ -98,6 +265,7 @@ export function isDeterministicNeutralRelabelAbort(abortReason: string | null | 
   const deterministicPrefixes = [
     'neutral_relabel_invalid_signal_date:',
     'neutral_relabel_date_below_released_floor:',
+    'neutral_relabel_too_close_to_released_floor:',
     'neutral_relabel_canonical_run_missing:',
     'neutral_relabel_matrix_run_not_ready:',
     'neutral_relabel_unsupported_source_labeler:',
@@ -123,6 +291,18 @@ export function isDeterministicNeutralRelabelAbort(abortReason: string | null | 
     'neutral_restore_decision_count_mismatch:',
   ]
   if (deterministicPrefixes.some((prefix) => reason.startsWith(prefix))) return true
+  // Only missing receipts table / missing floor marker / invalid session count are non-retryable;
+  // transient D1 read/busy failures before any write remain retryable on UPDATE_QUEUE.
+  if (
+    (
+      reason.startsWith('neutral_relabel_released_floor_unavailable:')
+      || reason.startsWith('neutral_relabel_released_floor_buffer_unavailable:')
+      || reason.startsWith('neutral_restore_released_floor_unavailable:')
+    )
+    && /:(receipts_table_missing|floor_marker_missing|invalid_session_count)(?:$|:)/.test(reason)
+  ) {
+    return true
+  }
   if (
     (reason.startsWith('neutral_relabel_r2_source_read_failed:') || reason.startsWith('neutral_relabel_funnel_read_failed:'))
     && /checksum_mismatch|missing|invalid|mismatch/.test(reason)
@@ -1759,14 +1939,11 @@ export async function runStrategyNeutralRelabelForDate(
   const opsDb = databaseForDataDomain(env as Bindings, 'ops')
   const marketDb = databaseForDataDomain(env as Bindings, 'market')
 
-  // Enforce Wei 2026-12-14 AQ-1 scope (2026-10-30 onward) AND live released floor.
-  const releasedFloor = await loadReleasedDateFloor(learningDb, DECISION_LOG_FLOOR_DATASET)
-  if (signalDate < NEUTRAL_RELABEL_MIN_SIGNAL_DATE || decisionLogDateReleased(signalDate, releasedFloor)) {
-    return abortedRelabelReport(
-      signalDate,
-      dryRun,
-      `neutral_relabel_date_below_released_floor:${signalDate}:floor=${releasedFloor ?? NEUTRAL_RELABEL_MIN_SIGNAL_DATE}`,
-    )
+  // Enforce Wei 2026-12-14 AQ-1 scope (2026-10-30 onward), live released floor (fail-closed),
+  // AND Board #1036 5-trading-day safety margin before any R2 read or recomputation.
+  const entryFloorGuard = await checkNeutralRelabelReleasedFloorGuard(learningDb, marketDb, signalDate)
+  if (!entryFloorGuard.ok) {
+    return abortedRelabelReport(signalDate, dryRun, entryFloorGuard.reason)
   }
 
   const producerRunId = await loadCanonicalProducerRunId(opsDb, signalDate)
@@ -2293,6 +2470,30 @@ export async function runStrategyNeutralRelabelForDate(
 
   if (dryRun) return baseReport
 
+  // Board #1036: Re-read live released floor & 5-trading-day safety margin right at write time
+  // so a concurrent retention drain that advanced the floor during R2 streaming/recompute aborts
+  // cleanly before mutating matrix, references, decision_log, or rebuild_runs_v5.
+  const preWriteFloorGuard = await checkNeutralRelabelReleasedFloorGuard(learningDb, marketDb, signalDate)
+  if (!preWriteFloorGuard.ok) {
+    return abortedRelabelReport(signalDate, dryRun, preWriteFloorGuard.reason, {
+      producer_run_id: producerRunId,
+      raw_signal_source: rawSignalSource,
+      from_labeler_version: fromLabeler,
+      chunk_count: r2Stats.chunkCount,
+      r2_read_bytes: r2Stats.r2ReadBytes,
+      reference_symbols: references.length,
+      recomputed_cells: recomputedMatrix.length,
+      s0193_newly_evaluable: invariantAudit.s0193NewlyEvaluable,
+      s0193_new_hits: invariantAudit.s0193NewHits,
+      s0193_hit_changed_symbols: invariantAudit.s0193HitChangedSymbols.size,
+      other_strategy_diffs: invariantAudit.otherStrategyDiffs,
+      day_level_overlap_recomputed_strategies: invariantAudit.dayLevelOverlapRecomputedStrategies,
+      day_level_position_weight_recomputed_strategies: invariantAudit.dayLevelPositionWeightRecomputedStrategies,
+      estimated_write_rows: estimatedWrites,
+      selection_delta: selectionDelta,
+    })
+  }
+
   // Apply mode: atomic replacement of matrix + reference labeler + run header (updated_at + summary_*).
   const replaced = await replaceSelectionEvidenceV4ForRelabel(learningDb, {
     signalDate,
@@ -2555,13 +2756,9 @@ export async function runStrategyNeutralRestoreForDate(
 
   const learningDb = databaseForDataDomain(env as Bindings, 'learning')
   const opsDb = databaseForDataDomain(env as Bindings, 'ops')
-  const releasedFloor = await loadReleasedDateFloor(learningDb, DECISION_LOG_FLOOR_DATASET)
-  if (signalDate < NEUTRAL_RELABEL_MIN_SIGNAL_DATE || decisionLogDateReleased(signalDate, releasedFloor)) {
-    return abortedRestoreReport(
-      signalDate,
-      dryRun,
-      `neutral_restore_date_below_released_floor:${signalDate}:floor=${releasedFloor ?? NEUTRAL_RELABEL_MIN_SIGNAL_DATE}`,
-    )
+  const entryRestoreFloorGuard = await checkNeutralRestoreReleasedFloorGuard(learningDb, signalDate)
+  if (!entryRestoreFloorGuard.ok) {
+    return abortedRestoreReport(signalDate, dryRun, entryRestoreFloorGuard.reason)
   }
 
   const directPayload = options.restorePayload ?? null
@@ -2828,6 +3025,20 @@ export async function runStrategyNeutralRestoreForDate(
   }
   if (dryRun) return baseReport
 
+  // Board #1036: Re-read live released floor right before mutating D1 in restore mode.
+  const preWriteRestoreFloorGuard = await checkNeutralRestoreReleasedFloorGuard(learningDb, signalDate)
+  if (!preWriteRestoreFloorGuard.ok) {
+    return abortedRestoreReport(signalDate, dryRun, preWriteRestoreFloorGuard.reason, {
+      producer_run_id: producerRunId,
+      from_labeler_version: clean(currentRun.labeler_version),
+      to_labeler_version: targetLabeler,
+      matrix_cells_to_restore: matrixRowCount,
+      s0193_evaluable_to_revert: s0193EvaluableToRevert,
+      s0193_hits_to_revert: s0193HitsToRevert,
+      decision_log_rows_to_restore: decisionLogRows.length,
+    })
+  }
+
   const challengerVersion = firstChallengerVersion ?? STRATEGY_AFFINITY_CHALLENGER_VERSION
   const replaced = await replaceSelectionEvidenceV4ForRelabel(learningDb, {
     signalDate,
@@ -2899,3 +3110,262 @@ export async function runStrategyNeutralRestoreForDate(
     },
   }
 }
+
+
+// ── Card #954 (P1 learning Batch 3): PG-native SQL & locks (additive; D1 unchanged) ──
+//
+// CRITICAL Cross-Batch Lock Alignment (PR #930 / `954-b2` `worker/src/lib/strategyLearning.ts`):
+//   `learning:strategy_decision_grid_repair:<signal_date>`: shared 64-bit advisory lock across
+//   ALL per-date writers to `learning.strategy_decision_log` and `learning.strategy_evidence_rebuild_runs_v5`:
+//     - worker/src/lib/strategyLearning.ts (954-b2): STRATEGY_DECISION_LOG_UPSERT_PG_SQL,
+//       strategyDecisionGridRepairUpsertPgSql, STRATEGY_V5_REBUILD_UPDATE_DECISION_LOG_PG_SQL
+//     - worker/src/lib/strategyNeutralRelabel.ts (954-b3): STRATEGY_NEUTRAL_RELABEL_UPDATE_DECISION_LOG_PG_SQL,
+//       STRATEGY_NEUTRAL_RELABEL_RESTORE_DECISION_LOG_PG_SQL, STRATEGY_NEUTRAL_RELABEL_MARK_REBUILD_PENDING_PG_SQL
+//     - worker/src/lib/legacyStrategyEvidenceMigration.ts (954-b6)
+//     - worker/src/lib/retentionExactRows.ts (957-b2) / worker/src/lib/auditJsonArchive.ts (955-b3)
+//
+// Transaction lock sequence (READ COMMITTED):
+//   1. STRATEGY_NEUTRAL_RELABEL_LOCK_TIMEOUT_PG_SQL (`SET LOCAL lock_timeout = '5s'`)
+//   2. STRATEGY_NEUTRAL_RELABEL_LOCK_GRID_REPAIR_PG_SQL (`learning:strategy_decision_grid_repair:<signal_date>`)
+//   3. Standalone row-locks (`ORDER BY ... FOR UPDATE`):
+//      - STRATEGY_NEUTRAL_RELABEL_ROW_LOCK_DECISION_LOG_PG_SQL before decision_log UPDATE
+//      - STRATEGY_NEUTRAL_RELABEL_ROW_LOCK_REBUILD_RUN_PG_SQL before rebuild_runs_v5 UPDATE
+//   4. Uses `sv_compat.json_patch_jsonb` (RFC 7396 recursive merge from
+//      `scripts/cloudsql/pg_migrations/sv_compat/0002_add_sqlite_json_patch.sql`) with
+//      single-pass JSONB parsing of `evidence_json` (Rule #7 + Rule #8 / Card #979).
+
+const PG_NOW_UTC_EXPR = "to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')"
+
+export const STRATEGY_NEUTRAL_RELABEL_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+
+export const STRATEGY_NEUTRAL_RELABEL_LOCK_GRID_REPAIR_PG_SQL =
+  "SELECT pg_advisory_xact_lock(hashtextextended('learning:strategy_decision_grid_repair:' || $1::text, 0))"
+
+export const STRATEGY_NEUTRAL_RELABEL_ROW_LOCK_DECISION_LOG_PG_SQL = `
+SELECT decision_id
+  FROM learning.strategy_decision_log
+ WHERE date = $1
+   AND symbol = $2
+   AND strategy_id = $3
+   AND strategy_version = $4
+ ORDER BY decision_id ASC
+   FOR UPDATE
+`.trim()
+
+export const STRATEGY_NEUTRAL_RELABEL_ROW_LOCK_REBUILD_RUN_PG_SQL = `
+SELECT signal_date
+  FROM learning.strategy_evidence_rebuild_runs_v5
+ WHERE signal_date = $1
+ ORDER BY signal_date ASC
+   FOR UPDATE
+`.trim()
+
+export const STRATEGY_NEUTRAL_RELABEL_CANONICAL_PRODUCER_PG_SQL = `
+SELECT run_id
+  FROM ops.canonical_run_heads
+ WHERE logical_run_key = $1
+ ORDER BY logical_run_key ASC
+ LIMIT 1
+`.trim()
+
+export const STRATEGY_NEUTRAL_RELABEL_READY_RUN_HEADER_PG_SQL = `
+SELECT producer_run_id, signal_date, status, reference_candidate_count,
+       strategy_count, expected_cell_count, persisted_cell_count,
+       strategy_registry_checksum, labeler_version, reference_contract_version,
+       evidence_artifact_id, payload_checksum, promotion_attempt_id,
+       created_at, updated_at
+  FROM learning.strategy_label_matrix_runs_v4
+ WHERE signal_date = $1
+   AND producer_run_id = $2
+   AND status = 'ready'
+ ORDER BY sv_compat.sqlite_datetime(updated_at) DESC NULLS LAST, producer_run_id ASC
+ LIMIT 1
+`.trim()
+
+export const STRATEGY_NEUTRAL_RELABEL_REFERENCE_DELTA_PAGE_PG_SQL = `
+SELECT symbol, strategy_selected, strategy_router_score, strategy_challenger_route_score
+  FROM learning.selection_reference_snapshots_v1
+ WHERE signal_date = $1
+   AND producer_run_id = $2
+   AND hard_gate_passed = 1
+   AND symbol > $3
+ ORDER BY symbol ASC
+ LIMIT 500
+`.trim()
+
+export const STRATEGY_NEUTRAL_RELABEL_REFERENCE_SYMBOLS_PAGE_PG_SQL = `
+SELECT symbol
+  FROM learning.selection_reference_snapshots_v1
+ WHERE signal_date = $1
+   AND producer_run_id = $2
+   AND hard_gate_passed = 1
+   AND symbol > $3
+ ORDER BY symbol ASC
+ LIMIT 500
+`.trim()
+
+export const STRATEGY_NEUTRAL_RELABEL_DISTINCT_STRATEGIES_PG_SQL = `
+SELECT DISTINCT strategy_id, strategy_version, strategy_status
+  FROM learning.strategy_label_matrix_v4
+ WHERE signal_date = $1
+   AND producer_run_id = $2
+`.trim()
+
+export const STRATEGY_NEUTRAL_RELABEL_REFERENCE_ROWS_PAGE_PG_SQL = `
+SELECT signal_date, symbol, producer_run_id, stock_id, name, market_segment, sector,
+       strategy_selected, selection_stage, rejection_reason, score_v2, score_components,
+       feature_available, feature_rejection_reason,
+       strategy_labeler_version, strategy_affinity_version,
+       strategy_router_version, strategy_router_score,
+       strategy_challenger_affinity_version,
+       strategy_challenger_route_version, strategy_challenger_route_score,
+       strategy_registry_checksum, feature_contract_version, evidence_artifact_id
+  FROM learning.selection_reference_snapshots_v1
+ WHERE signal_date = $1
+   AND producer_run_id = $2
+   AND hard_gate_passed = 1
+   AND symbol > $3
+ ORDER BY symbol ASC
+ LIMIT 500
+`.trim()
+
+export const STRATEGY_NEUTRAL_RELABEL_STREAM_MATRIX_PAGE_PG_SQL = `
+SELECT signal_date, symbol, producer_run_id, strategy_id, strategy_version,
+       strategy_status, alpha_bucket, family_id, production_owner,
+       strategy_hit, pre_regime_setup_hit, regime_eligible, formal_veto_reason,
+       counterfactual_affinity, counterfactual_production_effect,
+       weak_label, affinity, affinity_version, match_strength,
+       threshold_margin, affinity_evidence_count, position_weight,
+       challenger_affinity, challenger_affinity_version, challenger_position_weight,
+       overlap, evaluable, evaluability_status, unavailable_reason,
+       labeler_version, strategy_registry_checksum
+  FROM learning.strategy_label_matrix_v4
+ WHERE signal_date = $1
+   AND producer_run_id = $2
+   AND (symbol, strategy_id, strategy_version) > ($3, $4, $5)
+ ORDER BY symbol ASC, strategy_id ASC, strategy_version ASC
+ LIMIT $6
+`.trim()
+
+export const STRATEGY_NEUTRAL_RELABEL_RESTORE_MATRIX_SUMMARY_PAGE_PG_SQL = `
+SELECT symbol, strategy_id, strategy_version, evaluable, strategy_hit
+  FROM learning.strategy_label_matrix_v4
+ WHERE signal_date = $1
+   AND producer_run_id = $2
+   AND (symbol, strategy_id, strategy_version) > ($3, $4, $5)
+ ORDER BY symbol ASC, strategy_id ASC, strategy_version ASC
+ LIMIT $6
+`.trim()
+
+export const STRATEGY_NEUTRAL_RELABEL_CANONICAL_SCREENER_ARTIFACT_PG_SQL = `
+SELECT a.artifact_id, a.r2_key, a.checksum, a.created_at, a.schema_version,
+       a.producer_run_id, a.business_date, p.canonical_at
+  FROM ops.pipeline_runs p
+  JOIN ops.run_artifacts a
+    ON a.producer_run_id = p.run_id
+   AND a.business_date = p.business_date
+ WHERE p.run_id = $1
+   AND p.business_date = $2
+   AND p.domain = 'screener'
+   AND p.canonical_at IS NOT NULL
+   AND p.status IN ('canonical', 'superseded')
+   AND a.domain = 'screener_funnel'
+   AND a.status = 'ready'
+   AND a.checksum_verified_at IS NOT NULL
+   AND a.payload_deleted_at IS NULL
+ ORDER BY CASE WHEN a.artifact_id = p.artifact_id THEN 0 ELSE 1 END,
+          a.created_at DESC,
+          a.legacy_rowid ASC
+ LIMIT 1
+`.trim()
+
+export const STRATEGY_NEUTRAL_RELABEL_SPECS_READONLY_PG_SQL = `
+SELECT strategy_id, version, name, status, owner, alpha_bucket,
+       family_id, variant_id, owner_type, promotion_status,
+       supported_regimes_json, thesis, thresholds_json, candidate_policy_json,
+       risk_notes_json, source_refs_json, created_by, created_at, updated_at
+  FROM learning.strategy_spec_registry
+ WHERE status IN ('research', 'shadow', 'candidate', 'active', 'retired')
+ ORDER BY CASE status
+   WHEN 'active' THEN 0
+   WHEN 'candidate' THEN 1
+   WHEN 'shadow' THEN 2
+   WHEN 'research' THEN 3
+   ELSE 4
+ END, strategy_id ASC, updated_at DESC, legacy_rowid ASC
+`.trim()
+
+export const STRATEGY_NEUTRAL_RELABEL_MARK_REBUILD_PENDING_PG_SQL = `
+UPDATE learning.strategy_evidence_rebuild_runs_v5
+   SET status = 'pending',
+       blocker_reason = NULL,
+       updated_at = ${PG_NOW_UTC_EXPR}
+ WHERE signal_date = $1
+`.trim()
+
+export const STRATEGY_NEUTRAL_RELABEL_UPDATE_DECISION_LOG_PG_SQL = `
+UPDATE learning.strategy_decision_log AS d
+   SET evaluable = $1,
+       evaluability_status = $2,
+       unavailable_reason = $3,
+       evaluation_contract_version = 'strategy-evaluation-v2',
+       matched = $4,
+       match_score = $5,
+       reason_code = $6,
+       evidence_json = sv_compat.json_patch_jsonb(
+         src.ev_json,
+         jsonb_build_object(
+           'neutral_relabel',
+           jsonb_build_object(
+             'from_labeler', COALESCE(
+               CASE WHEN $7::integer = 1
+                 THEN NULLIF(src.ev_json #>> '{neutral_relabel,from_labeler}', '')
+                 ELSE NULL END,
+               $8::text
+             ),
+             'to_labeler', $9::text,
+             'run_id', COALESCE(
+               CASE WHEN $10::integer = 1
+                 THEN NULLIF(src.ev_json #>> '{neutral_relabel,run_id}', '')
+                 ELSE NULL END,
+               $11::text
+             )
+           )
+         )
+       )::text
+  FROM (
+    SELECT decision_id,
+           CASE WHEN sv_compat.json_valid(evidence_json)
+                THEN evidence_json::jsonb
+                ELSE '{}'::jsonb END AS ev_json
+      FROM learning.strategy_decision_log
+     WHERE date = $12
+       AND symbol = $13
+       AND strategy_id = $14
+       AND strategy_version = $15
+  ) AS src
+ WHERE d.decision_id = src.decision_id
+`.trim()
+
+export const STRATEGY_NEUTRAL_RELABEL_RESTORE_DECISION_LOG_PG_SQL = `
+UPDATE learning.strategy_decision_log
+   SET evaluable = $1,
+       evaluability_status = $2,
+       unavailable_reason = $3,
+       evaluation_contract_version = $4,
+       matched = $5,
+       match_score = $6,
+       reason_code = $7,
+       evidence_json = $8
+ WHERE date = $9
+   AND symbol = $10
+   AND strategy_id = $11
+   AND strategy_version = $12
+`.trim()
+
+export const STRATEGY_NEUTRAL_RELABEL_FLOOR_BUFFER_TRADING_DAYS_PG_SQL = `
+SELECT COUNT(*) AS trading_days
+  FROM market.market_trading_sessions
+ WHERE session_date >= $1
+   AND session_date < $2
+`.trim()

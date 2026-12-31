@@ -323,7 +323,7 @@ test('parity + read-only: normal, P1 scale, P1 halt, P5 trigger, P8 abs-only, P8
     assert.equal(scaleState.p8.status, 'ok')
     assert.equal(scaleState.p9.status, 'ok')
 
-    // ── 3) P1 halt + P9 latched (even after intraday bounce) + stop_day_freeze
+    // ── 3) P1 halt + P9 latched (even after intraday bounce)
     await rawPaperDb.prepare('DELETE FROM paper_daily_snapshots').run()
     await insertSnapshots(rawPaperDb, [
       { date: '2026-12-17', nav: 1050000 },
@@ -336,9 +336,6 @@ test('parity + read-only: normal, P1 scale, P1 halt, P5 trigger, P8 abs-only, P8
     ).run()
     const { kv: kvHalt } = makeReadOnlyKv({
       ...baseKvEntries,
-      'paper:stop_day_freeze:2026-12-22': JSON.stringify({
-        date: '2026-12-22', trigger_symbol: '3017', category: 'HardStop', set_at: '2026-12-22T02:52:00.000Z',
-      }),
     })
     const haltState = await loadAccountRiskState({ paperDb, coreDb, kv: kvHalt, accountId: 1, nowMs: INTRADAY_NOW_MS })
     const rtP1Halt = await checkP1Mdd(paperDb, tradingCfg, deps, cutoff.snapshotsBefore, riskCfg)
@@ -357,8 +354,7 @@ test('parity + read-only: normal, P1 scale, P1 halt, P5 trigger, P8 abs-only, P8
     assert.equal(haltState.overall.p9_target_exposure_pct, 0)
     assert.equal(haltState.overall.de_risk_existing_positions, true)
     assert.deepEqual(haltState.overall.halt_layers, ['P1', 'P9'])
-    assert.equal(haltState.stop_day_freeze.active, true)
-    assert.equal(haltState.stop_day_freeze.trigger_symbol, '3017')
+    assert.equal('stop_day_freeze' in haltState, false)
 
     // ── 4) P8 dollar-only (hit_abs=true, hit_pct=false) ──────────────────────
     // Previous NAV = 2,000,000, current = 1,965,000 -> pnl = -35,000 (<= -30,000), pct = -1.75% (> -3%)
@@ -572,18 +568,21 @@ test('read-failure isolation: breaking each layer individually -> fail_closed, s
       assert.equal(isAccountRiskStateCacheable(res), false)
     }
 
-    // 6) Break stop_day_freeze (kv.get throws for freeze key)
+    // 6) Verify paper:stop_day_freeze:* is never read (Card #1013 A.1)
     {
+      let freezeReadCount = 0
       const { kv } = makeReadOnlyKv(baseEntries, {
         onGet(key) {
-          if (key.startsWith('paper:stop_day_freeze:')) throw new Error('kv_freeze_outage')
+          if (key.startsWith('paper:stop_day_freeze:')) {
+            freezeReadCount += 1
+            throw new Error('kv_freeze_should_never_be_read')
+          }
         },
       })
       const res = await loadAccountRiskState({ paperDb: wrapReadOnlyDb(rawPaperDb), coreDb, kv, accountId: 1, nowMs: INTRADAY_NOW_MS })
-      assert.equal(res.stop_day_freeze.status, 'error')
-      assert.match(res.stop_day_freeze.error ?? '', /kv_stop_day_freeze_read_failed/)
-      assert.equal(res.overall.account_exposure_scale, 0.5) // unchanged
-      assert.equal(isAccountRiskStateCacheable(res), false)
+      assert.equal(freezeReadCount, 0)
+      assert.equal('stop_day_freeze' in res, false)
+      assert.equal(isAccountRiskStateCacheable(res), true)
     }
   } finally {
     await mf.dispose()

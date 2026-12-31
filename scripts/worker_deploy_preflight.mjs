@@ -1,5 +1,19 @@
+import { existsSync, readFileSync } from 'node:fs'
+
 export const PRODUCTION_WORKER_HEALTH_URL = 'https://stockvision-worker.angus-solo-dev.workers.dev/api/health'
 export const PRODUCTION_PAGES_PROVENANCE_URL = 'https://stockvision-frontend.pages.dev/production-provenance.json'
+
+export const PG_PREFLIGHT_DOMAINS = Object.freeze([
+  'core',
+  'market',
+  'research',
+  'execution',
+  'ops',
+  'paper',
+  'learning',
+])
+
+const PG_PREFLIGHT_DOMAIN_SET = new Set(PG_PREFLIGHT_DOMAINS)
 
 // CD-NEW-22: D1 occasionally answers a read-only preflight query with transient error 7403.
 // Retry ONLY when every Cloudflare error code in the failure output is 7403, under strict
@@ -185,4 +199,164 @@ export async function assertWorkerDeployGuardUnchanged(baseline, options) {
 
 export async function assertPagesDeployGuardUnchanged(baseline, options) {
   return requireUnchanged(baseline, await capturePagesDeployGuard(options))
+}
+
+function assertKnownDomain(domain, source) {
+  const clean = String(domain ?? '').trim().toLowerCase()
+  if (!PG_PREFLIGHT_DOMAIN_SET.has(clean)) {
+    throw new Error(`unknown PG cutover domain ${JSON.stringify(domain)} from ${source}`)
+  }
+  return clean
+}
+
+function parseCliOption(argv, flag) {
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = String(argv[i] ?? '')
+    if (arg === flag) {
+      if (i + 1 >= argv.length) throw new Error(`${flag} requires a value`)
+      return String(argv[i + 1])
+    }
+    if (arg.startsWith(`${flag}=`)) {
+      return arg.slice(flag.length + 1)
+    }
+  }
+  return ''
+}
+
+export function resolvePgCutoverDomains({
+  argv = process.argv.slice(2),
+  env = process.env,
+  retiredDomainsPath = null,
+} = {}) {
+  const domains = new Set()
+
+  // 1. Retired D1 domains from scripts/d1/retired_domains.json (SPEC §9)
+  if (retiredDomainsPath && existsSync(retiredDomainsPath)) {
+    let raw
+    try {
+      raw = JSON.parse(readFileSync(retiredDomainsPath, 'utf8'))
+    } catch (error) {
+      throw new Error(`invalid JSON in ${retiredDomainsPath}: ${error?.message ?? error}`)
+    }
+    if (!Array.isArray(raw)) {
+      throw new Error(`retired_domains.json must be a JSON array: ${retiredDomainsPath}`)
+    }
+    for (const item of raw) {
+      domains.add(assertKnownDomain(item, 'retired_domains.json'))
+    }
+  }
+
+  // 2. Explicit --pg-domains CLI flag or DEPLOY_PG_DOMAINS env var
+  const rawDomains = parseCliOption(argv, '--pg-domains') || String(env?.DEPLOY_PG_DOMAINS ?? '').trim()
+  if (rawDomains) {
+    for (const part of rawDomains.split(',')) {
+      const trimmed = part.trim()
+      if (trimmed) domains.add(assertKnownDomain(trimmed, '--pg-domains / DEPLOY_PG_DOMAINS'))
+    }
+  }
+
+  // 3. Explicit routing receipt JSON (`db:routing:v1:<domain> == 'pg_native'`)
+  const receiptPath = parseCliOption(argv, '--pg-routing-receipt') || String(env?.DEPLOY_PG_ROUTING_RECEIPT ?? '').trim()
+  if (receiptPath) {
+    if (!existsSync(receiptPath)) {
+      throw new Error(`PG routing receipt not found: ${receiptPath}`)
+    }
+    let doc
+    try {
+      doc = JSON.parse(readFileSync(receiptPath, 'utf8'))
+    } catch (error) {
+      throw new Error(`invalid PG routing receipt JSON (${receiptPath}): ${error?.message ?? error}`)
+    }
+    if (!doc || typeof doc !== 'object' || Array.isArray(doc)) {
+      throw new Error(`PG routing receipt must be a JSON object: ${receiptPath}`)
+    }
+    const maps = [doc, doc.routing, doc.domains].filter(m => m && typeof m === 'object' && !Array.isArray(m))
+    for (const mapping of maps) {
+      for (const [k, v] of Object.entries(mapping)) {
+        if (k.startsWith('db:routing:v1:')) {
+          const dom = assertKnownDomain(k.slice('db:routing:v1:'.length), `routing receipt key ${k}`)
+          if (String(v ?? '').trim().toLowerCase() === 'pg_native') domains.add(dom)
+        } else if (mapping === doc.domains && PG_PREFLIGHT_DOMAIN_SET.has(k.toLowerCase())) {
+          if (String(v ?? '').trim().toLowerCase() === 'pg_native') domains.add(k.toLowerCase())
+        }
+      }
+    }
+  }
+
+  return domains
+}
+
+export function validateReadOnlyPgSql(sql) {
+  if (typeof sql !== 'string' || !sql.trim()) {
+    throw new Error('runPgPreflightQuery requires non-empty SELECT SQL')
+  }
+  const statements = sql.split(';').map(stmt => stmt.trim()).filter(Boolean)
+  if (statements.length === 0 || !statements.every(stmt => /^\s*select\b/i.test(stmt))) {
+    throw new Error('runPgPreflightQuery accepts SELECT-only SQL statements')
+  }
+  return sql.trim()
+}
+
+export function sanitizePgPreflightError(text, secrets = []) {
+  let out = String(text ?? '')
+  for (const sec of secrets) {
+    if (typeof sec === 'string' && sec.length >= 3) {
+      out = out.split(sec).join('<redacted>')
+    }
+  }
+  out = out.replace(/postgres(?:ql)?:\/\/[^\s'"<>]+/gi, '<redacted-dsn>')
+  out = out.replace(/(\bpassword\s*=\s*)(?:'[^']*'|"[^"]*"|\S+)/gi, '$1<redacted>')
+  out = out.replace(/[A-Za-z0-9._+-]+@[A-Za-z0-9._-]+\.(?:iam\.gserviceaccount\.com|developer\.gserviceaccount\.com|iam)\b/gi, '<redacted-sa>')
+  out = out.replace(/\bprojects\/[A-Za-z0-9._-]+\b/g, 'projects/<redacted>')
+  out = out.replace(/\b(?:\d{1,3}\.){3}\d{1,3}(?:\/\d{1,2})?\b/g, '<redacted-ip>')
+  out = out.replace(/\bport\s+\d+\b/gi, 'port <redacted>')
+  return out
+}
+
+function extractDsnSecrets(dsn) {
+  const out = []
+  if (!dsn) return out
+  out.push(dsn)
+  try {
+    const u = new URL(dsn)
+    if (u.password) out.push(u.password, decodeURIComponent(u.password))
+    if (u.username) out.push(u.username, decodeURIComponent(u.username))
+    if (u.hostname) out.push(u.hostname)
+  } catch {
+    // libpq key=value conninfo handled by regexes below
+  }
+  return out
+}
+
+export function runPgPreflightQuery(
+  run,
+  sql,
+  options = {},
+  {
+    env = process.env,
+    psqlBin = env?.PG_PREFLIGHT_PSQL_BIN || 'psql',
+    timeoutMs = 30_000,
+  } = {},
+) {
+  const cleanSql = validateReadOnlyPgSql(sql)
+  const dsn = String(env?.PG_PREFLIGHT_DSN || env?.PG_DSN || '').trim()
+  const hasLibpqTarget = Boolean(String(env?.PGHOST || '').trim() && String(env?.PGDATABASE || '').trim())
+  if (!dsn && !hasLibpqTarget) {
+    throw new Error('PG preflight connection target missing: set PG_PREFLIGHT_DSN (or PG_DSN / PGHOST+PGDATABASE) for PG-native domains')
+  }
+  const args = ['--no-psqlrc', '-X', '-v', 'ON_ERROR_STOP=1', '-At', '-F', '\t']
+  if (dsn) args.push(dsn)
+  args.push('-c', cleanSql)
+
+  const readOnlyOpts = '-c default_transaction_read_only=on -c statement_timeout=15000'
+  const extraEnv = {
+    ...env,
+    PGOPTIONS: env?.PGOPTIONS ? `${env.PGOPTIONS} ${readOnlyOpts}` : readOnlyOpts,
+  }
+  const secrets = [...extractDsnSecrets(dsn), env?.PGPASSWORD, env?.PGUSER].filter(Boolean)
+  try {
+    return run(psqlBin, args, { ...options, capture: true, timeoutMs, env: extraEnv })
+  } catch (error) {
+    throw new Error(`PG preflight query failed: ${sanitizePgPreflightError(error?.message ?? error, secrets)}`)
+  }
 }

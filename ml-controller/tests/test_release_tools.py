@@ -1023,7 +1023,7 @@ def test_deploy_controller_workflow_is_inert_and_pinned():
     # google-github-actions/auth writes gha-creds-*.json into the workspace, so a widened path would publish credentials.
     import yaml
     jobs = yaml.safe_load(text)['jobs']
-    uploads = [(job, step) for job, body in jobs.items() for step in body['steps']
+    uploads = [(job, step) for job, body in jobs.items() for step in body.get('steps', [])
                if 'upload-artifact' in str(step.get('uses', ''))]
     assert [job for job, _ in uploads] == ['gateway', 'shioaji'] and text.count('upload-artifact') == 2
     expected_uploads = {
@@ -1038,6 +1038,9 @@ def test_deploy_controller_workflow_is_inert_and_pinned():
         assert step['with'] == expected_uploads[job]
     for line in text.splitlines():
         if 'uses:' in line:
+            target = line.split('uses:', 1)[1].strip().split()[0]
+            if target.startswith('./.github/workflows/'):
+                continue
             ref = line.split('@', 1)[1].split()[0]
             assert len(ref) == 40 and all(c in '0123456789abcdef' for c in ref), line
 

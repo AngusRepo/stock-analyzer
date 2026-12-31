@@ -509,3 +509,125 @@ def load_allocator_ev_fusion_forward_guard(
         "recovery_streak": int(state.get("recovery_streak") or 0),
         "last_prediction_date": state.get("last_prediction_date"),
     }
+
+
+# ── Card #954 (P1 learning Batch 4): PG-native SQL (additive; D1 unchanged) ──
+
+_PG_NOW_UTC_EXPR = "to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')"
+_PG_PRICE_HORIZON_PROJECTION_VERSION = "price_horizon_v4_finlab_canonical_adjusted_price_lineage"
+
+PRICE_HORIZONS_CTE_PG_SQL = f"""
+price_horizons AS (
+    SELECT
+        stock_id,
+        price_date,
+        entry_date,
+        entry_raw_open,
+        entry_adjustment_factor,
+        exit_date,
+        exit_raw_close,
+        exit_adjustment_factor,
+        outcome_known_date,
+        source
+    FROM learning.price_horizon_labels_v1
+    WHERE projection_version = '{_PG_PRICE_HORIZON_PROJECTION_VERSION}'
+)
+""".strip()
+
+LOAD_SERVING_FORWARD_ROWS_PG_SQL = f"""
+WITH {PRICE_HORIZONS_CTE_PG_SQL},
+scoped_snapshots AS MATERIALIZED (
+    SELECT
+        fs.legacy_rowid,
+        fs.snapshot_date,
+        fs.stock_id,
+        fs.symbol,
+        fs.alpha_allocation,
+        CASE
+            WHEN sv_compat.json_valid(fs.alpha_allocation)
+            THEN fs.alpha_allocation::jsonb
+        END AS alloc_json
+    FROM learning.allocator_ev_feature_snapshots fs
+    WHERE sv_compat.sqlite_date(fs.snapshot_date) <= sv_compat.sqlite_date($1)
+      AND sv_compat.sqlite_date(fs.snapshot_date) >= sv_compat.sqlite_date(sv_compat.sqlite_datetime($2, $3))
+      AND fs.snapshot_source = $5
+      AND fs.as_of_guard = $6
+      AND sv_compat.sqlite_date(fs.source_recommendation_date) = sv_compat.sqlite_date(fs.snapshot_date)
+      AND fs.alpha_allocation IS NOT NULL
+)
+SELECT
+    sv_compat.sqlite_date(fs.snapshot_date) AS prediction_date,
+    fs.stock_id,
+    fs.symbol,
+    fs.alpha_allocation,
+    ph.outcome_known_date AS label_known_date,
+    ((ph.exit_raw_close * ph.exit_adjustment_factor)
+      / (ph.entry_raw_open * ph.entry_adjustment_factor)) - 1.0
+      AS canonical_gross_return
+FROM scoped_snapshots fs
+JOIN price_horizons ph
+  ON ph.stock_id = fs.stock_id
+ AND ph.price_date = sv_compat.sqlite_date(fs.snapshot_date)
+WHERE sv_compat.sqlite_date(ph.outcome_known_date) <= sv_compat.sqlite_date($4)
+  AND ph.entry_raw_open > 0
+  AND ph.exit_raw_close > 0
+  AND ph.entry_adjustment_factor > 0
+  AND ph.exit_adjustment_factor > 0
+  AND fs.alloc_json IS NOT NULL
+  AND jsonb_typeof(fs.alloc_json -> 'recorded_serving_allocator_ev_fusion') = 'object'
+ORDER BY sv_compat.sqlite_date(fs.snapshot_date) ASC NULLS FIRST,
+         fs.symbol ASC,
+         fs.legacy_rowid ASC
+LIMIT $7
+""".strip()
+
+LOAD_PREVIOUS_FORWARD_GUARD_STATE_PG_SQL = """
+SELECT model_name, artifact_id, model_fingerprint, model_version, state,
+       evaluable_date_count, degraded_streak, recovery_streak,
+       last_prediction_date, evidence_json, updated_at
+  FROM learning.expected_return_forward_guard_state
+ WHERE model_name = 'allocator_ev_fusion'
+ LIMIT 1
+""".strip()
+
+UPSERT_SERVING_FORWARD_EVALUATION_PG_SQL = f"""
+INSERT INTO learning.expected_return_serving_forward_evaluations (
+    evaluation_id, prediction_date, label_known_date, model_name,
+    artifact_id, model_fingerprint, model_version, sample_count,
+    final_corr, l4_corr, corr_delta, final_spread, l4_spread,
+    spread_delta, quality_decision, evidence_json, updated_at
+) VALUES ($1, $2, $3, 'allocator_ev_fusion', $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, {_PG_NOW_UTC_EXPR})
+ON CONFLICT (artifact_id, model_fingerprint, prediction_date) DO UPDATE SET
+    evaluation_id = EXCLUDED.evaluation_id,
+    label_known_date = EXCLUDED.label_known_date,
+    model_version = EXCLUDED.model_version,
+    sample_count = EXCLUDED.sample_count,
+    final_corr = EXCLUDED.final_corr,
+    l4_corr = EXCLUDED.l4_corr,
+    corr_delta = EXCLUDED.corr_delta,
+    final_spread = EXCLUDED.final_spread,
+    l4_spread = EXCLUDED.l4_spread,
+    spread_delta = EXCLUDED.spread_delta,
+    quality_decision = EXCLUDED.quality_decision,
+    evidence_json = EXCLUDED.evidence_json,
+    updated_at = {_PG_NOW_UTC_EXPR}
+""".strip()
+
+UPSERT_FORWARD_GUARD_STATE_PG_SQL = f"""
+INSERT INTO learning.expected_return_forward_guard_state (
+    model_name, artifact_id, model_fingerprint, model_version, state,
+    evaluable_date_count, degraded_streak, recovery_streak,
+    last_prediction_date, evidence_json, updated_at
+) VALUES ('allocator_ev_fusion', $1, $2, $3, $4, $5, $6, $7, $8, $9, {_PG_NOW_UTC_EXPR})
+ON CONFLICT (model_name) DO UPDATE SET
+    artifact_id = EXCLUDED.artifact_id,
+    model_fingerprint = EXCLUDED.model_fingerprint,
+    model_version = EXCLUDED.model_version,
+    state = EXCLUDED.state,
+    evaluable_date_count = EXCLUDED.evaluable_date_count,
+    degraded_streak = EXCLUDED.degraded_streak,
+    recovery_streak = EXCLUDED.recovery_streak,
+    last_prediction_date = EXCLUDED.last_prediction_date,
+    evidence_json = EXCLUDED.evidence_json,
+    updated_at = {_PG_NOW_UTC_EXPR}
+""".strip()

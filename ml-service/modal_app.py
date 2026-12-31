@@ -5655,11 +5655,13 @@ def _post_worker_scheduler_callback(payload: dict, result: dict, status: str, su
             {
                 "X-Controller-Token": controller_token,
                 "Content-Type": "application/json",
+                "User-Agent": "stockvision-modal/1.0",
             }
             if use_controller_callback
             else {
                 "Authorization": f"Bearer {callback_token}",
                 "Content-Type": "application/json",
+                "User-Agent": "stockvision-modal/1.0",
             }
         ),
         method="POST",

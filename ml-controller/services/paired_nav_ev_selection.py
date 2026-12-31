@@ -110,3 +110,38 @@ def select_ev_candidates(*, snapshot_id, signal_date, query):
     return {'schema_version': 'paired-nav-ev-selection-v1',
         'registry_rows': [rows[key] for key in sorted(rows)],
         'l4_checksums': sorted(l4_checksums), 'fusion_bases': dict(sorted(fusion_bases.items()))}
+
+
+# ── Card #954 (P1 learning Batch 3): PG-native SQL (additive; D1 unchanged) ──
+# Read-only module (3 SELECT statements, 0 writes). Explicit 26-column projection
+# avoids A10 `SELECT *` on legacy_rowid table `learning.model_artifact_registry`.
+
+PAIRED_NAV_EV_REGISTRY_COLUMNS_PG = (
+    "artifact_id, model_name, version, candidate_type, state, artifact_path, "
+    "metadata_path, training_run_id, training_manifest_path, trained_from_snapshot, "
+    "evaluation_baseline_version, final_compared_to, feature_policy_version, "
+    "checksum, source_run_date, is_monthly, offline_gate_status, "
+    "offline_gate_decision, offline_gate_failed_gates, offline_evidence_json, "
+    "live_gate_status, live_evidence_json, promotion_decision, approval_state, "
+    "created_at, updated_at"
+)
+
+PAIRED_NAV_EV_PARENT_MANIFEST_PG_SQL = """
+SELECT snapshot_id
+  FROM learning.paired_nav_frozen_manifests_v1
+ WHERE snapshot_id = $1
+""".strip()
+
+PAIRED_NAV_EV_ALLOCATION_PAIR_MANIFESTS_PG_SQL = """
+SELECT snapshot_id
+  FROM learning.paired_nav_frozen_manifests_v1
+ WHERE snapshot_kind = 'allocation_pair'
+   AND signal_date = $1
+""".strip()
+
+PAIRED_NAV_EV_EXACT_ARTIFACT_PG_SQL = (
+    f"SELECT {PAIRED_NAV_EV_REGISTRY_COLUMNS_PG}\n"
+    "  FROM learning.model_artifact_registry\n"
+    " WHERE checksum = $1\n"
+    "   AND model_name = $2"
+)

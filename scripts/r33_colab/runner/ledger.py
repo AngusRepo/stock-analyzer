@@ -19,17 +19,85 @@ from pathlib import Path
 import re
 from typing import Any, Mapping, Sequence
 
-from .transport import ColabUsageSnapshot, _redact_secrets, redact_structure
+from .transport import (
+    ColabUsageSnapshot,
+    DEFAULT_GPU_TYPE,
+    VALID_GPU_TYPES,
+    _redact_secrets,
+    redact_structure,
+    validate_gpu_type,
+)
 
-# Empirically calibrated L4 burn rate (#590 g5_4_stage1.log: 23.54 CU / 8.625 h = 2.73 CU/h).
+# Per-GPU CU burn rate table (Card #996 / SPEC §2):
+# - L4: Empirically calibrated (#590 g5_4_stage1.log: 23.54 CU / 8.625 h = 2.73 CU/h).
+# - A100: Conservative rate 11.77 CU/h from Card #933 `MACHINE_RATE_TABLE["a100"]`
+#   (`colab-mining/repo/orchestrator/colab_vm_lifecycle.py:3209`, also used in
+#   `colab-mining/work/gpu_eval_budget_ledger.json`). Note: 2026-12-27 runs in
+#   `colab-mining/work/r33_ten_year_942/a100_oof/cu_ledger.json` had CPU high-mem + A100
+#   concurrent (`active_assignments=2`, reported usage rate 9.85 CU/h, combined balance
+#   delta ~10.24 CU/h) with no standalone single-A100 balance delta yet; per SPEC §2 we use
+#   the higher conservative estimate (11.77 CU/h) rather than underestimating with 9.85 CU/h.
 L4_CU_PER_HOUR = 2.73
+A100_CU_PER_HOUR = 11.77
+GPU_CU_PER_HOUR_TABLE: Mapping[str, float] = {
+    "L4": L4_CU_PER_HOUR,
+    "A100": A100_CU_PER_HOUR,
+}
+CONSERVATIVE_FALLBACK_CU_PER_HOUR = max(GPU_CU_PER_HOUR_TABLE.values())
 
-# Three-layer time & idle guardrails (SPEC §4 & C3).
+
+def resolve_gpu_cu_per_hour(gpu_type: Any, *, allow_conservative_fallback: bool = False) -> float:
+    """Resolve CU/hour burn rate from `GPU_CU_PER_HOUR_TABLE` (fail-closed by default)."""
+    if isinstance(gpu_type, str) and gpu_type in GPU_CU_PER_HOUR_TABLE:
+        return float(GPU_CU_PER_HOUR_TABLE[gpu_type])
+    if allow_conservative_fallback:
+        return float(CONSERVATIVE_FALLBACK_CU_PER_HOUR)
+    validate_gpu_type(gpu_type, field_name="gpu_type")
+    return float(GPU_CU_PER_HOUR_TABLE[str(gpu_type)])
+
+
+# Three-layer time & idle guardrails (SPEC §4 & C3 & Card #996 §1.5).
 MAX_VM_WALL_S = 30 * 3600  # 108,000 s hard self-kill inside VM detached wrapper
 IDLE_ALERT_SECONDS = 45 * 60  # 2,700 s without task progress triggers idle alert
 POLL_INTERVAL_SECONDS = 5 * 60  # 300 s Mac poll + GCS heartbeat interval
-L4_WAIT_POLL_INTERVAL_S = 30 * 60  # 1,800 s L4 availability check interval (D9)
-L4_WAIT_MAX_SECONDS = 6 * 3600  # 21,600 s max L4 wait before l4_unavailable_6h (D9)
+GPU_WAIT_POLL_INTERVAL_S = 45 * 60  # 2,700 s (45 min) GPU availability retry interval (Card #996 §1.5)
+GPU_WAIT_MAX_ATTEMPTS = 8  # Max 8 boot attempts before `gpu_unavailable` (Card #996 §1.5)
+GPU_WAIT_MAX_SECONDS = 6 * 3600  # 21,600 s max GPU wait window (6h)
+# Backwards-compatible aliases (kept for existing imports/tests).
+L4_WAIT_POLL_INTERVAL_S = GPU_WAIT_POLL_INTERVAL_S
+L4_WAIT_MAX_SECONDS = GPU_WAIT_MAX_SECONDS
+
+# Hardware-agnostic capacity-wait statuses with legacy read compatibility (Card #996 §1.4).
+STAGE_WAITING_GPU_CAPACITY = "waiting_gpu_capacity"
+LEGACY_STAGE_WAITING_L4_CAPACITY = "waiting_l4_capacity"
+WAITING_GPU_CAPACITY_STAGES: frozenset[str] = frozenset({
+    STAGE_WAITING_GPU_CAPACITY,
+    LEGACY_STAGE_WAITING_L4_CAPACITY,
+})
+STATUS_GPU_UNAVAILABLE = "gpu_unavailable"
+LEGACY_STATUS_L4_UNAVAILABLE_6H = "l4_unavailable_6h"
+GPU_UNAVAILABLE_STATUSES: frozenset[str] = frozenset({
+    STATUS_GPU_UNAVAILABLE,
+    LEGACY_STATUS_L4_UNAVAILABLE_6H,
+})
+
+
+def is_waiting_gpu_capacity_stage(stage: Any) -> bool:
+    return isinstance(stage, str) and stage.strip() in WAITING_GPU_CAPACITY_STAGES
+
+
+def is_gpu_unavailable_status(status: Any) -> bool:
+    return isinstance(status, str) and status.strip() in GPU_UNAVAILABLE_STATUSES
+
+
+def normalize_gpu_wait_status(status: Any) -> str:
+    """Normalize legacy `waiting_l4_capacity` / `l4_unavailable_6h` to hardware-agnostic names."""
+    token = str(status or "").strip()
+    if token == LEGACY_STAGE_WAITING_L4_CAPACITY:
+        return STAGE_WAITING_GPU_CAPACITY
+    if token == LEGACY_STATUS_L4_UNAVAILABLE_6H:
+        return STATUS_GPU_UNAVAILABLE
+    return token
 
 # Stage CU caps from SPEC §5.4 (Wei D8).
 TAIPEI_TZ = timezone(timedelta(hours=8))
@@ -986,12 +1054,25 @@ def check_monthly_cu_budget(
     return summary
 
 
-def compute_wall_cu(wall_seconds: float, *, rate_cu_per_hour: float = L4_CU_PER_HOUR) -> float:
-    """Estimate L4 CU burned from wall-clock seconds (`wall_s / 3600 * 2.73`)."""
+def compute_wall_cu(
+    wall_seconds: float,
+    *,
+    rate_cu_per_hour: float | None = None,
+    gpu_type: str | None = None,
+) -> float:
+    """Estimate GPU CU burned from wall-clock seconds using per-GPU rate table (Card #996 §2)."""
     secs = max(0.0, float(wall_seconds))
     if not math.isfinite(secs):
         raise ValueError(f"invalid_wall_seconds:{wall_seconds!r}")
-    return round((secs / 3600.0) * float(rate_cu_per_hour), 6)
+    if rate_cu_per_hour is not None:
+        rate = float(rate_cu_per_hour)
+        if not math.isfinite(rate) or rate <= 0.0:
+            raise ValueError(f"invalid_rate_cu_per_hour:{rate_cu_per_hour!r}")
+    elif gpu_type is not None:
+        rate = resolve_gpu_cu_per_hour(gpu_type)
+    else:
+        rate = L4_CU_PER_HOUR
+    return round((secs / 3600.0) * rate, 6)
 
 
 @dataclass(frozen=True)
@@ -1009,6 +1090,9 @@ class CuCheckResult:
     limiting_source: str  # "wall_clock" | "colab_usage" | "tied" | "wall_clock_foreign_vm_active"
     sibling_prior_cu: float = 0.0
     combined_effective_cu: float | None = None
+    session_cu_cap: float | None = None
+    gpu_type: str | None = None
+    rate_cu_per_hour: float | None = None
 
     def __post_init__(self) -> None:
         if self.combined_effective_cu is None:
@@ -1024,7 +1108,7 @@ class CuCheckResult:
             if self.combined_effective_cu is not None
             else round(float(self.total_effective_cu) + float(self.sibling_prior_cu), 6)
         )
-        return {
+        out: dict[str, Any] = {
             "wall_s": round(self.wall_s, 3),
             "wall_cu": self.wall_cu,
             "usage_delta_cu": self.usage_delta_cu,
@@ -1037,14 +1121,21 @@ class CuCheckResult:
             "exceeded": self.exceeded,
             "limiting_source": self.limiting_source,
         }
+        if self.session_cu_cap is not None:
+            out["session_cu_cap"] = float(self.session_cu_cap)
+        if self.gpu_type is not None:
+            out["gpu_type"] = self.gpu_type
+        if self.rate_cu_per_hour is not None:
+            out["rate_cu_per_hour"] = float(self.rate_cu_per_hour)
+        return out
 
 
 class DualCuMeter:
-    """Dual CU accounting: tracks `wall_s / 3600 * 2.73` AND `colab usage` delta, enforcing max.
+    """Dual CU accounting: tracks `wall_s / 3600 * GPU_RATE` AND `colab usage` delta, enforcing max.
 
     When `foreign_sessions_present=True` (Card #804 F1b), account-wide `colab usage` delta
     includes concurrent foreign research VM burn (~2x); in that mode `session_effective_cu`
-    uses our own L4 `wall_cu` (`limiting_source="wall_clock_foreign_vm_active"`) while still
+    uses our own GPU `wall_cu` (`limiting_source="wall_clock_foreign_vm_active"`) while still
     recording raw `usage_delta_cu` for observability/audit.
 
     When `sibling_prior_cu > 0` (Card #915), mid-run `exceeded` enforces the combined total
@@ -1060,8 +1151,10 @@ class DualCuMeter:
         usage_start: ColabUsageSnapshot | None = None,
         cumulative_prior_cu: float = 0.0,
         sibling_prior_cu: float = 0.0,
-        rate_cu_per_hour: float = L4_CU_PER_HOUR,
+        rate_cu_per_hour: float | None = None,
+        gpu_type: str | None = None,
         foreign_sessions_present: bool = False,
+        session_cu_cap: float | None = None,
     ) -> None:
         cap = float(stage_cu_cap)
         if not math.isfinite(cap) or cap <= 0.0:
@@ -1072,11 +1165,29 @@ class DualCuMeter:
         sib_prior = float(sibling_prior_cu)
         if not math.isfinite(sib_prior) or sib_prior < 0.0:
             raise ValueError(f"invalid_sibling_prior_cu:{sibling_prior_cu!r}")
+        sess_cap: float | None = None
+        if session_cu_cap is not None:
+            sess_cap = float(session_cu_cap)
+            if not math.isfinite(sess_cap) or sess_cap <= 0.0:
+                raise ValueError(f"invalid_session_cu_cap:{session_cu_cap!r}")
+        validated_gpu: str | None = None
+        if gpu_type is not None:
+            validated_gpu = validate_gpu_type(gpu_type, field_name="gpu_type")
+        if rate_cu_per_hour is not None:
+            eff_rate = float(rate_cu_per_hour)
+            if not math.isfinite(eff_rate) or eff_rate <= 0.0:
+                raise ValueError(f"invalid_rate_cu_per_hour:{rate_cu_per_hour!r}")
+        elif validated_gpu is not None:
+            eff_rate = resolve_gpu_cu_per_hour(validated_gpu)
+        else:
+            eff_rate = L4_CU_PER_HOUR
         self.stage_cu_cap = cap
+        self.session_cu_cap = sess_cap
         self.usage_start = usage_start
         self.cumulative_prior_cu = prior
         self.sibling_prior_cu = sib_prior
-        self.rate_cu_per_hour = float(rate_cu_per_hour)
+        self.gpu_type = validated_gpu
+        self.rate_cu_per_hour = eff_rate
         self.foreign_sessions_present = bool(foreign_sessions_present)
         self.latest_usage: ColabUsageSnapshot | None = usage_start
         self.last_check: CuCheckResult | None = None
@@ -1112,6 +1223,9 @@ class DualCuMeter:
 
         total_eff = round(self.cumulative_prior_cu + session_eff, 6)
         combined_eff = round(self.cumulative_prior_cu + self.sibling_prior_cu + session_eff, 6)
+        session_cap_hit = (
+            self.session_cu_cap is not None and round(session_eff, 6) >= self.session_cu_cap
+        )
         res = CuCheckResult(
             wall_s=max(0.0, float(wall_s)),
             wall_cu=wall_cu,
@@ -1120,10 +1234,13 @@ class DualCuMeter:
             cumulative_prior_cu=round(self.cumulative_prior_cu, 6),
             total_effective_cu=total_eff,
             stage_cu_cap=self.stage_cu_cap,
-            exceeded=combined_eff >= self.stage_cu_cap,
+            exceeded=(combined_eff >= self.stage_cu_cap) or session_cap_hit,
             limiting_source=source,
             sibling_prior_cu=round(self.sibling_prior_cu, 6),
             combined_effective_cu=combined_eff,
+            session_cu_cap=self.session_cu_cap,
+            gpu_type=self.gpu_type,
+            rate_cu_per_hour=self.rate_cu_per_hour,
         )
         self.last_check = res
         return res
@@ -1158,6 +1275,7 @@ class ImmutableRunRecord:
     shim_sha256: str
     image_id: str
     stage_cu_cap: float
+    gpu_type: str = DEFAULT_GPU_TYPE
     env_tree_sha256: str | None = None
     shim_tar_sha256: str | None = None
     max_vm_wall_s: int = MAX_VM_WALL_S
@@ -1176,6 +1294,7 @@ class ImmutableRunRecord:
             raise ValueError(f"invalid_run_mode:{self.run_mode!r}")
         if not str(self.stage or "").strip():
             raise ValueError("invalid_stage")
+        validate_gpu_type(self.gpu_type, field_name="gpu_type")
         _validate_hex40(self.producer_source_sha, "producer_source_sha")
         _validate_hex64(self.request_sha256, "request_sha256")
         _validate_hex64(self.lock_sha256, "lock_sha256")
@@ -1199,6 +1318,7 @@ class ImmutableRunRecord:
             "lock_sha256": self.lock_sha256.lower(),
             "code_tar_sha256": self.code_tar_sha256.lower(),
             "shim_sha256": self.shim_sha256.lower(),
+            "gpu_type": self.gpu_type,
         }
         payload: dict[str, Any] = {
             "schema_version": self.schema_version,
@@ -1206,6 +1326,7 @@ class ImmutableRunRecord:
             "cohort_id": self.cohort_id,
             "run_mode": self.run_mode,
             "stage": self.stage,
+            "gpu_type": self.gpu_type,
             "producer_source_sha": self.producer_source_sha.lower(),
             "request_sha256": self.request_sha256.lower(),
             "lock_sha256": self.lock_sha256.lower(),
@@ -1239,6 +1360,10 @@ class ImmutableRunRecord:
         if not isinstance(data, Mapping):
             raise RunRecordCorruptError("run_json_not_an_object")
         try:
+            if "gpu_type" not in data:
+                raise ValueError("missing_required_field:gpu_type")
+            raw_gpu_type = data["gpu_type"]
+            validate_gpu_type(raw_gpu_type, field_name="gpu_type")
             raw_env_sha = data.get("env_tree_sha256")
             raw_shim_tar_sha = data.get("shim_tar_sha256")
             raw_stage_receipt = data.get("stage_bucket_receipt")
@@ -1249,6 +1374,7 @@ class ImmutableRunRecord:
                 cohort_id=str(data["cohort_id"]),
                 run_mode=str(data["run_mode"]),
                 stage=str(data["stage"]),
+                gpu_type=raw_gpu_type,
                 producer_source_sha=str(data["producer_source_sha"]),
                 request_sha256=str(data["request_sha256"]),
                 lock_sha256=str(data["lock_sha256"]),
@@ -1281,7 +1407,7 @@ def write_or_verify_run_json(
     Returns `(persisted_record, created)`.
     If `run.json` already exists and ANY of the frozen version pins (`lock_sha256`,
     `code_tar_sha256`, `shim_sha256`, `env_tree_sha256`, `shim_tar_sha256`, `image_id`,
-    `producer_source_sha`, `request_sha256`, `cohort_id`, `run_mode`) differ,
+    `producer_source_sha`, `request_sha256`, `cohort_id`, `run_mode`, `gpu_type`) differ,
     raises `FrozenVersionDriftError` fail-closed.
     """
     run_dir = Path(run_dir)
@@ -1306,6 +1432,7 @@ def write_or_verify_run_json(
             "request_sha256",
             "cohort_id",
             "run_mode",
+            "gpu_type",
         ):
             if getattr(existing, field_name) != getattr(candidate, field_name):
                 drifted.append(

@@ -47,6 +47,24 @@ FINLAB_MACRO_CONTEXT_DATASETS = (
 )
 
 
+# Card #955 Batch 955-b2: Additive PG-native SQL builder (Phase 1 — not wired at runtime).
+def build_latest_finlab_macro_quality_rows_pg_sql(dataset_count: int) -> str:
+    if dataset_count < 1:
+        raise ValueError("dataset_count must be >= 1")
+    placeholders = ", ".join(f"${idx}" for idx in range(1, dataset_count + 1))
+    date_param = f"${dataset_count + 1}"
+    limit_param = f"${dataset_count + 2}"
+    return (
+        "SELECT source, dataset, as_of_date, freshness_status, missing_rate, "
+        "latest_materialization, metrics_json, created_at "
+        "FROM market.source_quality_metrics "
+        f"WHERE source = 'finlab' AND dataset IN ({placeholders}) "
+        f"AND (latest_materialization IS NULL OR substr(latest_materialization, 1, 10) <= {date_param}) "
+        "ORDER BY dataset ASC, latest_materialization DESC NULLS LAST, as_of_date DESC, created_at DESC "
+        f"LIMIT {limit_param}"
+    )
+
+
 class RegimeComputeRequest(BaseModel):
     force_retrain: bool = False       # Rejected: maintenance owns training.
     run_date: str | None = None       # business date from Worker chain; do not infer during backfills

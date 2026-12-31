@@ -890,3 +890,138 @@ def test_card816_real_proxy_handlers_into_worker_poll_intraday_stop_loss() -> No
     assert older["sells"] == []
     assert not any("停損" in str(e["detail_json"]) for e in older["events"]), f"fresher 20s odd-lot book must not be overridden by 60s board trade: {older['events']}"
     assert older["p9Row"] is not None and older["p9Row"]["last_nav"] == 1_000_000 + 244 * 44.3 + 1000 * 100.0
+
+
+def test_worker_ts_signed_shadow_packet_accepted_by_python_gateway_contract() -> None:
+    """board#236 PR-B wire parity: Worker TS buildExecutionShadowPacket + signExecutionPacket
+    must pass Python gateway validate_execution_shadow_packet and resolve_execution_quote_max_age_ms."""
+    from services.broker_execution_contract import (
+        resolve_execution_quote_max_age_ms,
+        validate_execution_shadow_packet,
+    )
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node not on PATH")
+    node_modules = _find_worker_node_modules()
+    if node_modules is None:
+        pytest.skip("worker/node_modules/tsx not installed")
+    tsx_loader = node_modules / "tsx" / "dist" / "loader.mjs"
+    script = """
+import * as rawSnap from './src/lib/authoritativeExecutionSnapshot.ts'
+import * as rawIntent from './src/lib/stockvisionOrderIntent.ts'
+import * as rawClient from './src/lib/liveExecutionGatewayClient.ts'
+const { resolveAuthoritativeBuyExecutionSnapshot } = rawSnap.default ?? rawSnap
+const { buildStockVisionOrderIntent } = rawIntent.default ?? rawIntent
+const { buildExecutionShadowPacket, signExecutionPacket } = rawClient.default ?? rawClient
+
+const quoteMaxAgeMs = {
+  book: 1500,
+  l5Board: 3000,
+  l5OddLot: 600000,
+  signal: 90000,
+  oddLotConnectionAlive: 60000,
+  oddLotStaleBoardPriceMaxTicks: 5,
+}
+const nowMs = Date.parse('2026-12-21T02:15:00.000Z')
+const intent = buildStockVisionOrderIntent({
+  accountId: 1,
+  tradeDate: '2026-12-21',
+  pending: { symbol: '1216', confidence: 0.9, risk_pct: 0.01 },
+  limitPrice: 80.6,
+  currentPrice: 80.6,
+  budget: 40300,
+  shares: 500,
+  quote: { bestBid: 80.5, bestAsk: 80.6, source: 'shioaji_hub', quoteAgeMs: 900 },
+  adaptivePolicy: { maxEntryChasePct: 0.006 },
+})
+const snapshot = resolveAuthoritativeBuyExecutionSnapshot({
+  limitPrice: 80.6,
+  lotType: 'odd_lot',
+  maxAgeMs: quoteMaxAgeMs.book,
+  nowMs,
+  sourceMaxAgeMs: {
+    boardLot: quoteMaxAgeMs.l5Board,
+    oddLot: quoteMaxAgeMs.l5OddLot,
+    oddLotConnectionAlive: quoteMaxAgeMs.oddLotConnectionAlive,
+    oddLotStaleBoardPriceMaxTicks: quoteMaxAgeMs.oddLotStaleBoardPriceMaxTicks,
+  },
+  observations: [{
+    source: 'shioaji_hub',
+    lotType: 'odd_lot',
+    bid: 80.5,
+    ask: 80.6,
+    bidVolume: 1000,
+    askVolume: 800,
+    ageMs: 900,
+    sessionEpoch: 7,
+    confirmationMode: 'quote_session_static_book',
+    streamHeartbeatAgeMs: 400,
+    sourceTime: '2026-12-21T02:14:35.000Z',
+    receivedAt: '2026-12-21T02:14:59.100Z',
+  }],
+})
+const packet = buildExecutionShadowPacket({
+  intent,
+  idempotencyKey: 'shadow-1216-buy-20261221-wire-001',
+  shadowScope: 'paper-parity-v1',
+  snapshots: { odd_lot: snapshot },
+  quoteMaxAgeMs,
+  marketReference: { referencePrice: 80.0, limitUp: 88.0, limitDown: 72.0 },
+  controls: {
+    riskChecksPassed: true,
+    killSwitchActive: false,
+    marketSessionOpen: true,
+    tradingDayConfirmed: true,
+    marketPhase: 'continuous',
+  },
+  generatedAt: new Date(nowMs),
+  ttlMs: 3000,
+})
+const signature = await signExecutionPacket(packet, 'wire-parity-secret')
+console.log(JSON.stringify({ packet, signature }))
+"""
+    run = subprocess.run(
+        [node, "--import", tsx_loader.as_uri(), "--input-type=module", "-e", script],
+        cwd=WORKER_DIR,
+        env={**os.environ, "NODE_PATH": str(node_modules)},
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=60,
+    )
+    assert run.returncode == 0, f"Worker TS packet bridge failed:\n{run.stdout}\n{run.stderr}"
+    built = json.loads(run.stdout.strip().splitlines()[-1])
+    packet = built["packet"]
+    signature = built["signature"]
+
+    limits, limit_errors = resolve_execution_quote_max_age_ms(packet, env={})
+    assert limit_errors == []
+    assert limits == {
+        "book": 1500,
+        "l5_board": 3000,
+        "l5_odd_lot": 600_000,
+        "odd_lot_connection_alive": 60_000,
+        "odd_lot_stale_board_price_max_ticks": 5,
+    }
+    errors = validate_execution_shadow_packet(
+        packet,
+        signature=signature,
+        env={
+            "LIVE_EXECUTION_HMAC_SECRET": "wire-parity-secret",
+            "LIVE_EXECUTION_SHADOW_SCOPE": "paper-parity-v1",
+            "LIVE_EXECUTION_MAX_PACKET_AGE_SECONDS": "5",
+        },
+        risk_config={
+            "system": {"killSwitch": False},
+            "order": {
+                "maxSingleOrderValue": 300_000,
+                "maxDailyBuyOrders": 5,
+                "maxDailySellOrders": 10,
+                "maxPriceDeviationPct": 0.07,
+            },
+        },
+        daily_side_order_count=0,
+        now=datetime(2026, 12, 21, 2, 15, 1, tzinfo=timezone.utc),
+    )
+    assert errors == [], f"Python gateway rejected Worker TS signed packet: {errors}"

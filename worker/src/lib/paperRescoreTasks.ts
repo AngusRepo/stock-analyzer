@@ -4,7 +4,7 @@ import { paperDomainDatabase } from './paperDomainDatabase'
 import { paperAccountId, paperExecutionNow, paperExecutionDate } from './paperExecutionScope'
 import { readSwingState } from './paperSwingLifecycle'
 import { closureMemo, swingExitView } from './paperSwingExitView'
-import { applySwingDecay, swingDecayEvidence, swingDecayExitOpenMs } from './paperSwingPolicy'
+import { applySwingDecay, resolveSwingMaxHoldExitClock, swingDecayEvidence, swingDecayExitOpenMs } from './paperSwingPolicy'
 import { activatedPlan } from './paperSwingRuntime'
 
 export type IntradayExitAlertStatus = 'EXIT_PENDING' | 'EHAT_NEGATIVE' | 'HOLD' | 'NO_DATA'
@@ -120,6 +120,11 @@ function summarizeItems(items: IntradayExitAlertItem[]): IntradayExitAlertSummar
   for (const item of items) summary[item.status] += 1
   return summary
 }
+
+// Card #957 (P4 paper Phase 1 Batch 1): PG-native SQL constant (not wired into live flow).
+export const PAPER_RESCORE_OPEN_POSITIONS_PG_SQL = `SELECT symbol, name, shares, avg_cost, entry_price, entry_date,
+       initial_stop, trailing_stop, tp1_price, tp1_hit, trade_lifecycle_json
+  FROM paper.paper_positions WHERE account_id = $1 AND shares > 0`
 
 /** Pure read-only evaluation of held positions against actual swing exit rules (observe-only). */
 export async function evaluateIntradayExitAlerts(
@@ -264,9 +269,10 @@ export async function evaluateIntradayExitAlerts(
 
     // 5. Max hold sessions reached (same rule as assessSwingExit: age >= maxHoldSessions).
     if (view.sessions_held >= view.max_hold_sessions) {
+      const maxHoldClock = resolveSwingMaxHoldExitClock((cfg as any)?.exit).clock
       const expiryMs = view.sessions_held > view.max_hold_sessions
         ? nowMs
-        : Date.parse(`${twTodayStr}T13:24:00+08:00`)
+        : Date.parse(`${twTodayStr}T${maxHoldClock}:00+08:00`)
       item.status = 'EXIT_PENDING'
       item.exit_reason = 'swing_20_sessions'
       item.earliest_exit_ms = expiryMs

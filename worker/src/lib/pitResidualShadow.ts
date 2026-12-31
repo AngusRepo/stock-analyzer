@@ -213,3 +213,32 @@ export function buildPitResidualCounterfactuals(
   })
 }
 
+// ── Card #954 (P1 learning Batch 4): PG-native SQL (additive; D1 unchanged) ──
+
+export const LOAD_LATEST_PIT_RESIDUAL_SHADOW_DATE_PG_SQL = `
+SELECT MAX(signal_date) AS signal_date
+  FROM learning.pit_factor_shadow_daily_v1
+ WHERE signal_date <= $1
+`.trim()
+
+export function buildLoadPitResidualShadowRowsPgSql(symbolCount: number): string {
+  if (!Number.isInteger(symbolCount) || symbolCount < 1) {
+    throw new Error(`pit_residual_invalid_symbol_count:${symbolCount}`)
+  }
+  const placeholders = Array.from({ length: symbolCount }, (_, i) => `$${i + 2}`).join(',')
+  return `
+SELECT signal_date, symbol, industry, residual_momentum_rank,
+       breadth_rank, flow_diffusion_rank, research_base_score,
+       research_shadow_score, factor_contract_version,
+       taxonomy_snapshot_date, taxonomy_checksum,
+       residual_weight, primary_horizon_sessions, decision_effect
+  FROM learning.pit_factor_shadow_daily_v1
+ WHERE signal_date = $1
+   AND symbol IN (${placeholders})
+   AND residual_weight = 0.10
+   AND primary_horizon_sessions = 10
+   AND decision_effect = 'none'
+ ORDER BY symbol ASC
+`.trim()
+}
+

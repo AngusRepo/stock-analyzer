@@ -194,6 +194,11 @@ def apply_transform(ident: dict, arrays: dict, *, ctx: dict | None = None) -> tu
         "feature_names": feature_names,
         "step_receipts": step_receipts,
     }
+    if "score_only" in out_arrays:
+        so = np.asarray(out_arrays["score_only"], dtype=bool).reshape(-1)
+        so_dates = sorted({str(d)[:10] for d in out_arrays["dates"][so]}) if so.any() else []
+        receipt["score_only_rows"] = int(so.sum())
+        receipt["score_only_dates"] = int(len(so_dates))
     return out_arrays, receipt
 
 

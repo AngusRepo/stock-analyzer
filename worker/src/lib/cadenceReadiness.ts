@@ -137,3 +137,16 @@ export async function runCadenceReadiness(
   return cadence + '_readiness_closed required=' + required.length + '/' + required.length + ' optional=' + JSON.stringify(optional)
     + ' paused_expected=' + JSON.stringify(pausedExpected)
 }
+
+// ── Card #954 (P1 learning Batch 3): PG-native SQL (additive; D1 unchanged) ──
+// Read-only module (1 SELECT statement, 0 writes).
+
+export const ACTIVE8_CADENCE_RECEIPT_PG_SQL = `
+SELECT status, cohort_id, callback_status, expected_max_date, effective_max_date
+  FROM learning.active8_oof_freshness_sla
+ WHERE task = $1
+   AND run_date = $2
+   AND run_id = $3
+ ORDER BY observed_at DESC, decision_key DESC
+ LIMIT 1
+`.trim()

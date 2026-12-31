@@ -4,6 +4,11 @@ from datetime import date
 import numpy as np
 from services.l4_distribution import digest
 from services.l4_excluded_pairs import decode_excluded_pairs
+from services.l4_execution_evidence import (
+    COVARIANCE_ESTIMATOR_R1,
+    expected_covariance_packet_estimators,
+    policy_covariance_estimator,
+)
 from services.l4_numeric_contract import WEIGHT_SUPPORT
 
 SCHEMA='l4-sealed-execution-v1'
@@ -22,10 +27,15 @@ def execution_inputs(policy, runtime, symbols, model_checksum, signal_date, cova
     config=policy.get('sealedExecution')
     if config is None:return None,np.zeros(len(symbols)),np.zeros(len(symbols)),np.zeros(len(symbols))
     keys={'schema_version','rotation_mode','expiry','require_matched_risk_horizon','uncertainty_calibration_checksum',
-          'minimum_calibration_dates','execution_cost_calibration_checksum','minimum_cost_observations','minimum_covariance_windows'}
+          'minimum_calibration_dates','execution_cost_calibration_checksum','minimum_cost_observations',
+          'minimum_covariance_windows','covariance_estimator'}
     if not isinstance(config,dict) or set(config)-keys:raise ValueError('l4_sealed_execution_policy_invalid')
     if (config.get('schema_version')!=SCHEMA or config.get('rotation_mode')!='selected_ready_or_filled'
         or config.get('expiry')!='retain_until_next_seal'):
+        raise ValueError('l4_sealed_execution_policy_invalid')
+    if (policy_covariance_estimator(config)==COVARIANCE_ESTIMATOR_R1
+        and config.get('require_matched_risk_horizon') is not True):
+        # R1 only exists for the matched five-session matrix; never fall back to the daily one silently.
         raise ValueError('l4_sealed_execution_policy_invalid')
     if config.get('require_matched_risk_horizon') and covariance_horizon!=5:
         raise ValueError('l4_sealed_risk_horizon_not_matched')
@@ -70,6 +80,7 @@ def execution_inputs(policy, runtime, symbols, model_checksum, signal_date, cova
 
 def aligned_covariance(config,runtime,symbols,signal_date,horizon,existing):
     if config is None or not config.get('require_matched_risk_horizon'):return existing,None
+    requested_estimator=policy_covariance_estimator(config)
     evidence=runtime.get('five_session_risk_evidence') or {};minimum=config.get('minimum_covariance_windows')
     if (horizon!=5 or type(minimum) is not int or minimum<2
         or evidence.get('schema_version')!='l4-measured-horizon-covariance-v1' or evidence.get('horizon_sessions')!=5
@@ -81,6 +92,19 @@ def aligned_covariance(config,runtime,symbols,signal_date,horizon,existing):
         or evidence.get('checksum')!=digest({k:v for k,v in evidence.items() if k!='checksum'})):
         raise ValueError('l4_measured_five_session_covariance_missing')
     date.fromisoformat(evidence['known_date_max'])
+    allowed_estimators=expected_covariance_packet_estimators(requested_estimator)
+    packet_estimator=evidence.get('estimator')
+    legacy_untagged_ok=(
+        packet_estimator is None
+        and 'covariance_estimator' not in config
+        and evidence.get('method')!='observed_pairwise_nonoverlapping_five_session_returns'
+    )
+    if not legacy_untagged_ok and packet_estimator not in allowed_estimators:
+        raise ValueError('l4_measured_covariance_estimator_mismatch')
+    if requested_estimator==COVARIANCE_ESTIMATOR_R1:
+        shrinkage=evidence.get('shrinkage')
+        if type(shrinkage) not in (int,float) or not np.isfinite(shrinkage) or not 0.0<=float(shrinkage)<=1.0:
+            raise ValueError('l4_measured_covariance_invalid')
     if evidence['method']=='observed_pairwise_nonoverlapping_five_session_returns':
         coverage=evidence.get('coverage') or {};counts=np.asarray(evidence.get('pair_observation_counts'))
         if (evidence.get('minimum_windows')!=minimum or set(coverage)!=set(symbols)

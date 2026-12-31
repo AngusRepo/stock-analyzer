@@ -189,3 +189,17 @@ main().catch((error) => {
   console.log(JSON.stringify(payload))
   process.exitCode = 1
 })
+
+// Card #956 (P3 ops 956-ng; deferred from 956-b3 PR #934 because `worker/src/node-runner/`
+// triggers `identity=new-grant` in `tools/release/release_admission.py`):
+// Additive PG-native SQL constants (D1 runtime untouched). Read-only PK lookup on `ops.screener_funnel_runs`.
+export const SCREENER_JOB_MAIN_PG_SQL = {
+  funnelRunByProducerId: {
+    statementKey: 'ops:read:61eabe408e597706',
+    pgSql: `SELECT run_id, universe_count, candidate_count, final_count, emerging_count
+  FROM ops.screener_funnel_runs
+ WHERE date = $1
+   AND run_id = $2
+   AND status = 'success'`,
+  },
+} as const

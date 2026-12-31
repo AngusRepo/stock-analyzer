@@ -422,3 +422,31 @@ export async function batchLoadOhlcvTradePlanLevelsBySymbol(
   }
   return out
 }
+
+// ── Card #955 Batch 955-ng (P2 market+core Phase 1): PG-native SQL (additive; D1 unchanged) ──
+
+export function buildBatchLoadOhlcvTradePlanLevelsPgSql(stockIdCount: number): string {
+  const n = Math.floor(stockIdCount)
+  if (!Number.isSafeInteger(n) || n <= 0) throw new Error('stockIdCount must be positive')
+  const placeholders = Array.from({ length: n }, (_, i) => `$${i + 1}`).join(',')
+  return `
+    SELECT stock_id, date, open, high, low, close, volume, avg_price
+      FROM market.stock_prices
+     WHERE stock_id IN (${placeholders})
+       AND date <= $${n + 1}
+       AND close IS NOT NULL
+     ORDER BY stock_id ASC, date DESC
+  `.trim()
+}
+
+export function buildBatchLoadOhlcvTradePlanStocksPgSql(symbolCount: number): string {
+  const n = Math.floor(symbolCount)
+  if (!Number.isSafeInteger(n) || n <= 0) throw new Error('symbolCount must be positive')
+  const placeholders = Array.from({ length: n }, (_, i) => `$${i + 1}`).join(',')
+  return `
+    SELECT id, symbol
+      FROM core.stocks
+     WHERE symbol IN (${placeholders})
+     ORDER BY id ASC
+  `.trim()
+}

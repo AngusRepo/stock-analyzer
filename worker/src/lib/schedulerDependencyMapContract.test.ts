@@ -1,4 +1,9 @@
 import * as fs from 'node:fs'
+import test from 'node:test'
+import type { Bindings } from '../types'
+import { maybeKeepWarmExecutionGateway } from './executionGatewayKeepWarm'
+import { ensurePremarketEventChain } from './premarketEventChain'
+import { runPremarketEvidenceWatchdog } from './premarketEvidenceWatchdog'
 import {
   SCHEDULER_DEPENDENCY_MAP,
   SCHEDULER_SUGGESTION_ZH,
@@ -108,8 +113,17 @@ for (const task of ['news-analyst', 'us-leading', 'sector-leaders']) {
 }
 
 const recovery = fs.readFileSync('src/lib/premarketEvidenceWatchdog.ts', 'utf8')
-assert(recovery.includes('return ensurePremarketEventChain(env,clock.date,now)'),
-  'watchdog delegates dated evidence recovery and downstream continuation to the atomic premarket owner')
+const delegatesDirectly = /\breturn\s+ensurePremarketEventChain\s*\(\s*env\s*,\s*clock\.date\s*,\s*now\s*\)/.test(recovery)
+const awaitedBinding = recovery.match(
+  /\b(?:const|let)\s+([A-Za-z_$][\w$]*)\s*=\s*await\s+ensurePremarketEventChain\s*\(\s*env\s*,\s*clock\.date\s*,\s*now\s*\)/,
+)
+const returnsBoundSummary = Boolean(
+  awaitedBinding && new RegExp(`\\breturn\\s+${awaitedBinding[1]}\\b`).test(recovery),
+)
+assert(
+  delegatesDirectly || returnsBoundSummary,
+  'watchdog delegates dated evidence recovery and downstream continuation to the atomic premarket owner',
+)
 
 assert(
   sectorCorrelation.includes('ensureSectorLeadersForScreener') &&
@@ -160,3 +174,76 @@ for (const task of Object.keys(SCHEDULER_DEPENDENCY_MAP)) {
 for (const task of Object.keys(SCHEDULER_SUGGESTION_ZH)) {
   assert(SCHEDULER_DEPENDENCY_MAP[task], `${task} Chinese suggestion has no scheduler dependency spec`)
 }
+
+test('premarket watchdog returns ensurePremarketEventChain result even when execution gateway wake fails', async () => {
+  const originalNow = Date.now
+  const originalFetch = globalThis.fetch
+  try {
+    // 1. Gateway health fetch throws at 08:50 TW (inside both watchdog and premarket wake windows).
+    const holidayNow = Date.parse('2026-12-30T08:50:00+08:00')
+    Date.now = () => holidayNow
+    let wakeFetchCalls = 0
+    globalThis.fetch = async (input) => {
+      const url = String(input)
+      if (url === 'https://controller.invalid/finlab/execution/gateway-health') {
+        wakeFetchCalls += 1
+        throw new Error('gateway_wake_network_error')
+      }
+      throw new Error(`unexpected fetch: ${url}`)
+    }
+    const kvStore = new Map<string, string>([['holiday:2026-12-30', 'fixture_holiday']])
+    const kv = {
+      get: async (key: string, type?: string) => {
+        const value = kvStore.get(key)
+        if (value === undefined) return null
+        return type === 'json' ? JSON.parse(value) : value
+      },
+      put: async (key: string, value: string) => {
+        kvStore.set(key, value)
+      },
+    } as unknown as KVNamespace
+    const holidayEnv = {
+      KV: kv,
+      ML_CONTROLLER_URL: 'https://controller.invalid',
+      ML_CONTROLLER_SECRET: 'fixture-secret',
+      LIVE_EXECUTION_SHADOW_CLIENT_ENABLED: '1',
+    } as unknown as Bindings
+
+    const expectedHoliday = await ensurePremarketEventChain(holidayEnv, '2026-12-30', holidayNow)
+    const actualHoliday = await runPremarketEvidenceWatchdog(holidayEnv)
+    assert(
+      actualHoliday === expectedHoliday,
+      `watchdog must return ensurePremarketEventChain result when gateway wake fetch fails (got ${actualHoliday}, expected ${expectedHoliday})`,
+    )
+    assert(wakeFetchCalls === 1, `expected 1 gateway wake attempt during 08:50 TW window, got ${wakeFetchCalls}`)
+
+    // 2. Gateway wake rejects with an uncaught exception (e.g., invalid env access) on a distinct chain outcome.
+    const weekendNow = Date.parse('2026-12-27T08:50:00+08:00')
+    Date.now = () => weekendNow
+    const throwingWakeEnv = {
+      KV: kv,
+      LIVE_EXECUTION_SHADOW_CLIENT_ENABLED: '1',
+      get ML_CONTROLLER_URL(): string {
+        throw new Error('gateway_wake_rejected')
+      },
+    } as unknown as Bindings
+
+    let wakeRejected = false
+    try {
+      await maybeKeepWarmExecutionGateway(throwingWakeEnv, { phase: 'premarket', nowMs: weekendNow })
+    } catch (error) {
+      wakeRejected = error instanceof Error && error.message === 'gateway_wake_rejected'
+    }
+    assert(wakeRejected, 'fixture must cause maybeKeepWarmExecutionGateway to reject')
+
+    const expectedWeekend = await ensurePremarketEventChain(throwingWakeEnv, '2026-12-27', weekendNow)
+    const actualWeekend = await runPremarketEvidenceWatchdog(throwingWakeEnv)
+    assert(
+      actualWeekend === expectedWeekend && expectedWeekend !== expectedHoliday,
+      `watchdog must preserve ensurePremarketEventChain result when gateway wake rejects (got ${actualWeekend}, expected ${expectedWeekend})`,
+    )
+  } finally {
+    Date.now = originalNow
+    globalThis.fetch = originalFetch
+  }
+})

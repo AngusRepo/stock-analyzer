@@ -20,3 +20,17 @@ export async function resolveActive8DailyBusinessDate(
   }
   return row.business_date
 }
+
+// Card #956 (P3 ops 956-b3): Additive PG-native SQL constants (D1 runtime untouched).
+// PK (business_date, stage) makes business_date unique for stage='pipeline_execution'.
+export const ACTIVE8_DAILY_BUSINESS_DATE_PG_SQL = {
+  resolveActive8DailyBusinessDate: {
+    statementKey: 'ops:read:61d8be0d1647233a',
+    pgSql: `SELECT business_date
+  FROM ops.pipeline_stage_runs
+ WHERE stage = 'pipeline_execution'
+   AND business_date <= $1
+ ORDER BY business_date DESC NULLS LAST
+ LIMIT 1`,
+  },
+} as const

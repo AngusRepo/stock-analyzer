@@ -10,13 +10,11 @@
 --   2. `sv_cd_migrate`  : CD migration group/role (CONNECTION LIMIT 2, NOCREATEDB,
 --                         NOCREATEROLE, NOINHERIT, NOBYPASSRLS). Granted `sv_owner`
 --                         with `INHERIT FALSE, SET TRUE` so it MUST explicitly call
---                         `SET ROLE sv_owner` to execute DDL.
---   3. `sv_cd_check`    : Read-only CD verification role (CONNECTION LIMIT 2,
---                         default_transaction_read_only = on). Granted ONLY USAGE on
---                         `sv_mirror` and SELECT on `sv_mirror.applied_sql_v1`.
+--                         `SET ROLE sv_owner` to execute DDL (and read-only `plan`
+--                         inside `SET TRANSACTION READ ONLY`).
 --
--- Total connection quota after adding CD roles:
---   4 runtime roles (65) + sv_cd_migrate (2) + sv_cd_check (2) = 69 (SPEC §12 Q2).
+-- Total connection quota after adding the single CD role (SA 12/28: no second check account):
+--   4 runtime roles (65) + sv_cd_migrate (2) = 67.
 --
 -- Default privileges:
 --   Configures `ALTER DEFAULT PRIVILEGES FOR ROLE sv_owner` on all existing domain
@@ -56,30 +54,16 @@ ALTER ROLE sv_cd_migrate SET default_transaction_read_only = off;
 -- Enforce explicit `SET ROLE sv_owner` (PG16 INHERIT FALSE, SET TRUE)
 GRANT sv_owner TO sv_cd_migrate WITH INHERIT FALSE, SET TRUE;
 
--- 3. sv_cd_check (CD read-only version-table check role: CONNECTION LIMIT 2)
-DO $$
-BEGIN
-  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'sv_cd_check') THEN
-    CREATE ROLE sv_cd_check NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS CONNECTION LIMIT 2;
-  END IF;
-END
-$$;
-
-ALTER ROLE sv_cd_check NOLOGIN NOCREATEDB NOCREATEROLE NOINHERIT CONNECTION LIMIT 2;
-ALTER ROLE sv_cd_check SET statement_timeout = '10s';
-ALTER ROLE sv_cd_check SET lock_timeout = '2s';
-ALTER ROLE sv_cd_check SET default_transaction_read_only = on;
-
--- 4. Database CONNECT, schema privileges, sv_cd_check SELECT-only on ledger,
---    and ALTER DEFAULT PRIVILEGES FOR ROLE sv_owner across existing schemas.
+-- 3. Database CONNECT, schema privileges, and ALTER DEFAULT PRIVILEGES FOR ROLE sv_owner
+--    across existing schemas.
 DO $$
 DECLARE
   v_db text := current_database();
   v_dom text;
   v_runtime_role text;
 BEGIN
-  -- Allow CD roles to connect to the current database
-  EXECUTE format('GRANT CONNECT ON DATABASE %I TO sv_cd_migrate, sv_cd_check', v_db);
+  -- Allow the single CD migration role to connect to the current database
+  EXECUTE format('GRANT CONNECT ON DATABASE %I TO sv_cd_migrate', v_db);
 
   -- sv_owner needs CREATE + USAGE on all existing managed schemas
   FOREACH v_dom IN ARRAY ARRAY['sv_compat', 'sv_mirror', 'core', 'market', 'research', 'execution', 'ops', 'paper', 'learning'] LOOP
@@ -94,20 +78,6 @@ BEGIN
       END LOOP;
     END IF;
   END LOOP;
-
-  -- sv_cd_check: strictly USAGE on sv_mirror and SELECT ONLY on sv_mirror.applied_sql_v1
-  IF EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = 'sv_mirror') THEN
-    REVOKE ALL ON SCHEMA sv_mirror FROM sv_cd_check;
-    GRANT USAGE ON SCHEMA sv_mirror TO sv_cd_check;
-    REVOKE ALL ON ALL TABLES IN SCHEMA sv_mirror FROM sv_cd_check;
-    REVOKE ALL ON ALL SEQUENCES IN SCHEMA sv_mirror FROM sv_cd_check;
-    IF EXISTS (
-      SELECT 1 FROM information_schema.tables
-       WHERE table_schema = 'sv_mirror' AND table_name = 'applied_sql_v1'
-    ) THEN
-      GRANT SELECT ON TABLE sv_mirror.applied_sql_v1 TO sv_cd_check;
-    END IF;
-  END IF;
 
   -- ALTER DEFAULT PRIVILEGES FOR ROLE sv_owner on all 7 domain schemas
   FOREACH v_dom IN ARRAY ARRAY['core', 'market', 'research', 'execution', 'ops', 'paper', 'learning'] LOOP
@@ -151,14 +121,14 @@ BEGIN
 END
 $$;
 
--- 5. Hand over what the admin already created. CD runs as sv_owner, and only an owner may ALTER a table,
+-- 4. Hand over what the admin already created. CD runs as sv_owner, and only an owner may ALTER a table,
 --    replace a function or extend sv_mirror.applied_sql_v1. Re-run this file after every formal import.
 DO $$
 DECLARE
   v_schemas text[] := ARRAY['sv_compat', 'sv_mirror', 'core', 'market', 'research', 'execution', 'ops', 'paper', 'learning'];
   r record;
 BEGIN
-  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname IN ('sv_owner', 'sv_cd_migrate', 'sv_cd_check')
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname IN ('sv_owner', 'sv_cd_migrate')
               AND (rolbypassrls OR rolsuper OR rolcreaterole OR rolcreatedb OR rolcanlogin)) THEN
     RAISE EXCEPTION 'roles_cd_74: a CD role has an attribute it must not have';
   END IF;

@@ -1,0 +1,1356 @@
+{
+  "schema_version": "stockvision-cloudsql-item-b-dispositions-v1",
+  "card": 955,
+  "item": "B",
+  "spec_ref": "output/cloudsql-pg-native-cutover-20261225/SPEC.md",
+  "summary": {
+    "total_files": 27,
+    "total_statements": 198,
+    "migrated_pg_native_statements": 122,
+    "non_pg_statements_count": 76,
+    "by_batch": {
+      "955-wait": {
+        "files": 5,
+        "statements": 68,
+        "migrated_pg_native": 63,
+        "retired_deleted_on_main": 5
+      },
+      "955-tool": {
+        "files": 18,
+        "statements": 106,
+        "migrated_pg_native": 59,
+        "non_sql_regex_pattern": 2,
+        "tool_retire_candidate": 38,
+        "local_sqlite_exempt": 6,
+        "retired_deleted_on_main": 1
+      },
+      "955-D1only": {
+        "files": 4,
+        "statements": 24,
+        "d1_only_retire_candidate": 24
+      }
+    },
+    "by_disposition": {
+      "migrated_pg_native": 122,
+      "retired_deleted_on_main": 6,
+      "non_sql_regex_pattern": 2,
+      "tool_retire_candidate": 38,
+      "local_sqlite_exempt": 6,
+      "d1_only_retire_candidate": 24
+    }
+  },
+  "files": [
+    {
+      "file": "worker/src/lib/updateOrchestrator.ts",
+      "batch": "955-wait",
+      "statement_count": 48,
+      "migrated_count": 48,
+      "non_pg_count": 0,
+      "disposition": "migrated_pg_native",
+      "used_after_cutover": true,
+      "origin_main_status": "active_no_sql_change (PR #888 removed retired meta_learning_shadow_closure block only; 0 SQL changed)",
+      "callers_evidence": "Production Worker queue consumer (`worker/src/index.ts` -> `processUpdateBatch`, evening chain, FinLab canonical sync, finalize lock).",
+      "rationale": "All 48 inventory statements migrated with purely additive PG-native SQL constants/builders (54 live PG16 parity pairs across all 3 FINLAB_CANONICAL_DAILY_CHECKS tables) + shared market:financials advisory/row lock.",
+      "statement_keys": [
+        "core:read:1e36ac77c5b60a15",
+        "core:read:dd1a3bc1b7836902",
+        "learning:read:5daaadbe7f5b68d6",
+        "learning:read:dd8d1bc71c6501d4",
+        "learning:read:fdac61d88221d1da",
+        "market:read:9bbd3961f7af0228",
+        "market:read:39981ce6298b01a9",
+        "market:read:446bec81346a3b14",
+        "market:read:545a887b7b43a9bb",
+        "market:read:5f059251700494c6",
+        "market:read:a7694ac2b8050cd7",
+        "market:read:faed9896ef2cf3d9",
+        "market:read:10384dd8b1690871",
+        "market:write:7483f73d74c9f406",
+        "market:write:a4452d1bc0102bac",
+        "market:write:aa02bdd4cc7d7785",
+        "market:write:adb211c1d18ccad0",
+        "market:write:dbcc21179574ffee",
+        "market:read:1cc60b9832024fac",
+        "market:read:735edc1d7511aafb",
+        "market:read:9686e86aa974a7ae",
+        "market:read:442e8cdf663067f6",
+        "market:read:392ed0364147a160",
+        "market:write:2a91a68ecf2f9cba",
+        "market:read:4363cf294ac03b16",
+        "market:read:d6f3ba62689878be",
+        "market:read:f5b629e41d5cceac",
+        "market:write:7994171355a49974",
+        "market:write:85059af122d43c04",
+        "market:write:e72cb68908a790a5",
+        "market:read:afd0aa36eef44645",
+        "market:write:2c9c9107f8c15253",
+        "market:write:8bb5b6786b0bb04d",
+        "market:read:4413256512e3bbfc",
+        "market:read:705f95e929f116d0",
+        "ops:read:7b1dd1db0946723a",
+        "ops:write:4e8a50cad6557609",
+        "ops:read:92bc4cb651c9dc22",
+        "ops:write:cd924ba6e0dae9f6",
+        "ops:read:cc27ba8b270f34f6",
+        "ops:read:4411ee718676f5e4",
+        "ops:read:8b8b739f5ec48f4a",
+        "ops:write:9e331a3b652fae1a",
+        "ops:read:63c6fb3e29a54adf",
+        "ops:read:67a34703982e0788",
+        "ops:write:3e61605c63496be1",
+        "ops:read:68e42baa828c4ff4",
+        "ops:write:bf3ac191ba739601"
+      ]
+    },
+    {
+      "file": "ml-controller/services/payload_builder.py",
+      "batch": "955-wait",
+      "statement_count": 14,
+      "migrated_count": 14,
+      "non_pg_count": 0,
+      "disposition": "migrated_pg_native",
+      "used_after_cutover": true,
+      "origin_main_status": "active_no_sql_change (PR #910 refactored _normalize_market helper only; 0 SQL changed)",
+      "callers_evidence": "Production Cloud Run controller daily batch prediction payload builder (`ml-controller/routers/predict.py`, `daily_pipeline_v2`).",
+      "rationale": "All 14 inventory statements migrated with purely additive PG-native SQL constants/builders and live PG16 parity + deterministic tie-breakers.",
+      "statement_keys": [
+        "core:read:fa8f36886679b09d",
+        "learning:read:4841b848015701b6",
+        "market:read:4faecf0597dad880",
+        "market:read:5cb070d37b7b87d7",
+        "market:read:b80e96da864fc29b",
+        "market:read:d885cad3cfb6fad0",
+        "market:read:0d3b25dfaa74300e",
+        "market:read:224e312a12da8b71",
+        "market:read:622936b0480c3daa",
+        "market:read:936d1c09d20a64bf",
+        "market:read:40faa16618255258",
+        "market:read:5757e8ca7df4fe19",
+        "market:read:654639ee2e940013",
+        "market:read:659fb62f14d67710"
+      ]
+    },
+    {
+      "file": "worker/src/lib/adaptiveMetaPolicyReplayRunner.ts",
+      "batch": "955-wait",
+      "statement_count": 4,
+      "migrated_count": 0,
+      "non_pg_count": 4,
+      "disposition": "retired_deleted_on_main",
+      "used_after_cutover": false,
+      "origin_main_status": "DELETED on origin/main in commit 38102f093 (PR #888, Card #830: remove retired meta-learning, linucb replay, and ipo_shadow dead code)",
+      "callers_evidence": "0 callers on origin/main; file removed by PR #888. Exists on branch base db44d7d77 only because cutover branch has not yet rebased past PR #888.",
+      "rationale": "Already deleted on origin/main (PR #888, 38102f093). Must NOT be migrated or modified on cutover branch to avoid delete/modify merge conflict and PG011 drift.",
+      "statement_keys": [
+        "core:read:5ac9a220b228dce6",
+        "core:read:ed205b1d768b0526",
+        "learning:read:f4a68dd366e087c5",
+        "multi_domain:read:57a35d79d73ac5bf"
+      ]
+    },
+    {
+      "file": "ml-controller/services/ipo_shadow_collection.py",
+      "batch": "955-wait",
+      "statement_count": 1,
+      "migrated_count": 0,
+      "non_pg_count": 1,
+      "disposition": "retired_deleted_on_main",
+      "used_after_cutover": false,
+      "origin_main_status": "DELETED on origin/main in commit 38102f093 (PR #888, Card #830: remove retired meta-learning, linucb replay, and ipo_shadow dead code)",
+      "callers_evidence": "0 callers on origin/main; file removed by PR #888. Exists on branch base db44d7d77 only because cutover branch has not yet rebased past PR #888.",
+      "rationale": "Already deleted on origin/main (PR #888, 38102f093). Must NOT be migrated or modified on cutover branch to avoid delete/modify merge conflict and PG011 drift.",
+      "statement_keys": [
+        "core:read:f59e24def3139130"
+      ]
+    },
+    {
+      "file": "worker/src/lib/schedulerPolicy.ts",
+      "batch": "955-wait",
+      "statement_count": 1,
+      "migrated_count": 1,
+      "non_pg_count": 0,
+      "disposition": "migrated_pg_native",
+      "used_after_cutover": true,
+      "origin_main_status": "active_no_sql_change (PR #733 added regime-shadow-v4-daily entry to TASK_POLICIES only; 0 SQL changed)",
+      "callers_evidence": "Production Worker scheduler calendar & holiday gate (`nextTwTradingDate`, `shouldRunScheduledTask`).",
+      "rationale": "1 inventory statement migrated with purely additive PG-native SQL constant and live PG16 parity.",
+      "statement_keys": [
+        "market:read:daac8b051f3ba6b7"
+      ]
+    },
+    {
+      "file": "tools/finlab_v4_remote_backfill.py",
+      "batch": "955-tool",
+      "statement_count": 44,
+      "migrated_count": 42,
+      "non_pg_count": 2,
+      "disposition": "migrated_pg_native",
+      "used_after_cutover": true,
+      "origin_main_status": "active_unchanged",
+      "callers_evidence": "PRODUCTION ACTIVE: copied into Dockerfile:87; imported and invoked by ml-service/modal_app.py:5675,5889,5922,6058 for daily FinLab capture/backfill/apply.",
+      "rationale": "42 real SQL inventory statements migrated with additive PG-native SQL constants/builders + live PG16 parity + shared locks (PR #902 external_evidence_items, PR #952 canonical_trading_restrictions). Remaining 2 inventory keys (core:write:fc324b37e148a2ed, core:write:edbc53167e0fc610) are Python regex literal patterns r'INSERT INTO stocks\\b' in re.match() statement partitioning, never executed against D1 or PG.",
+      "statement_keys": [
+        "core:read:142ae2d3e0d74073",
+        "core:write:edbc53167e0fc610",
+        "core:write:fc324b37e148a2ed",
+        "core:read:9b178df6514f06a9",
+        "market:read:8cf7e8d63e980d16",
+        "market:write:48fae48f8323115f",
+        "market:read:31806e5cbc4c381e",
+        "market:read:39234af0f7da4c10",
+        "market:read:41d22f9af07b15b6",
+        "market:read:51188c1a29d0ed85",
+        "market:read:57469b85f0cc6ca3",
+        "market:read:5c111d8e479da2bb",
+        "market:read:820a4debda070f4a",
+        "market:read:9492eefdf0db0372",
+        "market:read:992b2c5611402d7b",
+        "market:read:c3becc4796a5d606",
+        "market:read:cf83a950cba72388",
+        "market:read:ea1ade6a0651fee5",
+        "market:read:ecec8960c65e7b57",
+        "market:write:7db65b06a7f0e370",
+        "market:write:b4b61d51ab427520",
+        "market:write:b8ab5413c0bab446",
+        "market:write:2e9d870456e59908",
+        "market:write:5e0c47a2db578c89",
+        "market:read:7c2a1c8898e51230",
+        "market:read:ab1a420d4cc2ff3c",
+        "market:read:ea70f78374f5ee13",
+        "market:read:fd3355743fb2b003",
+        "market:write:a13cfe9e7447eaf7",
+        "ops:write:155efd628646c39b",
+        "ops:write:19d6c209187b87d9",
+        "ops:write:2014f5403f0fede3",
+        "ops:write:00accba149b00e8c",
+        "ops:write:f0e945e48190983f",
+        "ops:read:b813383afbbdbeb3",
+        "ops:write:34bc89b94860fa03",
+        "ops:write:7fe85baa970e9552",
+        "ops:write:b93e41dc9b8a1506",
+        "ops:write:da0ebcb692dcbab4",
+        "ops:write:edbcbda04a7cdee8",
+        "ops:read:f205a3184f0cb21f",
+        "ops:write:19c59184aaf6159f",
+        "ops:write:9de291e8b9c5aa9f",
+        "system_meta:read:d5f61d9bae1d490d"
+      ]
+    },
+    {
+      "file": "scripts/backfill.ts",
+      "batch": "955-tool",
+      "statement_count": 9,
+      "migrated_count": 0,
+      "non_pg_count": 9,
+      "disposition": "tool_retire_candidate",
+      "used_after_cutover": false,
+      "origin_main_status": "unchanged_manual_cli",
+      "callers_evidence": "0 callers in worker/, ml-controller/, ml-service/, infra/gcp-scheduler-jobs.json, Dockerfile, or .github/workflows/. Docstring: 'StockVision 首次上線一鍵歷史回填腳本' targeting legacy single D1 DB via Cloudflare REST API.",
+      "rationale": "Initial-launch one-time FinMind-to-single-D1 backfill script superseded by FinLab V4 canonical pipeline; never called in prod/cron/CI. Candidate for retirement after PG cutover.",
+      "statement_keys": [
+        "core:write:8721f671b34dcafa",
+        "core:read:28ca10e0f6633a7f",
+        "core:read:f493a2b9d8933b47",
+        "market:write:0f2520185837458a",
+        "market:write:4f83b5278b1a5c6a",
+        "market:write:d26593184b52a743",
+        "market:read:dcef7f68dcd58ef5",
+        "market:read:dde6fe6a669e561f",
+        "market:read:e8df2d0b572aa36b"
+      ]
+    },
+    {
+      "file": "scripts/deploy_worker_with_provenance.mjs",
+      "batch": "955-tool",
+      "statement_count": 8,
+      "migrated_count": 8,
+      "non_pg_count": 0,
+      "disposition": "migrated_pg_native",
+      "used_after_cutover": true,
+      "origin_main_status": "active_unchanged",
+      "callers_evidence": "CI/CD ACTIVE: invoked on every Worker deploy by .github/workflows/deploy-cloudflare.yml:176 and tools/deploy_units.py:39.",
+      "rationale": "All 8 inventory statements (10 live PG16 parity pairs, including tightened pg_catalog.pg_index indisvalid + exact partial-index tail check for idx_allocator_forecast_active_refs_v1) migrated with additive PG-native SQL constants. Actual cutover wiring to PG is tracked in Card #74 P2 (Claude SA Decision #2).",
+      "statement_keys": [
+        "core:read:1d598f7350bc32ab",
+        "learning:read:edb19d02500eb9db",
+        "market:read:70d90bb48dcc8297",
+        "market:read:f7c5aff5c9d9efd5",
+        "ops:read:8de76edeb47aa1a7",
+        "ops:read:fff76a47714392e4",
+        "paper:read:c8c35169fd6dff1e",
+        "system_meta:read:caa9246e10fe84b5"
+      ]
+    },
+    {
+      "file": "tools/finlab_paper_benchmark_backfill.py",
+      "batch": "955-tool",
+      "statement_count": 8,
+      "migrated_count": 0,
+      "non_pg_count": 8,
+      "disposition": "tool_retire_candidate",
+      "used_after_cutover": false,
+      "origin_main_status": "unchanged_manual_cli",
+      "callers_evidence": "0 callers across entire repo (git grep hits=0 in worker/src, ml-controller, ml-service, scripts, tools, .github, infra, Dockerfile).",
+      "rationale": "One-time manual historical paper benchmark backfill script calling Cloudflare D1 REST API directly; 0 scheduled or runtime callers. Candidate for retirement after PG cutover.",
+      "statement_keys": [
+        "core:read:66341e90bfee218a",
+        "core:read:b83aa6cbefe745c0",
+        "core:write:bdf77219c48fb86b",
+        "core:write:c2a1005421c5399b",
+        "market:write:30da36fce348ea1e",
+        "market:write:b6ef2a6733aeeae7",
+        "market:write:2de5a2a52cef98cd",
+        "multi_domain:write:a1aaedd184915798"
+      ]
+    },
+    {
+      "file": "tools/finlab_rights_adjustment.py",
+      "batch": "955-tool",
+      "statement_count": 8,
+      "migrated_count": 2,
+      "non_pg_count": 6,
+      "disposition": "migrated_pg_native",
+      "used_after_cutover": true,
+      "origin_main_status": "active_unchanged",
+      "callers_evidence": "Production caller tools/finlab_v4_remote_backfill.py:1658 imports capture_rights() (pure in-memory pandas); operator CLI emits production DB SQL files (first_stored.sql, preview.sql, explain.sql, apply.sql, rollback.sql, apply_pending.sql, rollback_pending.sql) via --dialect d1|pg (default d1).",
+      "rationale": "Per Claude SA Decision #3: added --dialect d1|pg (default d1 unchanged) + PG16 SQL generators (first_stored_pg_sql, build_rights_adjustment_pg_sql) covering the 2 production SQL-emitter inventory keys (10 live PG16 parity pairs across canonical_market_daily + stock_prices). Remaining 6 inventory keys are strictly inside replay() executing against local sqlite3.connect(':memory:') and remain local_sqlite_exempt.",
+      "statement_keys": [
+        "market:read:a2ca347fa75d5781",
+        "market:read:ea91379c22e00380",
+        "market:read:0f6cf9ded29ec272",
+        "market:read:9bb8bbfd02ca3b31",
+        "market:read:e3f9b2f60be19f8d",
+        "market:read:fb4dc183c396faa8",
+        "market:write:16f902b9ab35ac00",
+        "market:write:de2f98194536a6d7"
+      ]
+    },
+    {
+      "file": "tools/opb_v3_offline_replay.py",
+      "batch": "955-tool",
+      "statement_count": 6,
+      "migrated_count": 0,
+      "non_pg_count": 6,
+      "disposition": "tool_retire_candidate",
+      "used_after_cutover": false,
+      "origin_main_status": "unchanged_manual_cli",
+      "callers_evidence": "0 callers across repo/cron/Cloud Run/CI; operator-run offline read-only study using wrangler d1 execute --remote.",
+      "rationale": "Completed offline OPB v3 evidence replay study CLI; 0 prod/cron/CI callers. Candidate for retirement or on-demand PG port only if re-run post-cutover.",
+      "statement_keys": [
+        "market:read:eb60e36d2470e56a",
+        "market:read:15a63a406aed8d5f",
+        "market:read:4b3bc338ecdf90de",
+        "market:read:7fe60232d74aba70",
+        "paper:read:a92dae62b0a54914",
+        "paper:read:c5ba147d8ef8761b"
+      ]
+    },
+    {
+      "file": "ml-controller/scripts/audit_l3_production_ic.py",
+      "batch": "955-tool",
+      "statement_count": 4,
+      "migrated_count": 0,
+      "non_pg_count": 4,
+      "disposition": "tool_retire_candidate",
+      "used_after_cutover": false,
+      "origin_main_status": "unchanged_manual_cli",
+      "callers_evidence": "0 callers across repo/cron/Cloud Run/CI (git grep hits=0).",
+      "rationale": "Manual ad-hoc read-only L3 IC audit script; 0 prod/cron/CI callers. Candidate for retirement or on-demand PG port if needed post-cutover.",
+      "statement_keys": [
+        "core:read:b882d8b938d7d444",
+        "learning:read:8cebcd34e2efcc3d",
+        "market:read:3e4dda45dccd8983",
+        "market:read:decacb2a59e17ed1"
+      ]
+    },
+    {
+      "file": "tools/s12_state_space_pit_validation.py",
+      "batch": "955-tool",
+      "statement_count": 3,
+      "migrated_count": 0,
+      "non_pg_count": 3,
+      "disposition": "tool_retire_candidate",
+      "used_after_cutover": false,
+      "origin_main_status": "unchanged_manual_cli",
+      "callers_evidence": "0 prod/cron/Cloud Run/CI callers; only referenced by historical offline study scripts tools/*s12*post_exit_validation*.py.",
+      "rationale": "Completed historical S12 State-space v2 PIT validation study reading Cloudflare D1 REST API; 0 prod/cron/CI callers. Candidate for retirement.",
+      "statement_keys": [
+        "core:read:a9af85c8dbde46fa",
+        "learning:read:3cd2dc0d1556e59a",
+        "market:read:c51c6546f561b807"
+      ]
+    },
+    {
+      "file": "ml-controller/scripts/audit_ev_lineage_parity.py",
+      "batch": "955-tool",
+      "statement_count": 2,
+      "migrated_count": 0,
+      "non_pg_count": 2,
+      "disposition": "tool_retire_candidate",
+      "used_after_cutover": false,
+      "origin_main_status": "unchanged_manual_cli",
+      "callers_evidence": "0 callers across repo/cron/Cloud Run/CI (self-reference only).",
+      "rationale": "One-off historical EV lineage parity audit CLI; 0 prod/cron/CI callers. Candidate for retirement.",
+      "statement_keys": [
+        "core:read:cac436d160bc1c49",
+        "learning:read:f03aab24e6b520c8"
+      ]
+    },
+    {
+      "file": "tools/pymoo_l0_l4_dry_run_compare.py",
+      "batch": "955-tool",
+      "statement_count": 2,
+      "migrated_count": 0,
+      "non_pg_count": 2,
+      "disposition": "tool_retire_candidate",
+      "used_after_cutover": false,
+      "origin_main_status": "unchanged_manual_cli",
+      "callers_evidence": "0 callers across repo/cron/Cloud Run/CI (self-reference only).",
+      "rationale": "One-off historical pymoo L0/L4 offline dry-run comparison CLI; 0 prod/cron/CI callers. Candidate for retirement.",
+      "statement_keys": [
+        "core:read:e910f6cf1eb15e42",
+        "market:read:8e644ff1f4740ff0"
+      ]
+    },
+    {
+      "file": "ml-service/scripts/optuna_barrier.py",
+      "batch": "955-tool",
+      "statement_count": 2,
+      "migrated_count": 0,
+      "non_pg_count": 2,
+      "disposition": "tool_retire_candidate",
+      "used_after_cutover": false,
+      "origin_main_status": "unchanged_legacy_duplicate",
+      "callers_evidence": "0 callers: ml-controller/routers/optuna.py:63,414 adds ml-controller/optuna_scripts to sys.path and imports ml-controller/optuna_scripts/optuna_barrier.py (covered in batch 955-b3), NEVER ml-service/scripts/optuna_barrier.py.",
+      "rationale": "Unreferenced legacy duplicate of ml-controller/optuna_scripts/optuna_barrier.py (already covered in 955-b3); also writes local JSON instead of /api/admin/optuna-push. Candidate for retirement.",
+      "statement_keys": [
+        "market:read:ee0fa462f3408238",
+        "multi_domain:read:dcd66b0061c9b276"
+      ]
+    },
+    {
+      "file": "tools/d12_allocator_replay.py",
+      "batch": "955-tool",
+      "statement_count": 2,
+      "migrated_count": 2,
+      "non_pg_count": 0,
+      "disposition": "migrated_pg_native",
+      "used_after_cutover": true,
+      "origin_main_status": "active_r4_gate_d12_receipt (updated on main in PR #894 on 12/22)",
+      "callers_evidence": "RELEASE-GATE ACTIVE: referenced in origin/live/r17-r21 docs/live/R4_GATE_M12.md:112 (--tool tools/d12_allocator_replay.py) to generate D-12 allocator day-pairs receipt whenever allocator decision identity changes; read-only via CountingQueryOnly.",
+      "rationale": "Per Claude CR 必改 #7 & SA Decision #4: moved from tool_retire_candidate to active; both read-only inventory statements migrated with additive PG-native SQL constants (SIGNAL_DATES_PG_SQL, MARKET_NEXT_SESSION_PG_SQL) + live PG16 parity.",
+      "statement_keys": [
+        "market:read:7c3bff45033d178f",
+        "paper:read:223949ea85f55f15"
+      ]
+    },
+    {
+      "file": "tools/finlab_macro_context_snapshot.py",
+      "batch": "955-tool",
+      "statement_count": 2,
+      "migrated_count": 2,
+      "non_pg_count": 0,
+      "disposition": "migrated_pg_native",
+      "used_after_cutover": true,
+      "origin_main_status": "active_unchanged",
+      "callers_evidence": "PRODUCTION ACTIVE: copied into Dockerfile:88; imported and invoked by ml-service/modal_app.py:5674-5680 for FinLab macro context ingestion.",
+      "rationale": "All 2 inventory statements migrated with additive PG-native SQL constants + live PG16 parity + write lock registration.",
+      "statement_keys": [
+        "market:write:49ede2b9c1936b91",
+        "market:write:c5726932440fa8fd"
+      ]
+    },
+    {
+      "file": "tools/r13_allocator_archive_replay.py",
+      "batch": "955-tool",
+      "statement_count": 2,
+      "migrated_count": 2,
+      "non_pg_count": 0,
+      "disposition": "migrated_pg_native",
+      "used_after_cutover": true,
+      "origin_main_status": "active_r4_gate_dependency (imported by tools/d12_allocator_replay.py)",
+      "callers_evidence": "RELEASE-GATE ACTIVE: imported directly by tools/d12_allocator_replay.py:30 for R4_GATE_M12.md D-12 receipt generation; read-only via QueryOnly.",
+      "rationale": "Per Claude CR 必改 #7 & SA Decision #4: moved from tool_retire_candidate to active; both read-only inventory statements migrated with additive PG-native SQL constants (R13_MARKET_NEXT_SESSION_PG_SQL, R13_SIGNAL_DATES_PG_SQL) + live PG16 parity.",
+      "statement_keys": [
+        "market:read:f14d6e51c9a94d6e",
+        "paper:read:b5d7a3859dbf201b"
+      ]
+    },
+    {
+      "file": "ml-controller/scripts/repair_training_price_gaps.py",
+      "batch": "955-tool",
+      "statement_count": 1,
+      "migrated_count": 0,
+      "non_pg_count": 1,
+      "disposition": "tool_retire_candidate",
+      "used_after_cutover": false,
+      "origin_main_status": "unchanged_offline_sql_emitter",
+      "callers_evidence": "0 callers across repo/cron/Cloud Run/CI (git grep hits=0). Docstring: 'Build insert-only SQL from reviewed archived OHLCV; never executes a database write.' Zero D1/PG/network imports.",
+      "rationale": "Offline SQL text generator with zero DB/network connections and 0 prod/cron/CI callers. Candidate for retirement.",
+      "statement_keys": [
+        "market:write:480685915aedf300"
+      ]
+    },
+    {
+      "file": "tools/finlab_revenue_monthly_release.py",
+      "batch": "955-tool",
+      "statement_count": 1,
+      "migrated_count": 1,
+      "non_pg_count": 0,
+      "disposition": "migrated_pg_native",
+      "used_after_cutover": true,
+      "origin_main_status": "active_unchanged",
+      "callers_evidence": "PRODUCTION ACTIVE: imported and invoked by ml-service/modal_app.py:5917-5919 (monthly_release_asof lane).",
+      "rationale": "1 inventory statement migrated with additive PG-native SQL constant + live PG16 parity.",
+      "statement_keys": [
+        "market:read:57fab93c55adfdef"
+      ]
+    },
+    {
+      "file": "tools/plan_l4_canonical_session_repair.py",
+      "batch": "955-tool",
+      "statement_count": 1,
+      "migrated_count": 0,
+      "non_pg_count": 1,
+      "disposition": "tool_retire_candidate",
+      "used_after_cutover": false,
+      "origin_main_status": "unchanged_offline_sql_emitter",
+      "callers_evidence": "0 callers across repo/cron/Cloud Run/CI (git grep hits=0). Docstring: 'Offline-only repair planner. Emits bounded SQL; it has no D1/network/apply path.' Zero D1/PG/network imports.",
+      "rationale": "Offline SQL repair planner with zero DB/network connections and 0 prod/cron/CI callers. Candidate for retirement.",
+      "statement_keys": [
+        "market:write:10a90845b93d74a0"
+      ]
+    },
+    {
+      "file": "ml-service/scripts/adaptive_meta_policy_replay.py",
+      "batch": "955-tool",
+      "statement_count": 1,
+      "migrated_count": 0,
+      "non_pg_count": 1,
+      "disposition": "retired_deleted_on_main",
+      "used_after_cutover": false,
+      "origin_main_status": "DELETED on origin/main in commit 38102f093 (PR #888, Card #830)",
+      "callers_evidence": "0 callers on origin/main; file removed by PR #888.",
+      "rationale": "Already deleted on origin/main (PR #888, 38102f093). Must NOT be migrated or modified on cutover branch.",
+      "statement_keys": [
+        "multi_domain:read:9f373318da60946d"
+      ]
+    },
+    {
+      "file": "tools/d1/mk4_large_trader_prune.py",
+      "batch": "955-D1only",
+      "statement_count": 14,
+      "migrated_count": 0,
+      "non_pg_count": 14,
+      "disposition": "d1_only_retire_candidate",
+      "used_after_cutover": false,
+      "origin_main_status": "unchanged_d1_only",
+      "callers_evidence": "0 prod/cron/Cloud Run/CI callers (git grep hits=0 outside self/tests). Specifically built for Cloudflare D1 10GB database capacity pruning (MK-4 D1-CAP-V2).",
+      "rationale": "Per SPEC D1only rule: DO NOT translate. D1-capacity-specific pruning script will not be called after Cloud SQL PG cutover; hand to Claude/Wei for post-cutover retirement decision.",
+      "statement_keys": [
+        "market:read:39a2f43d56ca2a3f",
+        "market:write:bddc4363f54432d3",
+        "market:read:c77ce695f0a41089",
+        "market:read:01de7174ac8de689",
+        "market:read:d73a085b8cdfc582",
+        "market:read:3811bf177ea47169",
+        "market:read:bc305bd2ae6934a2",
+        "market:read:bad027dc730e300e",
+        "market:read:bd3391419c7caa1f",
+        "market:read:a3c3b767638bdd0b",
+        "market:write:7396a637015644bb",
+        "system_meta:read:d243d11584d17a9b",
+        "system_meta:read:f4c2e99462848853",
+        "system_meta:read:6b314a728d5e4507"
+      ]
+    },
+    {
+      "file": "tools/d1/backfill_us_session_date.py",
+      "batch": "955-D1only",
+      "statement_count": 5,
+      "migrated_count": 0,
+      "non_pg_count": 5,
+      "disposition": "d1_only_retire_candidate",
+      "used_after_cutover": false,
+      "origin_main_status": "unchanged_d1_only",
+      "callers_evidence": "0 prod/cron/Cloud Run/CI callers (git grep hits=0 outside self/tests). One-time D1 market migration 0014 backfill (US-DATE-ALIGN).",
+      "rationale": "Per SPEC D1only rule: DO NOT translate. One-time historical D1 migration 0014 backfill tool; will not be called after PG cutover. Candidate for retirement.",
+      "statement_keys": [
+        "market:read:4653fe9c0898aac2",
+        "market:read:5db776a19b67c2e6",
+        "market:read:d8274a278fa4467a",
+        "market:write:79640ffc48c94e63",
+        "system_meta:read:206cdba2b95daa9a"
+      ]
+    },
+    {
+      "file": "tools/d1/backfill_momentum_pool_definition.py",
+      "batch": "955-D1only",
+      "statement_count": 4,
+      "migrated_count": 0,
+      "non_pg_count": 4,
+      "disposition": "d1_only_retire_candidate",
+      "used_after_cutover": false,
+      "origin_main_status": "unchanged_d1_only",
+      "callers_evidence": "0 prod/cron/Cloud Run/CI callers (git grep hits=0 outside self/tests). One-time D1 market migration 0015 backfill (MOMENTUM-POOL-DEF).",
+      "rationale": "Per SPEC D1only rule: DO NOT translate. One-time historical D1 migration 0015 backfill tool; will not be called after PG cutover. Candidate for retirement.",
+      "statement_keys": [
+        "market:read:27ddce6a70eba6ce",
+        "market:read:89b2209fe3a7b5ca",
+        "market:write:f1f5e0e47cecda01",
+        "system_meta:read:417e5fe7c873896c"
+      ]
+    },
+    {
+      "file": "worker/src/lib/dataDomainShadowManifest.ts",
+      "batch": "955-D1only",
+      "statement_count": 1,
+      "migrated_count": 0,
+      "non_pg_count": 1,
+      "disposition": "d1_only_retire_candidate",
+      "used_after_cutover": false,
+      "origin_main_status": "unchanged_d1_only",
+      "callers_evidence": "0 cron/scheduled callers (infra/gcp-scheduler-jobs.json hits=0). Only SQL caller boundedDataDomainTableManifest(db: D1Database) is invoked exclusively by D1-to-D1 domain-split migration helpers dataDomainControlTableParity.ts (956-D1only) and dataDomainShadowBackfill.ts (956-D1only), reachable only via admin read/backfill endpoints.",
+      "rationale": "Per SPEC D1only rule & Claude SA Decision #5: DO NOT translate and DO NOT delete yet. D1-to-D1 legacy domain-split shadow backfill manifest helper (takes D1Database) is still reachable from an admin endpoint: after cutover, admin endpoint must return disabled (tracked in Card #1010). Hand retire-candidate list to Claude/Wei for post-cutover retirement.",
+      "statement_keys": [
+        "multi_domain:read:740c3823a25c36f7"
+      ],
+      "post_cutover_action": "after cutover, admin endpoint must return disabled (tracked in Card #1010; Claude SA Decision #5)"
+    }
+  ],
+  "migrated_statement_keys": [
+    "core:read:142ae2d3e0d74073",
+    "core:read:1e36ac77c5b60a15",
+    "core:read:1d598f7350bc32ab",
+    "core:read:9b178df6514f06a9",
+    "core:read:dd1a3bc1b7836902",
+    "core:read:fa8f36886679b09d",
+    "learning:read:4841b848015701b6",
+    "learning:read:edb19d02500eb9db",
+    "learning:read:5daaadbe7f5b68d6",
+    "learning:read:dd8d1bc71c6501d4",
+    "learning:read:fdac61d88221d1da",
+    "market:read:70d90bb48dcc8297",
+    "market:read:0d3b25dfaa74300e",
+    "market:read:10384dd8b1690871",
+    "market:read:1cc60b9832024fac",
+    "market:read:224e312a12da8b71",
+    "market:read:31806e5cbc4c381e",
+    "market:read:39234af0f7da4c10",
+    "market:read:392ed0364147a160",
+    "market:read:39981ce6298b01a9",
+    "market:read:40faa16618255258",
+    "market:read:41d22f9af07b15b6",
+    "market:read:4363cf294ac03b16",
+    "market:read:4413256512e3bbfc",
+    "market:read:442e8cdf663067f6",
+    "market:read:446bec81346a3b14",
+    "market:read:4faecf0597dad880",
+    "market:read:51188c1a29d0ed85",
+    "market:read:545a887b7b43a9bb",
+    "market:read:57469b85f0cc6ca3",
+    "market:read:5757e8ca7df4fe19",
+    "market:read:57fab93c55adfdef",
+    "market:read:5c111d8e479da2bb",
+    "market:read:5cb070d37b7b87d7",
+    "market:read:5f059251700494c6",
+    "market:read:622936b0480c3daa",
+    "market:read:654639ee2e940013",
+    "market:read:659fb62f14d67710",
+    "market:read:705f95e929f116d0",
+    "market:read:735edc1d7511aafb",
+    "market:read:7c2a1c8898e51230",
+    "market:read:7c3bff45033d178f",
+    "market:read:820a4debda070f4a",
+    "market:read:8cf7e8d63e980d16",
+    "market:read:936d1c09d20a64bf",
+    "market:read:9492eefdf0db0372",
+    "market:read:9686e86aa974a7ae",
+    "market:read:992b2c5611402d7b",
+    "market:read:9bbd3961f7af0228",
+    "market:read:f7c5aff5c9d9efd5",
+    "market:read:a2ca347fa75d5781",
+    "market:read:a7694ac2b8050cd7",
+    "market:read:ab1a420d4cc2ff3c",
+    "market:read:afd0aa36eef44645",
+    "market:read:b80e96da864fc29b",
+    "market:read:c3becc4796a5d606",
+    "market:read:cf83a950cba72388",
+    "market:read:d6f3ba62689878be",
+    "market:read:d885cad3cfb6fad0",
+    "market:read:daac8b051f3ba6b7",
+    "market:read:ea1ade6a0651fee5",
+    "market:read:ea70f78374f5ee13",
+    "market:read:ea91379c22e00380",
+    "market:read:ecec8960c65e7b57",
+    "market:read:f14d6e51c9a94d6e",
+    "market:read:f5b629e41d5cceac",
+    "market:read:faed9896ef2cf3d9",
+    "market:read:fd3355743fb2b003",
+    "market:write:2a91a68ecf2f9cba",
+    "market:write:2c9c9107f8c15253",
+    "market:write:2e9d870456e59908",
+    "market:write:48fae48f8323115f",
+    "market:write:49ede2b9c1936b91",
+    "market:write:5e0c47a2db578c89",
+    "market:write:7483f73d74c9f406",
+    "market:write:7994171355a49974",
+    "market:write:7db65b06a7f0e370",
+    "market:write:85059af122d43c04",
+    "market:write:8bb5b6786b0bb04d",
+    "market:write:a13cfe9e7447eaf7",
+    "market:write:a4452d1bc0102bac",
+    "market:write:aa02bdd4cc7d7785",
+    "market:write:adb211c1d18ccad0",
+    "market:write:b4b61d51ab427520",
+    "market:write:b8ab5413c0bab446",
+    "market:write:c5726932440fa8fd",
+    "market:write:dbcc21179574ffee",
+    "market:write:e72cb68908a790a5",
+    "ops:read:4411ee718676f5e4",
+    "ops:read:63c6fb3e29a54adf",
+    "ops:read:67a34703982e0788",
+    "ops:read:68e42baa828c4ff4",
+    "ops:read:8de76edeb47aa1a7",
+    "ops:read:7b1dd1db0946723a",
+    "ops:read:8b8b739f5ec48f4a",
+    "ops:read:92bc4cb651c9dc22",
+    "ops:read:b813383afbbdbeb3",
+    "ops:read:cc27ba8b270f34f6",
+    "ops:read:f205a3184f0cb21f",
+    "ops:read:fff76a47714392e4",
+    "ops:write:00accba149b00e8c",
+    "ops:write:155efd628646c39b",
+    "ops:write:19c59184aaf6159f",
+    "ops:write:19d6c209187b87d9",
+    "ops:write:2014f5403f0fede3",
+    "ops:write:34bc89b94860fa03",
+    "ops:write:3e61605c63496be1",
+    "ops:write:4e8a50cad6557609",
+    "ops:write:7fe85baa970e9552",
+    "ops:write:9de291e8b9c5aa9f",
+    "ops:write:9e331a3b652fae1a",
+    "ops:write:b93e41dc9b8a1506",
+    "ops:write:bf3ac191ba739601",
+    "ops:write:cd924ba6e0dae9f6",
+    "ops:write:da0ebcb692dcbab4",
+    "ops:write:edbcbda04a7cdee8",
+    "ops:write:f0e945e48190983f",
+    "paper:read:223949ea85f55f15",
+    "paper:read:b5d7a3859dbf201b",
+    "paper:read:c8c35169fd6dff1e",
+    "system_meta:read:caa9246e10fe84b5",
+    "system_meta:read:d5f61d9bae1d490d"
+  ],
+  "non_pg_statements": {
+    "core:read:28ca10e0f6633a7f": {
+      "file": "scripts/backfill.ts",
+      "batch": "955-tool",
+      "function": "getActiveStocks",
+      "direction": "read",
+      "disposition": "tool_retire_candidate",
+      "reason": "[tool_retire_candidate] Initial-launch one-time FinMind-to-single-D1 backfill script superseded by FinLab V4 canonical pipeline; never called in prod/cron/CI. Candidate for retirement after PG cutover."
+    },
+    "core:read:5ac9a220b228dce6": {
+      "file": "worker/src/lib/adaptiveMetaPolicyReplayRunner.ts",
+      "batch": "955-wait",
+      "function": "listAdaptiveMetaPolicyReplayRowsAcrossDomains",
+      "direction": "read",
+      "disposition": "retired_deleted_on_main",
+      "reason": "[retired_deleted_on_main] Already deleted on origin/main (PR #888, 38102f093). Must NOT be migrated or modified on cutover branch to avoid delete/modify merge conflict and PG011 drift."
+    },
+    "core:read:66341e90bfee218a": {
+      "file": "tools/finlab_paper_benchmark_backfill.py",
+      "batch": "955-tool",
+      "function": "ensure_stock",
+      "direction": "read",
+      "disposition": "tool_retire_candidate",
+      "reason": "[tool_retire_candidate] One-time manual historical paper benchmark backfill script calling Cloudflare D1 REST API directly; 0 scheduled or runtime callers. Candidate for retirement after PG cutover."
+    },
+    "core:read:a9af85c8dbde46fa": {
+      "file": "tools/s12_state_space_pit_validation.py",
+      "batch": "955-tool",
+      "function": "load_stock_identities",
+      "direction": "read",
+      "disposition": "tool_retire_candidate",
+      "reason": "[tool_retire_candidate] Completed historical S12 State-space v2 PIT validation study reading Cloudflare D1 REST API; 0 prod/cron/CI callers. Candidate for retirement."
+    },
+    "core:read:b83aa6cbefe745c0": {
+      "file": "tools/finlab_paper_benchmark_backfill.py",
+      "batch": "955-tool",
+      "function": "ensure_stock",
+      "direction": "read",
+      "disposition": "tool_retire_candidate",
+      "reason": "[tool_retire_candidate] One-time manual historical paper benchmark backfill script calling Cloudflare D1 REST API directly; 0 scheduled or runtime callers. Candidate for retirement after PG cutover."
+    },
+    "core:read:b882d8b938d7d444": {
+      "file": "ml-controller/scripts/audit_l3_production_ic.py",
+      "batch": "955-tool",
+      "function": "main",
+      "direction": "read",
+      "disposition": "tool_retire_candidate",
+      "reason": "[tool_retire_candidate] Manual ad-hoc read-only L3 IC audit script; 0 prod/cron/CI callers. Candidate for retirement or on-demand PG port if needed post-cutover."
+    },
+    "core:read:cac436d160bc1c49": {
+      "file": "ml-controller/scripts/audit_ev_lineage_parity.py",
+      "batch": "955-tool",
+      "function": "_rows",
+      "direction": "read",
+      "disposition": "tool_retire_candidate",
+      "reason": "[tool_retire_candidate] One-off historical EV lineage parity audit CLI; 0 prod/cron/CI callers. Candidate for retirement."
+    },
+    "core:read:e910f6cf1eb15e42": {
+      "file": "tools/pymoo_l0_l4_dry_run_compare.py",
+      "batch": "955-tool",
+      "function": "_load_stock_metadata",
+      "direction": "read",
+      "disposition": "tool_retire_candidate",
+      "reason": "[tool_retire_candidate] One-off historical pymoo L0/L4 offline dry-run comparison CLI; 0 prod/cron/CI callers. Candidate for retirement."
+    },
+    "core:read:ed205b1d768b0526": {
+      "file": "worker/src/lib/adaptiveMetaPolicyReplayRunner.ts",
+      "batch": "955-wait",
+      "function": "listAdaptiveMetaPolicyReplayRowsAcrossDomains",
+      "direction": "read",
+      "disposition": "retired_deleted_on_main",
+      "reason": "[retired_deleted_on_main] Already deleted on origin/main (PR #888, 38102f093). Must NOT be migrated or modified on cutover branch to avoid delete/modify merge conflict and PG011 drift."
+    },
+    "core:read:f493a2b9d8933b47": {
+      "file": "scripts/backfill.ts",
+      "batch": "955-tool",
+      "function": "retrainStock",
+      "direction": "read",
+      "disposition": "tool_retire_candidate",
+      "reason": "[tool_retire_candidate] Initial-launch one-time FinMind-to-single-D1 backfill script superseded by FinLab V4 canonical pipeline; never called in prod/cron/CI. Candidate for retirement after PG cutover."
+    },
+    "core:read:f59e24def3139130": {
+      "file": "ml-controller/services/ipo_shadow_collection.py",
+      "batch": "955-wait",
+      "function": "collect_native_daily",
+      "direction": "read",
+      "disposition": "retired_deleted_on_main",
+      "reason": "[retired_deleted_on_main] Already deleted on origin/main (PR #888, 38102f093). Must NOT be migrated or modified on cutover branch to avoid delete/modify merge conflict and PG011 drift."
+    },
+    "core:write:8721f671b34dcafa": {
+      "file": "scripts/backfill.ts",
+      "batch": "955-tool",
+      "function": "backfillMarketRisk",
+      "direction": "write",
+      "disposition": "tool_retire_candidate",
+      "reason": "[tool_retire_candidate] Initial-launch one-time FinMind-to-single-D1 backfill script superseded by FinLab V4 canonical pipeline; never called in prod/cron/CI. Candidate for retirement after PG cutover."
+    },
+    "core:write:bdf77219c48fb86b": {
+      "file": "tools/finlab_paper_benchmark_backfill.py",
+      "batch": "955-tool",
+      "function": "ensure_stock",
+      "direction": "write",
+      "disposition": "tool_retire_candidate",
+      "reason": "[tool_retire_candidate] One-time manual historical paper benchmark backfill script calling Cloudflare D1 REST API directly; 0 scheduled or runtime callers. Candidate for retirement after PG cutover."
+    },
+    "core:write:c2a1005421c5399b": {
+      "file": "tools/finlab_paper_benchmark_backfill.py",
+      "batch": "955-tool",
+      "function": "write_sql_file",
+      "direction": "write",
+      "disposition": "tool_retire_candidate",
+      "reason": "[tool_retire_candidate] One-time manual historical paper benchmark backfill script calling Cloudflare D1 REST API directly; 0 scheduled or runtime callers. Candidate for retirement after PG cutover."
+    },
+    "core:write:edbc53167e0fc610": {
+      "file": "tools/finlab_v4_remote_backfill.py",
+      "batch": "955-tool",
+      "function": "materialize_canonical_to_d1",
+      "direction": "write",
+      "disposition": "non_sql_regex_pattern",
+      "reason": "Python regex literal r'INSERT INTO stocks\\b' in re.match() statement router (tools/finlab_v4_remote_backfill.py:5054); never executed against D1 or PG."
+    },
+    "core:write:fc324b37e148a2ed": {
+      "file": "tools/finlab_v4_remote_backfill.py",
+      "batch": "955-tool",
+      "function": "materialize_canonical_to_d1",
+      "direction": "write",
+      "disposition": "non_sql_regex_pattern",
+      "reason": "Python regex literal r'INSERT INTO stocks\\b' in re.match() statement router (tools/finlab_v4_remote_backfill.py:5053); never executed against D1 or PG."
+    },
+    "learning:read:3cd2dc0d1556e59a": {
+      "file": "tools/s12_state_space_pit_validation.py",
+      "batch": "955-tool",
+      "function": "load_formal_s12_outcomes",
+      "direction": "read",
+      "disposition": "tool_retire_candidate",
+      "reason": "[tool_retire_candidate] Completed historical S12 State-space v2 PIT validation study reading Cloudflare D1 REST API; 0 prod/cron/CI callers. Candidate for retirement."
+    },
+    "learning:read:8cebcd34e2efcc3d": {
+      "file": "ml-controller/scripts/audit_l3_production_ic.py",
+      "batch": "955-tool",
+      "function": "main",
+      "direction": "read",
+      "disposition": "tool_retire_candidate",
+      "reason": "[tool_retire_candidate] Manual ad-hoc read-only L3 IC audit script; 0 prod/cron/CI callers. Candidate for retirement or on-demand PG port if needed post-cutover."
+    },
+    "learning:read:f03aab24e6b520c8": {
+      "file": "ml-controller/scripts/audit_ev_lineage_parity.py",
+      "batch": "955-tool",
+      "function": "_rows",
+      "direction": "read",
+      "disposition": "tool_retire_candidate",
+      "reason": "[tool_retire_candidate] One-off historical EV lineage parity audit CLI; 0 prod/cron/CI callers. Candidate for retirement."
+    },
+    "learning:read:f4a68dd366e087c5": {
+      "file": "worker/src/lib/adaptiveMetaPolicyReplayRunner.ts",
+      "batch": "955-wait",
+      "function": "listAdaptiveMetaPolicyReplayRowsAcrossDomains",
+      "direction": "read",
+      "disposition": "retired_deleted_on_main",
+      "reason": "[retired_deleted_on_main] Already deleted on origin/main (PR #888, 38102f093). Must NOT be migrated or modified on cutover branch to avoid delete/modify merge conflict and PG011 drift."
+    },
+    "market:read:01de7174ac8de689": {
+      "file": "tools/d1/mk4_large_trader_prune.py",
+      "batch": "955-D1only",
+      "function": "delete",
+      "direction": "read",
+      "disposition": "d1_only_retire_candidate",
+      "reason": "[d1_only_retire_candidate] Per SPEC D1only rule: DO NOT translate. D1-capacity-specific pruning script will not be called after Cloud SQL PG cutover; hand to Claude/Wei for post-cutover retirement decision."
+    },
+    "market:read:0f6cf9ded29ec272": {
+      "file": "tools/finlab_rights_adjustment.py",
+      "batch": "955-tool",
+      "function": "replay",
+      "direction": "read",
+      "disposition": "local_sqlite_exempt",
+      "reason": "[local_sqlite_exempt] Strictly inside replay() executing against local sqlite3.connect(':memory:') for offline verification; production SQL-emitting functions (first_stored_statements, d1_statements) are migrated to PG via --dialect d1|pg (Claude SA Decision #3)."
+    },
+    "market:read:15a63a406aed8d5f": {
+      "file": "tools/opb_v3_offline_replay.py",
+      "batch": "955-tool",
+      "function": "prices",
+      "direction": "read",
+      "disposition": "tool_retire_candidate",
+      "reason": "[tool_retire_candidate] Completed offline OPB v3 evidence replay study CLI; 0 prod/cron/CI callers. Candidate for retirement or on-demand PG port only if re-run post-cutover."
+    },
+    "market:read:27ddce6a70eba6ce": {
+      "file": "tools/d1/backfill_momentum_pool_definition.py",
+      "batch": "955-D1only",
+      "function": "main",
+      "direction": "read",
+      "disposition": "d1_only_retire_candidate",
+      "reason": "[d1_only_retire_candidate] Per SPEC D1only rule: DO NOT translate. One-time historical D1 migration 0015 backfill tool; will not be called after PG cutover. Candidate for retirement."
+    },
+    "market:read:3811bf177ea47169": {
+      "file": "tools/d1/mk4_large_trader_prune.py",
+      "batch": "955-D1only",
+      "function": "estimate",
+      "direction": "read",
+      "disposition": "d1_only_retire_candidate",
+      "reason": "[d1_only_retire_candidate] Per SPEC D1only rule: DO NOT translate. D1-capacity-specific pruning script will not be called after Cloud SQL PG cutover; hand to Claude/Wei for post-cutover retirement decision."
+    },
+    "market:read:39a2f43d56ca2a3f": {
+      "file": "tools/d1/mk4_large_trader_prune.py",
+      "batch": "955-D1only",
+      "function": "build_delete_sql",
+      "direction": "read",
+      "disposition": "d1_only_retire_candidate",
+      "reason": "[d1_only_retire_candidate] Per SPEC D1only rule: DO NOT translate. D1-capacity-specific pruning script will not be called after Cloud SQL PG cutover; hand to Claude/Wei for post-cutover retirement decision."
+    },
+    "market:read:3e4dda45dccd8983": {
+      "file": "ml-controller/scripts/audit_l3_production_ic.py",
+      "batch": "955-tool",
+      "function": "main",
+      "direction": "read",
+      "disposition": "tool_retire_candidate",
+      "reason": "[tool_retire_candidate] Manual ad-hoc read-only L3 IC audit script; 0 prod/cron/CI callers. Candidate for retirement or on-demand PG port if needed post-cutover."
+    },
+    "market:read:4653fe9c0898aac2": {
+      "file": "tools/d1/backfill_us_session_date.py",
+      "batch": "955-D1only",
+      "function": "main",
+      "direction": "read",
+      "disposition": "d1_only_retire_candidate",
+      "reason": "[d1_only_retire_candidate] Per SPEC D1only rule: DO NOT translate. One-time historical D1 migration 0014 backfill tool; will not be called after PG cutover. Candidate for retirement."
+    },
+    "market:read:4b3bc338ecdf90de": {
+      "file": "tools/opb_v3_offline_replay.py",
+      "batch": "955-tool",
+      "function": "prices",
+      "direction": "read",
+      "disposition": "tool_retire_candidate",
+      "reason": "[tool_retire_candidate] Completed offline OPB v3 evidence replay study CLI; 0 prod/cron/CI callers. Candidate for retirement or on-demand PG port only if re-run post-cutover."
+    },
+    "market:read:5db776a19b67c2e6": {
+      "file": "tools/d1/backfill_us_session_date.py",
+      "batch": "955-D1only",
+      "function": "main",
+      "direction": "read",
+      "disposition": "d1_only_retire_candidate",
+      "reason": "[d1_only_retire_candidate] Per SPEC D1only rule: DO NOT translate. One-time historical D1 migration 0014 backfill tool; will not be called after PG cutover. Candidate for retirement."
+    },
+    "market:read:7fe60232d74aba70": {
+      "file": "tools/opb_v3_offline_replay.py",
+      "batch": "955-tool",
+      "function": "prices",
+      "direction": "read",
+      "disposition": "tool_retire_candidate",
+      "reason": "[tool_retire_candidate] Completed offline OPB v3 evidence replay study CLI; 0 prod/cron/CI callers. Candidate for retirement or on-demand PG port only if re-run post-cutover."
+    },
+    "market:read:89b2209fe3a7b5ca": {
+      "file": "tools/d1/backfill_momentum_pool_definition.py",
+      "batch": "955-D1only",
+      "function": "main",
+      "direction": "read",
+      "disposition": "d1_only_retire_candidate",
+      "reason": "[d1_only_retire_candidate] Per SPEC D1only rule: DO NOT translate. One-time historical D1 migration 0015 backfill tool; will not be called after PG cutover. Candidate for retirement."
+    },
+    "market:read:8e644ff1f4740ff0": {
+      "file": "tools/pymoo_l0_l4_dry_run_compare.py",
+      "batch": "955-tool",
+      "function": "_load_stock_metadata",
+      "direction": "read",
+      "disposition": "tool_retire_candidate",
+      "reason": "[tool_retire_candidate] One-off historical pymoo L0/L4 offline dry-run comparison CLI; 0 prod/cron/CI callers. Candidate for retirement."
+    },
+    "market:read:9bb8bbfd02ca3b31": {
+      "file": "tools/finlab_rights_adjustment.py",
+      "batch": "955-tool",
+      "function": "replay",
+      "direction": "read",
+      "disposition": "local_sqlite_exempt",
+      "reason": "[local_sqlite_exempt] Strictly inside replay() executing against local sqlite3.connect(':memory:') for offline verification; production SQL-emitting functions (first_stored_statements, d1_statements) are migrated to PG via --dialect d1|pg (Claude SA Decision #3)."
+    },
+    "market:read:a3c3b767638bdd0b": {
+      "file": "tools/d1/mk4_large_trader_prune.py",
+      "batch": "955-D1only",
+      "function": "other_dataset_counts",
+      "direction": "read",
+      "disposition": "d1_only_retire_candidate",
+      "reason": "[d1_only_retire_candidate] Per SPEC D1only rule: DO NOT translate. D1-capacity-specific pruning script will not be called after Cloud SQL PG cutover; hand to Claude/Wei for post-cutover retirement decision."
+    },
+    "market:read:bad027dc730e300e": {
+      "file": "tools/d1/mk4_large_trader_prune.py",
+      "batch": "955-D1only",
+      "function": "export_rows",
+      "direction": "read",
+      "disposition": "d1_only_retire_candidate",
+      "reason": "[d1_only_retire_candidate] Per SPEC D1only rule: DO NOT translate. D1-capacity-specific pruning script will not be called after Cloud SQL PG cutover; hand to Claude/Wei for post-cutover retirement decision."
+    },
+    "market:read:bc305bd2ae6934a2": {
+      "file": "tools/d1/mk4_large_trader_prune.py",
+      "batch": "955-D1only",
+      "function": "estimate",
+      "direction": "read",
+      "disposition": "d1_only_retire_candidate",
+      "reason": "[d1_only_retire_candidate] Per SPEC D1only rule: DO NOT translate. D1-capacity-specific pruning script will not be called after Cloud SQL PG cutover; hand to Claude/Wei for post-cutover retirement decision."
+    },
+    "market:read:bd3391419c7caa1f": {
+      "file": "tools/d1/mk4_large_trader_prune.py",
+      "batch": "955-D1only",
+      "function": "guard",
+      "direction": "read",
+      "disposition": "d1_only_retire_candidate",
+      "reason": "[d1_only_retire_candidate] Per SPEC D1only rule: DO NOT translate. D1-capacity-specific pruning script will not be called after Cloud SQL PG cutover; hand to Claude/Wei for post-cutover retirement decision."
+    },
+    "market:read:c51c6546f561b807": {
+      "file": "tools/s12_state_space_pit_validation.py",
+      "batch": "955-tool",
+      "function": "load_market_prices",
+      "direction": "read",
+      "disposition": "tool_retire_candidate",
+      "reason": "[tool_retire_candidate] Completed historical S12 State-space v2 PIT validation study reading Cloudflare D1 REST API; 0 prod/cron/CI callers. Candidate for retirement."
+    },
+    "market:read:c77ce695f0a41089": {
+      "file": "tools/d1/mk4_large_trader_prune.py",
+      "batch": "955-D1only",
+      "function": "category_counts_sql",
+      "direction": "read",
+      "disposition": "d1_only_retire_candidate",
+      "reason": "[d1_only_retire_candidate] Per SPEC D1only rule: DO NOT translate. D1-capacity-specific pruning script will not be called after Cloud SQL PG cutover; hand to Claude/Wei for post-cutover retirement decision."
+    },
+    "market:read:d73a085b8cdfc582": {
+      "file": "tools/d1/mk4_large_trader_prune.py",
+      "batch": "955-D1only",
+      "function": "delete",
+      "direction": "read",
+      "disposition": "d1_only_retire_candidate",
+      "reason": "[d1_only_retire_candidate] Per SPEC D1only rule: DO NOT translate. D1-capacity-specific pruning script will not be called after Cloud SQL PG cutover; hand to Claude/Wei for post-cutover retirement decision."
+    },
+    "market:read:d8274a278fa4467a": {
+      "file": "tools/d1/backfill_us_session_date.py",
+      "batch": "955-D1only",
+      "function": "main",
+      "direction": "read",
+      "disposition": "d1_only_retire_candidate",
+      "reason": "[d1_only_retire_candidate] Per SPEC D1only rule: DO NOT translate. One-time historical D1 migration 0014 backfill tool; will not be called after PG cutover. Candidate for retirement."
+    },
+    "market:read:dcef7f68dcd58ef5": {
+      "file": "scripts/backfill.ts",
+      "batch": "955-tool",
+      "function": "retrainStock",
+      "direction": "read",
+      "disposition": "tool_retire_candidate",
+      "reason": "[tool_retire_candidate] Initial-launch one-time FinMind-to-single-D1 backfill script superseded by FinLab V4 canonical pipeline; never called in prod/cron/CI. Candidate for retirement after PG cutover."
+    },
+    "market:read:dde6fe6a669e561f": {
+      "file": "scripts/backfill.ts",
+      "batch": "955-tool",
+      "function": "retrainStock",
+      "direction": "read",
+      "disposition": "tool_retire_candidate",
+      "reason": "[tool_retire_candidate] Initial-launch one-time FinMind-to-single-D1 backfill script superseded by FinLab V4 canonical pipeline; never called in prod/cron/CI. Candidate for retirement after PG cutover."
+    },
+    "market:read:decacb2a59e17ed1": {
+      "file": "ml-controller/scripts/audit_l3_production_ic.py",
+      "batch": "955-tool",
+      "function": "main",
+      "direction": "read",
+      "disposition": "tool_retire_candidate",
+      "reason": "[tool_retire_candidate] Manual ad-hoc read-only L3 IC audit script; 0 prod/cron/CI callers. Candidate for retirement or on-demand PG port if needed post-cutover."
+    },
+    "market:read:e3f9b2f60be19f8d": {
+      "file": "tools/finlab_rights_adjustment.py",
+      "batch": "955-tool",
+      "function": "replay",
+      "direction": "read",
+      "disposition": "local_sqlite_exempt",
+      "reason": "[local_sqlite_exempt] Strictly inside replay() executing against local sqlite3.connect(':memory:') for offline verification; production SQL-emitting functions (first_stored_statements, d1_statements) are migrated to PG via --dialect d1|pg (Claude SA Decision #3)."
+    },
+    "market:read:e8df2d0b572aa36b": {
+      "file": "scripts/backfill.ts",
+      "batch": "955-tool",
+      "function": "retrainStock",
+      "direction": "read",
+      "disposition": "tool_retire_candidate",
+      "reason": "[tool_retire_candidate] Initial-launch one-time FinMind-to-single-D1 backfill script superseded by FinLab V4 canonical pipeline; never called in prod/cron/CI. Candidate for retirement after PG cutover."
+    },
+    "market:read:eb60e36d2470e56a": {
+      "file": "tools/opb_v3_offline_replay.py",
+      "batch": "955-tool",
+      "function": "fetch",
+      "direction": "read",
+      "disposition": "tool_retire_candidate",
+      "reason": "[tool_retire_candidate] Completed offline OPB v3 evidence replay study CLI; 0 prod/cron/CI callers. Candidate for retirement or on-demand PG port only if re-run post-cutover."
+    },
+    "market:read:ee0fa462f3408238": {
+      "file": "ml-service/scripts/optuna_barrier.py",
+      "batch": "955-tool",
+      "function": "load_prices_from_d1",
+      "direction": "read",
+      "disposition": "tool_retire_candidate",
+      "reason": "[tool_retire_candidate] Unreferenced legacy duplicate of ml-controller/optuna_scripts/optuna_barrier.py (already covered in 955-b3); also writes local JSON instead of /api/admin/optuna-push. Candidate for retirement."
+    },
+    "market:read:fb4dc183c396faa8": {
+      "file": "tools/finlab_rights_adjustment.py",
+      "batch": "955-tool",
+      "function": "replay",
+      "direction": "read",
+      "disposition": "local_sqlite_exempt",
+      "reason": "[local_sqlite_exempt] Strictly inside replay() executing against local sqlite3.connect(':memory:') for offline verification; production SQL-emitting functions (first_stored_statements, d1_statements) are migrated to PG via --dialect d1|pg (Claude SA Decision #3)."
+    },
+    "market:write:0f2520185837458a": {
+      "file": "scripts/backfill.ts",
+      "batch": "955-tool",
+      "function": "backfillStock",
+      "direction": "write",
+      "disposition": "tool_retire_candidate",
+      "reason": "[tool_retire_candidate] Initial-launch one-time FinMind-to-single-D1 backfill script superseded by FinLab V4 canonical pipeline; never called in prod/cron/CI. Candidate for retirement after PG cutover."
+    },
+    "market:write:10a90845b93d74a0": {
+      "file": "tools/plan_l4_canonical_session_repair.py",
+      "batch": "955-tool",
+      "function": "plan_repair",
+      "direction": "write",
+      "disposition": "tool_retire_candidate",
+      "reason": "[tool_retire_candidate] Offline SQL repair planner with zero DB/network connections and 0 prod/cron/CI callers. Candidate for retirement."
+    },
+    "market:write:16f902b9ab35ac00": {
+      "file": "tools/finlab_rights_adjustment.py",
+      "batch": "955-tool",
+      "function": "replay",
+      "direction": "write",
+      "disposition": "local_sqlite_exempt",
+      "reason": "[local_sqlite_exempt] Strictly inside replay() executing against local sqlite3.connect(':memory:') for offline verification; production SQL-emitting functions (first_stored_statements, d1_statements) are migrated to PG via --dialect d1|pg (Claude SA Decision #3)."
+    },
+    "market:write:2de5a2a52cef98cd": {
+      "file": "tools/finlab_paper_benchmark_backfill.py",
+      "batch": "955-tool",
+      "function": "write_sql_file",
+      "direction": "write",
+      "disposition": "tool_retire_candidate",
+      "reason": "[tool_retire_candidate] One-time manual historical paper benchmark backfill script calling Cloudflare D1 REST API directly; 0 scheduled or runtime callers. Candidate for retirement after PG cutover."
+    },
+    "market:write:30da36fce348ea1e": {
+      "file": "tools/finlab_paper_benchmark_backfill.py",
+      "batch": "955-tool",
+      "function": "upsert_prices",
+      "direction": "write",
+      "disposition": "tool_retire_candidate",
+      "reason": "[tool_retire_candidate] One-time manual historical paper benchmark backfill script calling Cloudflare D1 REST API directly; 0 scheduled or runtime callers. Candidate for retirement after PG cutover."
+    },
+    "market:write:480685915aedf300": {
+      "file": "ml-controller/scripts/repair_training_price_gaps.py",
+      "batch": "955-tool",
+      "function": "render_sql",
+      "direction": "write",
+      "disposition": "tool_retire_candidate",
+      "reason": "[tool_retire_candidate] Offline SQL text generator with zero DB/network connections and 0 prod/cron/CI callers. Candidate for retirement."
+    },
+    "market:write:4f83b5278b1a5c6a": {
+      "file": "scripts/backfill.ts",
+      "batch": "955-tool",
+      "function": "backfillStock",
+      "direction": "write",
+      "disposition": "tool_retire_candidate",
+      "reason": "[tool_retire_candidate] Initial-launch one-time FinMind-to-single-D1 backfill script superseded by FinLab V4 canonical pipeline; never called in prod/cron/CI. Candidate for retirement after PG cutover."
+    },
+    "market:write:7396a637015644bb": {
+      "file": "tools/d1/mk4_large_trader_prune.py",
+      "batch": "955-D1only",
+      "function": "rollback_sql",
+      "direction": "write",
+      "disposition": "d1_only_retire_candidate",
+      "reason": "[d1_only_retire_candidate] Per SPEC D1only rule: DO NOT translate. D1-capacity-specific pruning script will not be called after Cloud SQL PG cutover; hand to Claude/Wei for post-cutover retirement decision."
+    },
+    "market:write:79640ffc48c94e63": {
+      "file": "tools/d1/backfill_us_session_date.py",
+      "batch": "955-D1only",
+      "function": "update_sql",
+      "direction": "write",
+      "disposition": "d1_only_retire_candidate",
+      "reason": "[d1_only_retire_candidate] Per SPEC D1only rule: DO NOT translate. One-time historical D1 migration 0014 backfill tool; will not be called after PG cutover. Candidate for retirement."
+    },
+    "market:write:b6ef2a6733aeeae7": {
+      "file": "tools/finlab_paper_benchmark_backfill.py",
+      "batch": "955-tool",
+      "function": "upsert_prices",
+      "direction": "write",
+      "disposition": "tool_retire_candidate",
+      "reason": "[tool_retire_candidate] One-time manual historical paper benchmark backfill script calling Cloudflare D1 REST API directly; 0 scheduled or runtime callers. Candidate for retirement after PG cutover."
+    },
+    "market:write:bddc4363f54432d3": {
+      "file": "tools/d1/mk4_large_trader_prune.py",
+      "batch": "955-D1only",
+      "function": "build_delete_sql",
+      "direction": "write",
+      "disposition": "d1_only_retire_candidate",
+      "reason": "[d1_only_retire_candidate] Per SPEC D1only rule: DO NOT translate. D1-capacity-specific pruning script will not be called after Cloud SQL PG cutover; hand to Claude/Wei for post-cutover retirement decision."
+    },
+    "market:write:d26593184b52a743": {
+      "file": "scripts/backfill.ts",
+      "batch": "955-tool",
+      "function": "backfillStock",
+      "direction": "write",
+      "disposition": "tool_retire_candidate",
+      "reason": "[tool_retire_candidate] Initial-launch one-time FinMind-to-single-D1 backfill script superseded by FinLab V4 canonical pipeline; never called in prod/cron/CI. Candidate for retirement after PG cutover."
+    },
+    "market:write:de2f98194536a6d7": {
+      "file": "tools/finlab_rights_adjustment.py",
+      "batch": "955-tool",
+      "function": "replay",
+      "direction": "write",
+      "disposition": "local_sqlite_exempt",
+      "reason": "[local_sqlite_exempt] Strictly inside replay() executing against local sqlite3.connect(':memory:') for offline verification; production SQL-emitting functions (first_stored_statements, d1_statements) are migrated to PG via --dialect d1|pg (Claude SA Decision #3)."
+    },
+    "market:write:f1f5e0e47cecda01": {
+      "file": "tools/d1/backfill_momentum_pool_definition.py",
+      "batch": "955-D1only",
+      "function": "update_sql",
+      "direction": "write",
+      "disposition": "d1_only_retire_candidate",
+      "reason": "[d1_only_retire_candidate] Per SPEC D1only rule: DO NOT translate. One-time historical D1 migration 0015 backfill tool; will not be called after PG cutover. Candidate for retirement."
+    },
+    "multi_domain:read:57a35d79d73ac5bf": {
+      "file": "worker/src/lib/adaptiveMetaPolicyReplayRunner.ts",
+      "batch": "955-wait",
+      "function": "listAdaptiveMetaPolicyReplayRows",
+      "direction": "read",
+      "disposition": "retired_deleted_on_main",
+      "reason": "[retired_deleted_on_main] Already deleted on origin/main (PR #888, 38102f093). Must NOT be migrated or modified on cutover branch to avoid delete/modify merge conflict and PG011 drift."
+    },
+    "multi_domain:read:740c3823a25c36f7": {
+      "file": "worker/src/lib/dataDomainShadowManifest.ts",
+      "batch": "955-D1only",
+      "function": "boundedDataDomainTableManifest",
+      "direction": "read",
+      "disposition": "d1_only_retire_candidate",
+      "reason": "[d1_only_retire_candidate] Per SPEC D1only rule & Claude SA Decision #5: DO NOT translate. Admin endpoint still reaches this D1-only helper: after cutover, admin endpoint must return disabled (tracked in Card #1010).",
+      "post_cutover_action": "after cutover, admin endpoint must return disabled (tracked in Card #1010)"
+    },
+    "multi_domain:read:9f373318da60946d": {
+      "file": "ml-service/scripts/adaptive_meta_policy_replay.py",
+      "batch": "955-tool",
+      "function": "load_rows_from_d1",
+      "direction": "read",
+      "disposition": "retired_deleted_on_main",
+      "reason": "[retired_deleted_on_main] Already deleted on origin/main (PR #888, 38102f093). Must NOT be migrated or modified on cutover branch."
+    },
+    "multi_domain:read:dcd66b0061c9b276": {
+      "file": "ml-service/scripts/optuna_barrier.py",
+      "batch": "955-tool",
+      "function": "load_prices_from_d1",
+      "direction": "read",
+      "disposition": "tool_retire_candidate",
+      "reason": "[tool_retire_candidate] Unreferenced legacy duplicate of ml-controller/optuna_scripts/optuna_barrier.py (already covered in 955-b3); also writes local JSON instead of /api/admin/optuna-push. Candidate for retirement."
+    },
+    "multi_domain:write:a1aaedd184915798": {
+      "file": "tools/finlab_paper_benchmark_backfill.py",
+      "batch": "955-tool",
+      "function": "write_sql_file",
+      "direction": "write",
+      "disposition": "tool_retire_candidate",
+      "reason": "[tool_retire_candidate] One-time manual historical paper benchmark backfill script calling Cloudflare D1 REST API directly; 0 scheduled or runtime callers. Candidate for retirement after PG cutover."
+    },
+    "paper:read:a92dae62b0a54914": {
+      "file": "tools/opb_v3_offline_replay.py",
+      "batch": "955-tool",
+      "function": "fetch",
+      "direction": "read",
+      "disposition": "tool_retire_candidate",
+      "reason": "[tool_retire_candidate] Completed offline OPB v3 evidence replay study CLI; 0 prod/cron/CI callers. Candidate for retirement or on-demand PG port only if re-run post-cutover."
+    },
+    "paper:read:c5ba147d8ef8761b": {
+      "file": "tools/opb_v3_offline_replay.py",
+      "batch": "955-tool",
+      "function": "first_formal_plan",
+      "direction": "read",
+      "disposition": "tool_retire_candidate",
+      "reason": "[tool_retire_candidate] Completed offline OPB v3 evidence replay study CLI; 0 prod/cron/CI callers. Candidate for retirement or on-demand PG port only if re-run post-cutover."
+    },
+    "system_meta:read:206cdba2b95daa9a": {
+      "file": "tools/d1/backfill_us_session_date.py",
+      "batch": "955-D1only",
+      "function": "main",
+      "direction": "read",
+      "disposition": "d1_only_retire_candidate",
+      "reason": "[d1_only_retire_candidate] Per SPEC D1only rule: DO NOT translate. One-time historical D1 migration 0014 backfill tool; will not be called after PG cutover. Candidate for retirement."
+    },
+    "system_meta:read:417e5fe7c873896c": {
+      "file": "tools/d1/backfill_momentum_pool_definition.py",
+      "batch": "955-D1only",
+      "function": "main",
+      "direction": "read",
+      "disposition": "d1_only_retire_candidate",
+      "reason": "[d1_only_retire_candidate] Per SPEC D1only rule: DO NOT translate. One-time historical D1 migration 0015 backfill tool; will not be called after PG cutover. Candidate for retirement."
+    },
+    "system_meta:read:6b314a728d5e4507": {
+      "file": "tools/d1/mk4_large_trader_prune.py",
+      "batch": "955-D1only",
+      "function": "check_index",
+      "direction": "read",
+      "disposition": "d1_only_retire_candidate",
+      "reason": "[d1_only_retire_candidate] Per SPEC D1only rule: DO NOT translate. D1-capacity-specific pruning script will not be called after Cloud SQL PG cutover; hand to Claude/Wei for post-cutover retirement decision."
+    },
+    "system_meta:read:d243d11584d17a9b": {
+      "file": "tools/d1/mk4_large_trader_prune.py",
+      "batch": "955-D1only",
+      "function": "SqliteD1.run",
+      "direction": "read",
+      "disposition": "d1_only_retire_candidate",
+      "reason": "[d1_only_retire_candidate] Per SPEC D1only rule: DO NOT translate. D1-capacity-specific pruning script will not be called after Cloud SQL PG cutover; hand to Claude/Wei for post-cutover retirement decision."
+    },
+    "system_meta:read:f4c2e99462848853": {
+      "file": "tools/d1/mk4_large_trader_prune.py",
+      "batch": "955-D1only",
+      "function": "SqliteD1.run",
+      "direction": "read",
+      "disposition": "d1_only_retire_candidate",
+      "reason": "[d1_only_retire_candidate] Per SPEC D1only rule: DO NOT translate. D1-capacity-specific pruning script will not be called after Cloud SQL PG cutover; hand to Claude/Wei for post-cutover retirement decision."
+    }
+  }
+}

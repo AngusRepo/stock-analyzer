@@ -1,5 +1,34 @@
 import type { StrategyPortfolioMetrics } from './multiStrategyPleRouter'
 import type { StrategyEvidenceMode } from './strategySpec'
+import {
+  DomainRoutingConfigError,
+  PgExecutionError,
+  PgTransportUnavailableError,
+  routedQueryAll,
+  type DualSqlSpec,
+  type FlowRoutingContext,
+} from './pgNativeRouting'
+
+export const STRATEGY_PORTFOLIO_BACKTEST_SQL: DualSqlSpec = {
+  id: 'research.strategy_portfolio.backtest_overrides',
+  d1Sql: `
+        SELECT run_date, strategy, timerange, total_trades, win_rate,
+               sharpe, sortino, calmar, max_drawdown, cagr,
+               profit_factor, expectancy, raw_results, created_at
+          FROM backtest_results
+         WHERE total_trades > 0
+           AND run_date <= ?
+         ORDER BY run_date DESC, created_at DESC
+         LIMIT ?
+      `,
+  pgSql:
+    'SELECT run_date, strategy, timerange, total_trades, win_rate, ' +
+    'sharpe, sortino, calmar, max_drawdown, cagr, ' +
+    'profit_factor, expectancy, raw_results, created_at ' +
+    'FROM research.backtest_results ' +
+    'WHERE total_trades > 0 AND run_date <= $1 ' +
+    'ORDER BY run_date DESC, created_at DESC NULLS LAST LIMIT $2',
+}
 
 export const STRATEGY_PORTFOLIO_METRICS_SOURCE_VERSION = 'strategy-portfolio-metrics-v2'
 
@@ -123,6 +152,7 @@ export interface LoadStrategyPortfolioMetricOptions {
   backtestLimit?: number
   knownStrategyIds?: string[]
   evidenceMode?: StrategyEvidenceMode
+  routing?: FlowRoutingContext
 }
 
 function cleanText(value: unknown): string {
@@ -1000,19 +1030,25 @@ export async function loadStrategyPortfolioMetricOverrides(
   }
 
   if (evidenceMode === 'live_current') {
+    if (!options.routing) {
+      throw new DomainRoutingConfigError('routing_not_frozen', 'research')
+    }
     try {
-      const { results } = await db.prepare(`
-        SELECT run_date, strategy, timerange, total_trades, win_rate,
-               sharpe, sortino, calmar, max_drawdown, cagr,
-               profit_factor, expectancy, raw_results, created_at
-          FROM backtest_results
-         WHERE total_trades > 0
-           AND run_date <= ?
-         ORDER BY run_date DESC, created_at DESC
-         LIMIT ?
-      `).bind(asOfDate, backtestLimit).all<StrategyBacktestResultMetricRow>()
-      backtestRows = results ?? []
+      backtestRows = await routedQueryAll<StrategyBacktestResultMetricRow>({
+        domain: 'research',
+        db,
+        routing: options.routing,
+        sql: STRATEGY_PORTFOLIO_BACKTEST_SQL,
+        params: [asOfDate, backtestLimit],
+      })
     } catch (error) {
+      if (
+        error instanceof DomainRoutingConfigError ||
+        error instanceof PgTransportUnavailableError ||
+        error instanceof PgExecutionError
+      ) {
+        throw error
+      }
       errors.push(error instanceof Error ? error.message : String(error))
     }
   }
@@ -1060,3 +1096,42 @@ export async function loadStrategyPortfolioMetricOverrides(
     },
   }
 }
+
+// ── Card #954 (P1 learning Batch 3): PG-native SQL (additive; D1 unchanged) ──
+// Read-only `learning` statements (2 pending SELECTs; `research:read:397ebbadc5809ba2`
+// was already migrated & verified in P0). Unwired in Phase 1 (do NOT route `learning`).
+
+export const STRATEGY_PORTFOLIO_REWARD_LEDGER_PG_SQL = `
+SELECT strategy_id, strategy_version, strategy_status, alpha_bucket,
+       horizon_days, samples, hit_rate, avg_return_pct, reward_sum,
+       max_drawdown_pct, coverage, market_segment, regime, evidence_json,
+       updated_at
+  FROM learning.strategy_reward_ledger
+ WHERE samples > 0
+   AND selection_contract_version = 'selection-reference-snapshot-v3'
+   AND date_end < $1
+   AND ($2::text = 'all' OR market_segment = $3 OR market_segment = 'all' OR market_segment IS NULL)
+   AND ($4::text IS NULL OR regime = $5 OR regime = 'all' OR regime IS NULL)
+ ORDER BY updated_at DESC, samples DESC, strategy_id ASC, legacy_rowid ASC
+ LIMIT $6
+`.trim()
+
+export const STRATEGY_PORTFOLIO_DECISION_LOG_PG_SQL = `
+WITH ranked AS (
+  SELECT date, symbol, strategy_id, alpha_bucket, match_score,
+         ROW_NUMBER() OVER (
+           PARTITION BY strategy_id
+           ORDER BY date DESC, symbol ASC, legacy_rowid ASC
+         ) AS strategy_row_number
+    FROM learning.strategy_decision_log
+   WHERE matched = 1
+     AND evaluable = 1
+     AND evaluation_contract_version = 'strategy-evaluation-v2'
+     AND date <= $1
+     AND date >= sv_compat.sqlite_date(sv_compat.sqlite_datetime($2::text, '-' || $3::text || ' days'))
+)
+SELECT date, symbol, strategy_id, alpha_bucket, match_score
+  FROM ranked
+ WHERE strategy_row_number <= $4
+ ORDER BY date DESC, strategy_id ASC, symbol ASC, strategy_row_number ASC
+`.trim()

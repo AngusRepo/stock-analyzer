@@ -760,6 +760,27 @@ test('3b + 5. Execution order loads R2 source BEFORE old matrix/refs, and stream
   for (let i = 0; i < universe.length; i += 1) {
     coreSqlite.prepare('INSERT INTO stocks (id, symbol, name) VALUES (?, ?, ?)').run(i + 1, universe[i].symbol, universe[i].name)
   }
+  learningSqlite.prepare(`
+    INSERT INTO learning_retention_releases_v1 (artifact_id, checksum, dataset_id, row_count)
+    VALUES ('released-floor:strategy_decision_log:2026-10-30',
+            'sha256:0000000000000000000000000000000000000000000000000000000000000000',
+            'strategy_decision_log:released_floor', 1)
+  `).run()
+  coreSqlite.exec(`
+    CREATE TABLE IF NOT EXISTS market_trading_sessions (
+      session_date TEXT PRIMARY KEY,
+      source TEXT NOT NULL DEFAULT 'test',
+      sample_size INTEGER NOT NULL DEFAULT 100
+    );
+  `)
+  for (let ms = Date.parse('2026-10-20T00:00:00Z'); ms <= Date.parse('2026-12-10T00:00:00Z'); ms += 86_400_000) {
+    const d = new Date(ms)
+    const dow = d.getUTCDay()
+    if (dow !== 0 && dow !== 6) {
+      coreSqlite.prepare(`INSERT OR IGNORE INTO market_trading_sessions (session_date, source, sample_size) VALUES (?, 'test', 100)`)
+        .run(d.toISOString().slice(0, 10))
+    }
+  }
 
   // Build v4 then revert 0193 cells to v3 neutral-unavailable baseline
   const v4Plan = buildLayer1StrategyBreadthPlan(universe, specs, atomicOptions)

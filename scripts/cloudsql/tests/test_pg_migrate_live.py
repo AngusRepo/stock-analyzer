@@ -624,7 +624,7 @@ class TestPgMigrateLivePG16(unittest.TestCase):
             for rrole in pm.RUNTIME_ROLES:
                 conn.execute(f'GRANT USAGE ON SCHEMA learning TO "{rrole}"')
 
-            # Create test IAM-equivalent login roles bound to sv_cd_migrate and sv_cd_check
+            # Create test IAM-equivalent login role bound to single CD role sv_cd_migrate (SA 12/28: no sv_cd_check)
             conn.execute(
                 f"CREATE ROLE {cd_mig_login} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT PASSWORD '{test_pw}'"
             )
@@ -632,13 +632,7 @@ class TestPgMigrateLivePG16(unittest.TestCase):
             conn.execute(f"GRANT sv_owner TO {cd_mig_login} WITH INHERIT FALSE, SET TRUE")
             conn.execute(f'GRANT CONNECT ON DATABASE "{dbname}" TO {cd_mig_login}')
 
-            conn.execute(
-                f"CREATE ROLE {cd_chk_login} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE INHERIT PASSWORD '{test_pw}'"
-            )
-            conn.execute(f"GRANT sv_cd_check TO {cd_chk_login} WITH INHERIT TRUE")
-            conn.execute(f'GRANT CONNECT ON DATABASE "{dbname}" TO {cd_chk_login}')
-
-            # Verify role attributes & connection limits (SPEC §4: sv_cd_migrate=2, sv_cd_check=2)
+            # Verify role attributes & connection limits (sv_cd_migrate=2; sv_cd_check MUST NOT exist!)
             role_attrs = {
                 r[0]: r[1:]
                 for r in conn.execute(
@@ -648,10 +642,9 @@ class TestPgMigrateLivePG16(unittest.TestCase):
             }
             self.assertEqual(role_attrs["sv_owner"], (False, False, False, False, -1))
             self.assertEqual(role_attrs["sv_cd_migrate"], (False, False, False, False, 2))
-            self.assertEqual(role_attrs["sv_cd_check"], (False, False, False, False, 2))
+            self.assertNotIn("sv_cd_check", role_attrs)
 
         mig_dsn = f"host={host} port={port} user={cd_mig_login} password={test_pw} dbname={dbname}"
-        chk_dsn = f"host={host} port={port} user={cd_chk_login} password={test_pw} dbname={dbname}"
         mig_spec = fpc.PgConnSpec(mode="dsn", dsn=mig_dsn, secrets=(test_pw, cd_mig_login))
 
         try:
@@ -713,23 +706,22 @@ class TestPgMigrateLivePG16(unittest.TestCase):
                         conn.execute("ROLLBACK TO SAVEPOINT sp_rt")
                     conn.rollback()
 
-            # 4. sv_cd_check CAN SELECT sv_mirror.applied_sql_v1, CANNOT mutate ledger or read learning tables!
-            with self.psycopg.connect(chk_dsn, autocommit=False) as cconn:
-                n_rows = cconn.execute("SELECT COUNT(*) FROM sv_mirror.applied_sql_v1").fetchone()[0]
-                self.assertEqual(n_rows, 1)
-                cconn.execute("SAVEPOINT sp_chk1")
-                with self.assertRaises(
-                    (self.psycopg.errors.InsufficientPrivilege, self.psycopg.errors.ReadOnlySqlTransaction)
-                ):
-                    cconn.execute(
-                        "INSERT INTO sv_mirror.applied_sql_v1 (filename, sha256, applied_at) VALUES ('x', 'y', 'z')"
-                    )
-                cconn.execute("ROLLBACK TO SAVEPOINT sp_chk1")
-                cconn.execute("SAVEPOINT sp_chk2")
-                with self.assertRaises(self.psycopg.errors.InsufficientPrivilege):
-                    cconn.execute("SELECT COUNT(*) FROM learning.pg74_cd_new_tbl")
-                cconn.execute("ROLLBACK TO SAVEPOINT sp_chk2")
-                cconn.rollback()
+            # 4. sv_cd_migrate read-only plan WITH `--set-role sv_owner` reads ledger cleanly inside READ ONLY tx
+            #    and CANNOT mutate ledger in that mode!
+            with tempfile.TemporaryDirectory() as td_plan:
+                root_p = Path(td_plan)
+                mroot_p = root_p / "scripts" / "cloudsql" / "pg_migrations"
+                _write_mig(
+                    mroot_p,
+                    "learning",
+                    "0001_cd_new_table.sql",
+                    "-- pg-migrate: kind=additive\n-- pg-migrate: tx=on\n"
+                    "CREATE TABLE learning.pg74_cd_new_tbl (id BIGINT PRIMARY KEY, payload TEXT);\n"
+                    "INSERT INTO learning.pg74_cd_new_tbl VALUES (1, 'ok');\n",
+                )
+                r_plan = pm.cmd_plan(mig_spec, repo_root=root_p, migrations_dir=mroot_p, set_role="sv_owner")
+                self.assertEqual(r_plan["status"], "PLAN_OK")
+                self.assertEqual(r_plan["pending_additive"], [])
 
             # 5. Mutation proof (SPEC §4): revoking ALTER DEFAULT PRIVILEGES FOR ROLE sv_owner causes
             #    newly created tables to become UNREADABLE by sv_readonly!
@@ -780,10 +772,21 @@ class TestPgMigrateLivePG16(unittest.TestCase):
 
     def test_cr_r1_files_applied_before_the_header_change_stay_up_to_date(self) -> None:
         self._reset_schemas()
+        # Seed legacy (pre-header) SHAs for all HEADER_ONLY_SHA_ALIASES files, and seed
+        # current SHAs for any other auto-run pg_migrations files present in the repo
+        # (e.g. sv_compat/0003, 0004 added on integration branches) so this test stays
+        # independent of unrelated future migrations while verifying all 6 aliased files
+        # are treated as already applied (no pending additive / no re-baseline).
+        alias_keys = set(afs.HEADER_ONLY_SHA_ALIASES.keys())
         for key, (old, _new) in afs.HEADER_ONLY_SHA_ALIASES.items():
             self._seed_ledger(key, old, "applied")
+        all_files, _disc_errs = pm.discover_migrations(REPO_ROOT / "scripts" / "cloudsql" / "pg_migrations")
+        for mf in all_files:
+            if mf.rel_key not in alias_keys:
+                self._seed_ledger(mf.rel_key, mf.sha256, "applied")
         plan = pm.cmd_plan(self.pg_spec, repo_root=REPO_ROOT)
         self.assertEqual((plan["status"], plan["pending_additive"]), ("PLAN_OK", []), plan["blockers"])
+        self.assertTrue(alias_keys.isdisjoint(set(plan["pending_additive"])))
         with tempfile.TemporaryDirectory() as td:
             head = subprocess.run(
                 ["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
@@ -792,6 +795,7 @@ class TestPgMigrateLivePG16(unittest.TestCase):
                 self.pg_spec, repo_root=REPO_ROOT, commit_sha=head, catalog_diff_reports=_zero_diff_reports(Path(td))
             )
         self.assertEqual(res["recorded"], [])
+        self.assertTrue(alias_keys.isdisjoint(set(res["recorded"])))
 
     def test_cr_r1_baseline_only_marks_files_of_that_commit_with_all_domains_checked(self) -> None:
         self._reset_schemas()
@@ -922,7 +926,7 @@ class TestPgMigrateLivePG16(unittest.TestCase):
     def test_cr_r1_roles_cd_74_runs_as_non_superuser_cloudsql_admin_and_hands_over_ownership(self) -> None:
         """Cloud SQL's admin has CREATEROLE + CREATEDB only; the file must work without SUPERUSER / BYPASSRLS."""
         self._reset_schemas()
-        roles = ("sv_cd_migrate", "sv_cd_check", "sv_owner", *pm.RUNTIME_ROLES)
+        roles = ("sv_cd_migrate", "sv_owner", *pm.RUNTIME_ROLES)
         with self.psycopg.connect(self.dsn, autocommit=True) as conn:
             db, su = conn.execute("SELECT current_database(), current_user").fetchone()
 
@@ -1320,6 +1324,134 @@ class TestPgMigrateLivePG16(unittest.TestCase):
                 conn.execute("DROP SCHEMA IF EXISTS learning CASCADE")
                 conn.execute("DROP SCHEMA IF EXISTS sv_mirror CASCADE")
                 conn.execute(f'DROP ROLE IF EXISTS "{canary_user}"')
+
+    def test_9_cr_r5_3_pg_only_manual_visibility_and_register_manual_indisvalid_live(self) -> None:
+        """PR #990 CR r5 #3:
+        - plan / apply / render_safe_summary surface pg_only/ manual files and whether applied.
+        - register-manual refuses when index is missing OR exists with pg_index.indisvalid=false.
+        - register-manual succeeds once index is valid, writing status='applied' to ledger.
+        - Subsequent plan / apply remain PLAN_OK / APPLY_OK with 0 ledger_file_missing_from_repo,
+          and SHA drift on a registered pg_only file is detected."""
+        self._reset_schemas()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            mroot = root / "scripts" / "cloudsql" / "pg_migrations"
+            _write_mig(
+                mroot,
+                "learning",
+                "0001_base_tbl.sql",
+                "-- pg-migrate: kind=additive\n-- pg-migrate: tx=on\n"
+                "CREATE TABLE learning.r5_tbl (id INT PRIMARY KEY, tag TEXT);\n",
+            )
+            manual_sql = (
+                "-- pg-migrate: kind=additive\n"
+                "-- pg-migrate: tx=off\n"
+                "-- pg-migrate: runner=manual_psql\n"
+                "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_r5_tbl_tag ON learning.r5_tbl (tag);\n"
+            )
+            p_manual = _write_mig(mroot, "pg_only", "0001_manual_idx.sql", manual_sql)
+            manual_key = "pg_migrations/pg_only/0001_manual_idx.sql"
+
+            # Apply base table first; apply result must report manual_pg_only pending!
+            r_apply = self._apply(root)
+            self.assertEqual((r_apply["status"], r_apply["applied_count"]), ("APPLY_OK", 1))
+            self.assertEqual(r_apply["manual_pg_only_pending"], [manual_key])
+            self.assertEqual(len(r_apply["manual_pg_only"]), 1)
+            self.assertEqual(r_apply["manual_pg_only"][0]["filename"], manual_key)
+            self.assertEqual(r_apply["manual_pg_only"][0]["plan_action"], "manual_pending")
+            self.assertFalse(r_apply["manual_pg_only"][0]["completed"])
+
+            # Plan and job summary must surface pending manual_pg_only file
+            r_plan_pending = pm.cmd_plan(self.pg_spec, repo_root=root, migrations_dir=mroot)
+            self.assertEqual(r_plan_pending["status"], "PLAN_OK")
+            self.assertEqual(r_plan_pending["manual_pg_only_pending"], [manual_key])
+            md_pending = pm.render_safe_summary(r_plan_pending)
+            self.assertIn(manual_key, md_pending)
+            self.assertIn("manual_pending", md_pending)
+
+            # 1) register-manual BEFORE index exists -> MUST refuse!
+            with self.assertRaises(pm.PgMigrateError) as ctx_missing:
+                pm.cmd_register_manual_pg_only(
+                    self.pg_spec, target_file=manual_key, repo_root=root, migrations_dir=mroot
+                )
+            self.assertEqual(ctx_missing.exception.error_code, "manual_index_missing")
+
+            # CR r6 #2: passing --verify-index for an unrelated valid index MUST NOT bypass
+            # verification of the file's own index when missing!
+            with self.assertRaises(pm.PgMigrateError) as ctx_bypass_missing:
+                pm.cmd_register_manual_pg_only(
+                    self.pg_spec,
+                    target_file=manual_key,
+                    repo_root=root,
+                    migrations_dir=mroot,
+                    verify_indexes=["learning.r5_tbl_pkey"],
+                )
+            self.assertEqual(ctx_bypass_missing.exception.error_code, "manual_index_missing")
+
+            # 2) Create index, then mark pg_index.indisvalid = false -> MUST STILL refuse!
+            with self.psycopg.connect(self.dsn, autocommit=True) as conn:
+                conn.execute("CREATE INDEX idx_r5_tbl_tag ON learning.r5_tbl (tag)")
+                conn.execute(
+                    "UPDATE pg_index SET indisvalid = false "
+                    "WHERE indexrelid = 'learning.idx_r5_tbl_tag'::regclass"
+                )
+            with self.assertRaises(pm.PgMigrateError) as ctx_invalid:
+                pm.cmd_register_manual_pg_only(
+                    self.pg_spec, target_file=manual_key, repo_root=root, migrations_dir=mroot
+                )
+            self.assertEqual(ctx_invalid.exception.error_code, "manual_index_invalid")
+
+            # CR r6 #2: passing --verify-index for an unrelated valid index MUST NOT bypass
+            # verification when the file's own index has indisvalid=false!
+            with self.assertRaises(pm.PgMigrateError) as ctx_bypass_invalid:
+                pm.cmd_register_manual_pg_only(
+                    self.pg_spec,
+                    target_file=manual_key,
+                    repo_root=root,
+                    migrations_dir=mroot,
+                    verify_indexes=["learning.r5_tbl_pkey"],
+                )
+            self.assertEqual(ctx_bypass_invalid.exception.error_code, "manual_index_invalid")
+
+            # 3) Restore indisvalid = true -> register-manual SUCCEEDS!
+            with self.psycopg.connect(self.dsn, autocommit=True) as conn:
+                conn.execute(
+                    "UPDATE pg_index SET indisvalid = true "
+                    "WHERE indexrelid = 'learning.idx_r5_tbl_tag'::regclass"
+                )
+            r_reg = pm.cmd_register_manual_pg_only(
+                self.pg_spec, target_file=manual_key, repo_root=root, migrations_dir=mroot
+            )
+            self.assertEqual(r_reg["status"], "REGISTER_MANUAL_OK")
+            self.assertEqual(r_reg["filename"], manual_key)
+            self.assertEqual(
+                r_reg["verified_indexes"],
+                [{"schema": "learning", "index": "idx_r5_tbl_tag", "indisvalid": True}],
+            )
+
+            # 4) Plan & apply after registration -> PLAN_OK, 0 ledger_file_missing_from_repo, applied in summary!
+            r_plan_done = pm.cmd_plan(self.pg_spec, repo_root=root, migrations_dir=mroot)
+            self.assertEqual(r_plan_done["status"], "PLAN_OK", r_plan_done)
+            self.assertEqual(r_plan_done["blockers"], [])
+            self.assertEqual(r_plan_done["manual_pg_only_pending"], [])
+            self.assertEqual(r_plan_done["manual_pg_only"][0]["plan_action"], "manual_applied")
+            self.assertTrue(r_plan_done["manual_pg_only"][0]["completed"])
+            md_done = pm.render_safe_summary(r_plan_done)
+            self.assertIn(manual_key, md_done)
+            self.assertIn("manual_applied", md_done)
+
+            r_apply_noop = self._apply(root)
+            self.assertEqual((r_apply_noop["status"], r_apply_noop["applied_count"]), ("APPLY_OK", 0))
+            self.assertEqual(r_apply_noop["manual_pg_only_pending"], [])
+
+            # 5) Mutate registered pg_only file -> plan MUST catch SHA drift!
+            p_manual.write_text(manual_sql + "-- drifted\n", encoding="utf-8")
+            r_plan_drift = pm.cmd_plan(self.pg_spec, repo_root=root, migrations_dir=mroot)
+            self.assertEqual(r_plan_drift["status"], "PLAN_BLOCKED")
+            self.assertTrue(
+                any("sha_mismatch_applied" in b and manual_key in b for b in r_plan_drift["blockers"]),
+                r_plan_drift["blockers"],
+            )
 
 
 if __name__ == "__main__":

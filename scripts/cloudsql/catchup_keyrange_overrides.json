@@ -44,7 +44,7 @@
       "where_evidence": [
         "worker/src/lib/strategyLearning.ts:1941,3012 (INSERT daily decisions)",
         "worker/src/lib/strategyLearning.ts:5438 (UPDATE WHERE date=? AND symbol=? AND strategy_id=? AND strategy_version=?)",
-        "worker/src/lib/strategyNeutralRelabel.ts:2319,2847 (UPDATE evaluability WHERE date=? AND symbol=? AND strategy_id=? AND strategy_version=?)",
+        "worker/src/lib/strategyNeutralRelabel.ts:2520,3059 (UPDATE evaluability WHERE date=? AND symbol=? AND strategy_id=? AND strategy_version=?)",
         "worker/src/lib/legacyStrategyEvidenceMigration.ts:222 (UPDATE WHERE decision_id=? ...)",
         "worker/src/lib/auditJsonArchive.ts:148-172,243-276,784 (UPDATE JSON blob scrub WHERE decision_id IN ... AND date < ?)",
         "worker/src/lib/retentionExactRows.ts:47 -> worker/src/lib/retentionLearningDrainGates.ts:102-108 (45d hot-window retention DELETE by date)"
@@ -67,7 +67,7 @@
         "ml-controller/services/recommendation_service.py:5055,5060,5804 (DELETE/INSERT daily predictions)",
         "ml-controller/services/learning_write_outbox.py:71,773,780 (outbox idempotent replay DELETE/INSERT predictions by prediction_date)",
         "ml-controller/services/_predictions_schema.py:52,61 -> ml-controller/services/verify_service.py:581,591 (batch UPDATE via UPDATE_VERIFY_SQL and clear_verification_labels UPDATE predictions by id; VERIFICATION_HORIZON_SESSIONS=5, stale_grace_days=10)",
-        "worker/src/routes/other.ts:2662 (manual prediction INSERT)",
+        "worker/src/routes/other.ts:2657 (manual prediction INSERT)",
         "ml-controller/scripts/backfill_predictions_run_contract.py:30 (T1 manual CAS UPDATE WHERE id=? AND forecast_data=?)",
         "ml-controller/scripts/decompact_predictions_run_contract.py:33 (T1 manual CAS UPDATE WHERE id=? AND forecast_data=?)",
         "worker/src/lib/retentionExactRows.ts:47 -> worker/src/lib/retentionArchiveOnly.ts:175 (retention DELETE by prediction_date)"
@@ -339,8 +339,8 @@
         "idx_l4_opb_arm_replay_retry_v1_attempt"
       ],
       "where_evidence": [
-        "ml-controller/services/l4_opb_arm_replay.py:743,749,752,757 (INSERT/DELETE by context_identity/signal_date and DELETE WHERE last_attempt_at < ?)",
-        "ml-controller/services/l4_opb_cutover_warm_start.py:1027,1030,1039,1044,1206,1394 (UPDATE/INSERT/DELETE by context_identity/signal_date)"
+        "ml-controller/services/l4_opb_arm_replay.py:800,806,809,814 (INSERT/DELETE by context_identity/signal_date and DELETE WHERE last_attempt_at < ?)",
+        "ml-controller/services/l4_opb_cutover_warm_start.py:1036,1039,1048,1053,1215,1403 (UPDATE/INSERT/DELETE by context_identity/signal_date)"
       ],
       "unbounded_mutation_notes": "Small queue table (<20k rows); pre-registered with last_attempt_at index."
     }

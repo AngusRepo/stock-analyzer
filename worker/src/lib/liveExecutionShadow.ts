@@ -3,12 +3,13 @@ import { paperExecutionFetch } from './paperExecutionScope'
 import type { AuthoritativeExecutionSnapshot } from './authoritativeExecutionSnapshot'
 import {
   buildExecutionShadowPacket,
-  submitSignedExecutionShadowPacket,
+  submitSignedExecutionShadowWithColdStartRetry,
   type ExecutionShadowClientEnv,
 } from './liveExecutionGatewayClient'
 import { recordPaperExecutionEvent } from './paperExecutionEvents'
 import { getRiskConfig } from './riskConfig'
 import type { StockVisionOrderIntent } from './stockvisionOrderIntent'
+import { executionQuoteMaxAgeMs, getTradingConfig, type ResolvedExecutionQuoteMaxAgeMs } from './tradingConfig'
 import type { TwOrderLotType } from './twMarketRules'
 import { validateOrder } from './validateOrder'
 
@@ -29,6 +30,7 @@ export async function runLiveExecutionShadow(input: {
   env: ExecutionShadowEnv
   intent: StockVisionOrderIntent
   snapshots: Partial<Record<TwOrderLotType, AuthoritativeExecutionSnapshot>>
+  quoteMaxAgeMs?: ResolvedExecutionQuoteMaxAgeMs
   referencePrice: number
   limitUp: number
   limitDown: number
@@ -60,11 +62,13 @@ export async function runLiveExecutionShadow(input: {
   const riskChecksPassed = validation.approved && validation.adjustedOrder == null
   let result: Record<string, unknown>
   try {
-    const packet = buildExecutionShadowPacket({
+    const quoteMaxAgeMs = input.quoteMaxAgeMs ?? executionQuoteMaxAgeMs(await getTradingConfig(input.env.KV))
+    const buildPacket = () => buildExecutionShadowPacket({
       intent: input.intent,
       idempotencyKey: idempotencyKey(input.intent),
       shadowScope: String(input.env.LIVE_EXECUTION_SHADOW_SCOPE ?? ''),
       snapshots: input.snapshots,
+      quoteMaxAgeMs,
       marketReference: {
         referencePrice: input.referencePrice,
         limitUp: input.limitUp,
@@ -78,7 +82,11 @@ export async function runLiveExecutionShadow(input: {
         marketPhase: input.marketPhase,
       },
     })
-    result = await submitSignedExecutionShadowPacket(input.env, packet, input.fetchFn ?? paperExecutionFetch)
+    result = await submitSignedExecutionShadowWithColdStartRetry(
+      input.env,
+      buildPacket,
+      input.fetchFn ?? paperExecutionFetch,
+    )
   } catch (error) {
     result = {
       status: 'blocked',

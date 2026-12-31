@@ -63,6 +63,7 @@ test('錯誤／略過／dry run 狀態在句子裡講清楚', () => {
     ['screener-v2-watchdog', 'status=skipped screener={SKIPPED canonical screener run missing for 2026-11-29; non_trading_day=weekend} strategy_learning={SKIPPED strategy-learning recovery no_candidate}', '略過'],
     ['active8-oof-weekly', 'active8_oof_lifecycle status=skipped reason=some_new_reason job_dispatched=false cadence=weekly', '原因代碼見明細'],
     ['pre-market-warmup', 'status=error event_stage=market-health plan_published=false', '失敗'],
+    ['morning-setup', 'status=error event_stage=setup; non_blocking=true; ERROR: control-plane drift Worker:self ok, ML-Controller:fail(503)', '不擋盤前流程'],
     ['audit-json-retention', 'durable_drain failed; automatic_continuation_stopped backlog_remaining=true', '失敗'],
     ['external-evidence', 'external evidence receipt=ready_via_d1_readback target=2026-11-27 controller_http=524', '524'],
     ['update', 'holiday', ''],

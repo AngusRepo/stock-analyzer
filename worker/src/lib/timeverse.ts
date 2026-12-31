@@ -200,3 +200,11 @@ export async function syncTimeverse(env: Bindings): Promise<string> {
   console.log(`[Timeverse] Done: ${synced} synced, ${failed} failed`)
   return `Timeverse 同步完成：${synced} 筆成功、${failed} 筆失敗`
 }
+
+// ---------------------------------------------------------------------------
+// PG-native SQL constants (Card #955 Batch `955-b4`, Phase 1 — additive only;
+// NOT wired into live execution).
+// ---------------------------------------------------------------------------
+
+export const UPSERT_TIMEVERSE_STOCK_PROFILE_PG_SQL =
+  `INSERT INTO market.stock_profiles (symbol, name, business_desc, supply_chain, key_customers, key_suppliers, financials_summary, wikilinks, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')) ON CONFLICT (symbol) DO UPDATE SET name = EXCLUDED.name, business_desc = EXCLUDED.business_desc, supply_chain = EXCLUDED.supply_chain, key_customers = EXCLUDED.key_customers, key_suppliers = EXCLUDED.key_suppliers, financials_summary = EXCLUDED.financials_summary, wikilinks = EXCLUDED.wikilinks, updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')`

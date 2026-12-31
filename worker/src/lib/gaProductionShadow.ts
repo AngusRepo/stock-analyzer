@@ -546,3 +546,170 @@ export async function refreshActiveGaShadowProjection(env: Bindings): Promise<st
     `production_effect=false`,
   ].join(' ')
 }
+
+// ── Card #954 (P1 learning Batch 4): PG-native SQL & locks (additive; D1 unchanged) ──
+//
+// Shared writers on `learning.ga_optimizer_shadow_candidates_v1`:
+//   - worker/src/lib/gaProductionShadow.ts (954-b4): enrollment (`ACTIVE`/`QUEUED` decision) + L4 rotation
+//   - ml-controller/services/ga_production_shadow_service.py (954-b3 / PR #937): daily evidence + candidate `last_evidence_business_date` UPDATE
+//
+// Shared writers on `learning.parameter_candidate_registry`:
+//   - worker/src/lib/gaProductionShadow.ts (954-b4): single-row status='PROD_ACTIVE' UPDATE by `candidate_id`
+//   - ml-controller/routers/config_pool.py (954-b4): candidate-scoped INSERT/UPDATE by `candidate_id`
+//
+// Transaction lock sequence for `enrollGaProductionShadowCandidate` (READ COMMITTED — aligned byte-for-byte with PR #937):
+//   1. GA_PRODUCTION_SHADOW_LOCK_TIMEOUT_PG_SQL (`SET LOCAL lock_timeout = '5s'`)
+//   2. GA_PRODUCTION_SHADOW_ADVISORY_LOCK_PG_SQL (`learning:ga_production_shadow`)
+//   3. GA_PRODUCTION_SHADOW_GUARD_ACTIVE_FOR_SHARE_PG_SQL (`SELECT shadow_id ... WHERE status = 'ACTIVE' ORDER BY shadow_id ASC FOR SHARE`)
+//   4. ENROLL_GA_PRODUCTION_SHADOW_CANDIDATE_PG_SQL
+//
+// Transaction lock sequence for `rotateCompletedGaShadowIfQueued` (READ COMMITTED — aligned byte-for-byte with PR #937):
+//   1. GA_PRODUCTION_SHADOW_LOCK_TIMEOUT_PG_SQL (`SET LOCAL lock_timeout = '5s'`)
+//   2. GA_PRODUCTION_SHADOW_ADVISORY_LOCK_PG_SQL (`learning:ga_production_shadow`)
+//   3. GA_PRODUCTION_SHADOW_ROW_LOCK_ROTATION_PG_SQL (`SELECT shadow_id ... WHERE status IN ('ACTIVE', 'QUEUED') ORDER BY shadow_id ASC FOR UPDATE`)
+//   4. ROTATE_GA_SHADOW_MARK_PROMOTION_READY_PG_SQL / ROTATE_GA_SHADOW_ACTIVATE_QUEUED_PG_SQL / ROTATE_GA_SHADOW_RETIRE_OTHER_QUEUED_PG_SQL
+
+export const GA_PRODUCTION_SHADOW_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+
+export const GA_PRODUCTION_SHADOW_ADVISORY_LOCK_PG_SQL =
+  "SELECT pg_advisory_xact_lock(hashtextextended('learning:ga_production_shadow', 0))"
+
+export const GA_PRODUCTION_SHADOW_GUARD_ACTIVE_FOR_SHARE_PG_SQL = `
+SELECT shadow_id
+  FROM learning.ga_optimizer_shadow_candidates_v1
+ WHERE status = 'ACTIVE'
+ ORDER BY shadow_id ASC
+   FOR SHARE
+`.trim()
+
+export const GA_PRODUCTION_SHADOW_ROW_LOCK_ROTATION_PG_SQL = `
+SELECT shadow_id
+  FROM learning.ga_optimizer_shadow_candidates_v1
+ WHERE status IN ('ACTIVE', 'QUEUED')
+ ORDER BY shadow_id ASC
+   FOR UPDATE
+`.trim()
+
+export const ENROLL_GA_PRODUCTION_SHADOW_CANDIDATE_PG_SQL = `
+INSERT INTO learning.ga_optimizer_shadow_candidates_v1 (
+  shadow_id, candidate_registry_id, ga_candidate_id, status,
+  candidate_config_json, candidate_config_checksum,
+  baseline_config_json, baseline_config_checksum,
+  evaluator_version, enrolled_business_date,
+  enrollment_snapshot_id, enrollment_snapshot_checksum,
+  source_run_id, source_cadence, production_effect
+)
+SELECT $1::text, $2::text, $3::text,
+  CASE WHEN EXISTS (
+    SELECT 1 FROM learning.ga_optimizer_shadow_candidates_v1 WHERE status = 'ACTIVE'
+  ) THEN 'QUEUED' ELSE 'ACTIVE' END,
+  $4::text, $5::text, $6::text, $7::text, $8::text, $9::text,
+  $10::text, $11::text, $12::text, $13::text, 0
+ON CONFLICT (ga_candidate_id, candidate_config_checksum, baseline_config_checksum,
+             enrolled_business_date, source_run_id)
+DO NOTHING
+`.trim()
+
+export const READBACK_ENROLLED_GA_SHADOW_CANDIDATE_PG_SQL = `
+SELECT shadow_id, ga_candidate_id, status, candidate_config_checksum,
+       baseline_config_checksum, enrolled_business_date
+  FROM learning.ga_optimizer_shadow_candidates_v1
+ WHERE ga_candidate_id = $1
+   AND candidate_config_checksum = $2
+   AND baseline_config_checksum = $3
+   AND enrolled_business_date = $4
+   AND source_run_id = $5
+`.trim()
+
+export const LOAD_ACTIVE_GA_SHADOW_CANDIDATE_PG_SQL = `
+SELECT shadow_id, candidate_registry_id, ga_candidate_id, status,
+       candidate_config_json, candidate_config_checksum,
+       baseline_config_json, baseline_config_checksum,
+       evaluator_version, enrolled_business_date,
+       enrollment_snapshot_id, enrollment_snapshot_checksum,
+       source_run_id, source_cadence, last_evidence_business_date
+  FROM learning.ga_optimizer_shadow_candidates_v1
+ WHERE status = 'ACTIVE'
+ ORDER BY created_at ASC NULLS FIRST, legacy_rowid ASC
+ LIMIT 1
+`.trim()
+
+export const COUNT_GA_SHADOW_EVIDENCE_DATES_PG_SQL = `
+SELECT COUNT(*) AS evidence_dates
+  FROM learning.ga_optimizer_shadow_daily_evidence_v1
+ WHERE shadow_id = $1
+`.trim()
+
+export const LOAD_LATEST_GA_SHADOW_EVIDENCE_PG_SQL = `
+SELECT business_date, candidate_total_return, baseline_total_return,
+       paired_return_delta, candidate_total_trades, baseline_total_trades,
+       candidate_sharpe, baseline_sharpe,
+       candidate_max_drawdown, baseline_max_drawdown,
+       walk_forward_pass, gate_decision, execution_parity_decision,
+       evidence_checksum, snapshot_id, snapshot_checksum
+  FROM learning.ga_optimizer_shadow_daily_evidence_v1
+ WHERE shadow_id = $1
+ ORDER BY business_date DESC, legacy_rowid ASC
+ LIMIT 1
+`.trim()
+
+export const LOAD_GA_REGISTRY_BY_RUN_ID_PG_SQL = `
+SELECT candidate_id, run_id
+  FROM learning.parameter_candidate_registry
+ WHERE source = 'ga_optimizer'
+   AND run_id = $1
+ ORDER BY updated_at DESC NULLS LAST, legacy_rowid ASC
+ LIMIT 1
+`.trim()
+
+export const LOAD_LATEST_GA_REGISTRY_PG_SQL = `
+SELECT candidate_id, run_id
+  FROM learning.parameter_candidate_registry
+ WHERE source = 'ga_optimizer'
+ ORDER BY updated_at DESC NULLS LAST, legacy_rowid ASC
+ LIMIT 1
+`.trim()
+
+export const LOAD_QUEUED_GA_SHADOW_CANDIDATE_PG_SQL = `
+SELECT shadow_id, candidate_registry_id, ga_candidate_id, status,
+       candidate_config_json, candidate_config_checksum,
+       baseline_config_json, baseline_config_checksum,
+       evaluator_version, enrolled_business_date,
+       enrollment_snapshot_id, enrollment_snapshot_checksum,
+       source_run_id, source_cadence, last_evidence_business_date
+  FROM learning.ga_optimizer_shadow_candidates_v1
+ WHERE status = 'QUEUED'
+ ORDER BY created_at DESC NULLS LAST, legacy_rowid ASC
+ LIMIT 1
+`.trim()
+
+export const ROTATE_GA_SHADOW_MARK_PROMOTION_READY_PG_SQL = `
+UPDATE learning.ga_optimizer_shadow_candidates_v1
+   SET status = 'PROMOTION_READY',
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE shadow_id = $1
+   AND status = 'ACTIVE'
+`.trim()
+
+export const ROTATE_GA_SHADOW_ACTIVATE_QUEUED_PG_SQL = `
+UPDATE learning.ga_optimizer_shadow_candidates_v1
+   SET status = 'ACTIVE',
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE shadow_id = $1
+   AND status = 'QUEUED'
+`.trim()
+
+export const ROTATE_GA_SHADOW_RETIRE_OTHER_QUEUED_PG_SQL = `
+UPDATE learning.ga_optimizer_shadow_candidates_v1
+   SET status = 'RETIRED',
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE status = 'QUEUED'
+   AND shadow_id <> $1
+`.trim()
+
+export const MARK_GA_REGISTRY_PROD_ACTIVE_PG_SQL = `
+UPDATE learning.parameter_candidate_registry
+   SET status = 'PROD_ACTIVE',
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE candidate_id = $1
+`.trim()

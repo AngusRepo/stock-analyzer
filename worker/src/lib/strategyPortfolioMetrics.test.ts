@@ -288,6 +288,7 @@ async function main(): Promise<void> {
         raw_results: JSON.stringify({ strategy_id: 'backtest_only_strategy_v1', strategy_performance_metric_lineage: metricLineage(), reliability: 0.8, walk_forward: { passed: true, windows: 5 } }),
       })],
     })
+    const { createFrozenFlowRouting } = await import('./pgNativeRouting')
     const result = await loadStrategyPortfolioMetricOverrides(db, {
       regime: 'bull',
       marketSegment: 'all',
@@ -295,6 +296,7 @@ async function main(): Promise<void> {
       evidenceMode: 'live_current',
       asOfDate: '2026-08-24',
       knownStrategyIds: ['ledger_strategy_v1', 'backtest_only_strategy_v1', 'missing_strategy_v1'],
+      routing: createFrozenFlowRouting({ research: 'd1' }),
     })
     assert(result.status === 'loaded', 'D1 loader should report loaded when ledger rows produce metrics')
     assert(result.telemetry.source === 'strategy_reward_ledger+strategy_decision_log+backtest_results', 'loader telemetry should declare source tables')

@@ -44,8 +44,12 @@ const defaultDependencies = {
   recoverPaperMorningSetup, loadPendingBuySnapshot,
   setupMorningPendingBuys, flushL4Replans, readL4PortfolioPlan, getTradingConfig, loadHeldSymbols, prewarmBoardLotOrderbooks, prewarmOddLotOrderbooks,
   warmup: async (env: Bindings): Promise<unknown> => {
-    const result = await (await import('./cronOrchestrator')).runPreMarketWarmup(env,'setup')
-    if (result.startsWith('ERROR:')) throw new Error(result)
+    // Card #1022: probe GET /health to wake Cloud Run ml-controller (no Modal warmup).
+    // A /health failure must be visible in the scheduler record without blocking premarket stages.
+    const result = await (await import('./cronOrchestrator')).runPreMarketWarmup(env, 'setup')
+    if (result.startsWith('ERROR:')) {
+      console.warn('[premarket] setup health probe failed (non-blocking):', result)
+    }
     await (await import('./localMaintenance')).runMorningWarmup(env, { healthProbe: false })
     return result
   },
@@ -203,3 +207,19 @@ export function premarketWork(env: Bindings, date: string, overrides: Partial<ty
       pending_run_id:state.meta?.run_id,plan_id:publishedPlanId,symbols:state.pendingBuys.map(row=>row.symbol)}}
   }
 }
+
+// Card #956 (P3 ops 956-b4): Additive PG-native SQL constants (D1 runtime untouched).
+export const PREMARKET_EVENT_WORK_PG_SQL = {
+  loadHeldSymbols: {
+    statementKey: 'paper:read:e1d003376708f085',
+    pgSql: `SELECT symbol
+  FROM paper.paper_positions
+ WHERE account_id = $1 AND shares > 0`,
+  },
+  loadEveningPipelineStatus: {
+    statementKey: 'ops:read:1d2643cf53cab19f',
+    pgSql: `SELECT status
+  FROM ops.pipeline_stage_runs
+ WHERE business_date = $1 AND stage = 'pipeline_execution'`,
+  },
+} as const

@@ -2164,3 +2164,76 @@ export async function buildPipelineDecisionMaturityPacket(
     stages: visibleStages,
   }
 }
+
+/** Card #1046 (cloudsql-migration): PG-native SQL equivalents (additive only; D1 execution paths stay untouched). */
+export function l4TargetSymbolNamesPgSql(count: number): string {
+  if (!Number.isInteger(count) || count <= 0) {
+    throw new RangeError(`count must be positive integer, got ${count}`)
+  }
+  return `SELECT symbol, name FROM core.stocks WHERE symbol IN (${Array.from({ length: count }, (_, idx) => `$${idx + 1}`).join(', ')})`
+}
+
+export const PIPELINE_MATURITY_CANONICAL_HEAD_PG_SQL = `SELECT substr(logical_run_key, 10, 10) AS signal_date, run_id
+  FROM ops.canonical_run_heads
+ WHERE logical_run_key ILIKE 'screener:%:TW:production:market_screener'
+   AND substr(logical_run_key, 10, 10) <= $1
+ ORDER BY substr(logical_run_key, 10, 10) DESC, updated_at DESC, logical_run_key ASC
+ LIMIT 1`
+
+export const PIPELINE_MATURITY_SECTOR_PIT_READINESS_PG_SQL = `WITH session_calendar AS (
+  SELECT DISTINCT sv_compat.sqlite_date(date) AS trading_date
+    FROM market.canonical_market_daily
+   WHERE stock_id = '0050' AND source = 'finlab.price' AND sv_compat.sqlite_date(date) <= sv_compat.sqlite_date($1)
+), sessions AS (
+  SELECT trading_date,
+         LAG(trading_date) OVER (ORDER BY trading_date) AS previous_session
+    FROM session_calendar
+), parsed_generations AS MATERIALIZED (
+  SELECT g.signal_date, g.available_at, g.row_count, g.payload_json::jsonb AS p
+    FROM market.sector_flow_pit_generations_v1 g
+   WHERE g.row_count > 0
+     AND length(g.payload_checksum) = 64
+), sector_sources AS (
+  SELECT g.signal_date AS source_date, g.available_at AS source_available_at
+    FROM parsed_generations g
+   WHERE (g.p ->> 'schema_version') = 'sector-flow-pit-generation-v1'
+     AND (g.p ->> 'date') = g.signal_date
+     AND (CASE WHEN jsonb_typeof(g.p -> 'rows') = 'array'
+               THEN jsonb_array_length(g.p -> 'rows')
+               ELSE NULL
+          END) = g.row_count
+     AND (CASE jsonb_typeof(g.p -> 'snapshot_ids')
+            WHEN 'object' THEN (SELECT COUNT(*) FROM jsonb_each(g.p -> 'snapshot_ids'))
+            WHEN 'array' THEN jsonb_array_length(g.p -> 'snapshot_ids')::bigint
+            ELSE 0::bigint
+          END) = 3
+     AND (SELECT COUNT(DISTINCT elem ->> 'classification')
+            FROM jsonb_array_elements(
+              CASE WHEN jsonb_typeof(g.p -> 'rows') = 'array'
+                   THEN g.p -> 'rows'
+                   ELSE '[]'::jsonb
+              END
+            ) AS r(elem)
+           WHERE jsonb_typeof(elem) = 'object'
+             AND elem ->> 'pit_lineage_version' = 'sector-flow-pit-v1'
+             AND elem ->> 'classification' IN ('industry', 'industry_theme', 'subindustry')) = 3
+     AND (SELECT COUNT(*)
+            FROM market.sector_taxonomy_snapshot_runs_v1 t
+           WHERE t.snapshot_id IN (
+             g.p #>> '{snapshot_ids,industry}',
+             g.p #>> '{snapshot_ids,industry_theme}',
+             g.p #>> '{snapshot_ids,subindustry}')
+             AND t.status = 'ready' AND t.expected_row_count = t.persisted_row_count
+             AND sv_compat.sqlite_datetime(t.completed_at) <= sv_compat.sqlite_datetime(g.available_at)) = 3
+), ready_signals AS (
+  SELECT DISTINCT sessions.trading_date AS signal_date
+    FROM sessions
+    JOIN sector_sources ON sector_sources.source_date = sessions.previous_session
+   WHERE sv_compat.sqlite_datetime(sector_sources.source_available_at)
+         <= sv_compat.sqlite_datetime(sessions.trading_date || 'T13:30:00+08:00')
+)
+SELECT MIN(signal_date) AS first_signal_date,
+       MAX(signal_date) AS latest_signal_date,
+       COUNT(*)::bigint AS signal_dates
+  FROM ready_signals`
+

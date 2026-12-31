@@ -839,3 +839,47 @@ def refresh_before_plan(config, signal_date, *, clients=None, deadline_seconds=P
     # S itself (immature) plus the HORIZON_SESSIONS plan days whose hold covers S.
     return attach_daily_replay(config, business_date, clients=clients, budget=HORIZON_SESSIONS,
                                dates_limit=HORIZON_SESSIONS + 1, deadline_seconds=deadline_seconds, solve=False)
+
+
+# ---------------------------------------------------------------------------
+# Card #1046 (cloudsql-migration): PG-native SQL equivalents (additive only;
+# D1 execution paths above stay untouched until routing cutover).
+# ---------------------------------------------------------------------------
+PG_FIRST_FORMAL_PLAN_SQL = (
+    "SELECT plan_id, allocation_snapshot_id, created_at, payload_json "
+    "FROM paper.l4_portfolio_plans_v1 "
+    "WHERE account_id = 1 AND signal_date = $1 AND activated = 1 "
+    "ORDER BY created_at ASC, plan_id ASC"
+)
+
+PG_REPLAY_NEXT_SESSIONS_SQL = (
+    "SELECT date "
+    "FROM market.canonical_market_daily "
+    "WHERE stock_id = $1 AND source = 'finlab.price' AND date > $2 "
+    "ORDER BY date ASC "
+    "LIMIT $3"
+)
+
+PG_ATTACH_DAILY_REPLAY_DATES_SQL = (
+    "SELECT DISTINCT signal_date "
+    "FROM paper.l4_portfolio_plans_v1 "
+    "WHERE account_id = 1 AND activated = 1 AND signal_date < $1 "
+    "ORDER BY signal_date DESC "
+    "LIMIT $2"
+)
+
+
+def build_load_session_prices_pg_sql(stock_count: int) -> str:
+    if not isinstance(stock_count, int) or stock_count <= 0:
+        raise ValueError(f"stock_count must be positive int, got {stock_count!r}")
+    marks = ", ".join(f"${i}" for i in range(1, stock_count + 1))
+    d1 = stock_count + 1
+    d2 = stock_count + 2
+    return (
+        "SELECT stock_id, date, source, adj_open, adj_close "
+        "FROM market.canonical_market_daily "
+        f"WHERE stock_id IN ({marks}) AND date >= ${d1} AND date <= ${d2} "
+        "AND source IN ('finlab.price', 'finlab.rotc_price') "
+        "ORDER BY stock_id ASC, date ASC, source ASC"
+    )
+

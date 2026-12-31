@@ -47012,7 +47012,7 @@
       "pg_native_status": "pending",
       "requires_lock": false,
       "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock_rationale": "Card #1046: Single-row UPDATE keyed on PRIMARY KEY idempotency_key in ops.webhook_log (_record_terminal_poll_sync)."
     },
     {
       "statement_key": "ops:read:1dfb8f599327ef8b",

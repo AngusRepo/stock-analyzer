@@ -1454,3 +1454,95 @@ def _load_live_inputs(live, *, clients, raw_config=None, bucket=None):
     bundle = live_bundle(ensemble, bucket=bucket)
     return {'ensemble': ensemble, 'admission': admission_inputs(raw_config), 'clients': clients,
             'inputs': load_warm_inputs(bundle, bucket=bucket, ops_query=clients['ops'].query)}
+
+
+# ---------------------------------------------------------------------------
+# Card #1046 (cloudsql-migration): PG-native SQL equivalents (additive only;
+# D1 execution paths above stay untouched until routing cutover).
+# ---------------------------------------------------------------------------
+PG_WARM_RISK_CALENDAR_DATES_SQL = (
+    "SELECT date "
+    "FROM market.canonical_market_daily "
+    "WHERE stock_id = $1 AND source = 'finlab.price' AND date <= $2 "
+    "ORDER BY date DESC "
+    "LIMIT $3"
+)
+
+# Identical D1 query to `l4_opb_arm_replay.py` `PG_REPLAY_NEXT_SESSIONS_SQL` — must stay byte-identical.
+PG_WARM_HOLD_STATUS_SESSIONS_SQL = (
+    "SELECT date "
+    "FROM market.canonical_market_daily "
+    "WHERE stock_id = $1 AND source = 'finlab.price' AND date > $2 "
+    "ORDER BY date ASC "
+    "LIMIT $3"
+)
+
+PG_WARM_CUTOVER_PLAN_WITH_DIGESTS_SQL = (
+    "SELECT p.signal_date, p.plan_id, p.allocation_snapshot_id, "
+    "CASE WHEN j.p -> 'l3_identity' IS NULL OR jsonb_typeof(j.p -> 'l3_identity') = 'null' THEN NULL "
+    "     WHEN jsonb_typeof(j.p -> 'l3_identity') = 'string' THEN j.p ->> 'l3_identity' "
+    "     ELSE (j.p -> 'l3_identity')::text "
+    "END AS l3, "
+    "CASE WHEN j.p #> '{opb,decision_inputs_digest}' IS NULL OR jsonb_typeof(j.p #> '{opb,decision_inputs_digest}') = 'null' THEN NULL "
+    "     ELSE j.p #>> '{opb,decision_inputs_digest}' "
+    "END AS decision_inputs_digest "
+    "FROM paper.l4_portfolio_plans_v1 p "
+    "CROSS JOIN LATERAL (SELECT p.payload_json::jsonb AS p OFFSET 0) j "
+    "WHERE p.account_id = 1 AND p.activated = 1 AND p.signal_date <= $1 "
+    "ORDER BY p.signal_date DESC, p.created_at ASC, p.plan_id ASC "
+    "LIMIT $2"
+)
+
+PG_WARM_LOAD_PLAN_TARGET_SYMBOLS_SQL = (
+    "SELECT je.key AS symbol "
+    "FROM paper.l4_portfolio_plans_v1 p "
+    "CROSS JOIN LATERAL (SELECT p.payload_json::jsonb -> 'targets' AS targets OFFSET 0) j "
+    "CROSS JOIN LATERAL jsonb_each("
+    "  CASE WHEN jsonb_typeof(j.targets) = 'object' "
+    "       THEN j.targets "
+    "       ELSE '{}'::jsonb "
+    "  END"
+    ") AS je(key, value) "
+    "WHERE p.plan_id = $1 "
+    "ORDER BY je.key ASC"
+)
+
+PG_WARM_CUTOVER_PLAN_SQL = (
+    "SELECT signal_date, "
+    "sv_compat.json_extract(payload_json, '$.l3_identity') AS l3 "
+    "FROM paper.l4_portfolio_plans_v1 "
+    "WHERE account_id = 1 AND activated = 1 AND signal_date <= $1 "
+    "ORDER BY signal_date DESC, legacy_rowid DESC, plan_id ASC "
+    "LIMIT $2"
+)
+
+
+def build_load_pool_volumes_pg_sql(stock_count: int) -> str:
+    if not isinstance(stock_count, int) or stock_count <= 0:
+        raise ValueError(f"stock_count must be positive int, got {stock_count!r}")
+    marks = ", ".join(f"${i}" for i in range(1, stock_count + 1))
+    d1 = stock_count + 1
+    d2 = stock_count + 2
+    return (
+        "SELECT stock_id, date, volume "
+        "FROM market.canonical_market_daily "
+        f"WHERE stock_id IN ({marks}) AND source = 'finlab.price' "
+        f"AND date >= ${d1} AND date <= ${d2} "
+        "ORDER BY stock_id ASC, date ASC"
+    )
+
+
+def build_load_canonical_risk_prices_pg_sql(stock_count: int) -> str:
+    if not isinstance(stock_count, int) or stock_count <= 0:
+        raise ValueError(f"stock_count must be positive int, got {stock_count!r}")
+    marks = ", ".join(f"${i}" for i in range(1, stock_count + 1))
+    d1 = stock_count + 1
+    d2 = stock_count + 2
+    return (
+        "SELECT stock_id, date, source, adj_close "
+        "FROM market.canonical_market_daily "
+        f"WHERE stock_id IN ({marks}) AND date >= ${d1} AND date <= ${d2} "
+        "AND source IN ('finlab.price', 'finlab.rotc_price') "
+        "ORDER BY stock_id ASC, date ASC, source ASC"
+    )
+

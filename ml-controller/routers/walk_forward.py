@@ -5600,3 +5600,33 @@ async def _evaluate_active_candidate_on_original_cohort(
             "evaluation_cohort_id": lane["cohort_id"],
             "request_cohort_id": request_cohort_id,
             "continuation_policy": "exact_original_cohort_no_training"}
+
+
+# ---------------------------------------------------------------------------
+# Card #1046 (cloudsql-migration): PG-native SQL equivalents (additive only;
+# D1 execution paths above stay untouched until routing cutover).
+# ---------------------------------------------------------------------------
+PG_WF_LOAD_WEBHOOK_BY_IDEMPOTENCY_KEY_SQL = (
+    "SELECT status, payload_summary "
+    "FROM ops.webhook_log "
+    "WHERE idempotency_key = $1 "
+    "ORDER BY idempotency_key ASC "
+    "LIMIT 1"
+)
+
+PG_WF_RECORD_TERMINAL_POLL_SQL = (
+    "UPDATE ops.webhook_log "
+    "SET received_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'), "
+    "    source = $1, "
+    "    payload_summary = $2, "
+    "    status = $3, "
+    "    downstream_notes = $4 "
+    "WHERE idempotency_key = $5"
+)
+
+PG_WF_LATEST_EV_PARITY_PREDICTION_DATE_SQL = (
+    "SELECT MAX(date) AS prediction_date "
+    "FROM core.daily_recommendations "
+    "WHERE sv_compat.json_extract(score_components, '$.semanticVersion') = $1"
+)
+

@@ -91,6 +91,8 @@ UNPERSISTED_MODAL_SPAWN_ONLY_FIELDS: tuple[str, ...] = (
     "research_arms",
     "research_arms_disabled",
     "research_arms_deadline_utc",
+    "expected_rows_per_family",
+    "expected_rows_per_fold",
 )
 
 

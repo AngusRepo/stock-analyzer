@@ -368,14 +368,24 @@ def main(
         if gcs_store is None and args.command in {"preflight", "prepare", "start", "supervise"}:
             gcs_store, bucket, bucket_names, extra_secrets = _open_gcs_store_from_config(config)
 
-        # 必修 6: Open storage client for `publish` when saved request.json is missing (or wrap provided bucket).
+        # 必修 6 + Card #1066 Item 6/7: Open read-only storage client for `publish` when saved
+        # request.json is missing, uploading, or verifying an OOF run whose saved request lacks
+        # expected_rows_per_family (so prep/sequence derivation works automatically without manual fill).
         if args.command == "publish":
             if gcs_store is None:
                 if bucket is not None:
                     gcs_store = GcsClientRequestStore(bucket)
                 else:
                     saved_req = saved_inputs_dir(run_dir_for(config.runs_root, args.run_key)) / "request.json"
-                    if not saved_req.is_file() or bool(args.upload):
+                    need_gcs_for_oof_derive = False
+                    if saved_req.is_file() and getattr(args, "expected_rows_per_family", None) is None:
+                        try:
+                            sdoc = json.loads(saved_req.read_text(encoding="utf-8"))
+                            if isinstance(sdoc, dict) and sdoc.get("expected_rows_per_family") is None and "windows" in sdoc:
+                                need_gcs_for_oof_derive = True
+                        except Exception:
+                            pass
+                    if not saved_req.is_file() or bool(args.upload) or need_gcs_for_oof_derive:
                         gcs_store, bucket, bucket_names, extra_secrets = _open_gcs_store_from_config(config)
 
         if args.command == "preflight":
@@ -390,6 +400,13 @@ def main(
                 request_path_override=args.request_path,
             )
             print(FULL_FIT_GPU_TYPE_OPERATOR_NOTICE, file=sys.stderr)
+            print(
+                f"[preflight][CU_CAPS] active_month={report.cu_plan.year_month} "
+                f"active_cap={report.cu_plan.monthly_total_cu_cap:.0f} CU "
+                f"(2026-12={report.cu_plan.december_cu_cap:.0f} CU, 2027-01={report.cu_plan.january_cu_cap:.0f} CU, "
+                f"stage_cap_override={report.cu_plan.stage_cu_cap_override:.1f} CU)",
+                file=sys.stderr,
+            )
             oof_warns = report.cross_env_guard.get("oof_warn_models")
             if isinstance(oof_warns, dict) and oof_warns:
                 listed = ", ".join(f"{m} ({v})" for m, v in sorted(oof_warns.items()))

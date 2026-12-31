@@ -1024,7 +1024,8 @@ def test_m4_preflight_all_5_preboot_checks_individually_and_simultaneously(
     assert r4.preboot_checks["secrets_quota_project"]["ok"] is False
     assert "secrets_quota_project_missing" in r4.errors
 
-    # 5a. Active CPU runtime in boot ledger does NOT block A100!
+    # 5a. Card #1066 Item 4.1: Active CPU runtime in boot ledger MUST ALSO block preflight
+    # (runner.py `_acquire_session_via_public_api` rejects ANY active runtime, including CPU!).
     cpu_ledger = _make_secure_file(
         env["outside"] / "ledger" / "cpu_only_ledger.jsonl",
         json.dumps(
@@ -1044,7 +1045,9 @@ def test_m4_preflight_all_5_preboot_checks_individually_and_simultaneously(
     )
     cfg5_cpu = MonthlyDirectConfig(**{**base_cfg.__dict__, "boot_attempts_ledger": cpu_ledger})
     r5_cpu = _run(cfg5_cpu)
-    assert r5_cpu.ok, f"CPU runtime falsely blocked A100: {r5_cpu.errors}"
+    assert not r5_cpu.ok, "Active CPU runtime MUST block preflight (Card #1066 Item 4.1)"
+    assert r5_cpu.preboot_checks["boot_ledger_active_runtimes"]["ok"] is False
+    assert any("boot_ledger_active_runtime_conflict" in e for e in r5_cpu.errors)
 
     # 5b. Unclosed A100 runtime from another card BLOCKS preflight!
     active_a100_ledger = _make_secure_file(

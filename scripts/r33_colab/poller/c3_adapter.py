@@ -322,6 +322,331 @@ def _extract_capture_parquet_entries(
     return candidates
 
 
+_MARKET_ARM_TO_BLOCKS: Mapping[str, tuple[str, ...]] = {
+    "mkt0": (),
+    "mkt9": ("history",),
+    "mkt16": ("history", "capture_extra"),
+    "mkt18": ("history", "capture_extra", "us_credit"),
+    "mkt16o": ("history", "capture_extra", "official_flow"),
+    "mkt18o": ("history", "capture_extra", "us_credit", "official_flow"),
+}
+_MARKET_ARM_SUFFIX_RE = re.compile(r"(?:^|_)(mkt(?:0|9|16o|18o|16|18))$", re.IGNORECASE)
+_R33_PROFILE_SCHEMA = "r33-active8-profiles-v1"
+_PRICE_MANIFEST_SUFFIX = "daily_price_full_vintage/manifest.json"
+_OFFICIAL_FLOW_FOLDER = "institutional_amount_summary_full_vintage"
+_US_QUOTE_REQUIRED_FIELDS: tuple[str, ...] = ("sox", "gspc", "vix", "dxy")
+_US_CREDIT_REQUIRED_FIELDS: tuple[str, ...] = ("hyg", "iei")
+
+
+def _extract_gcs_rel_from_uri(uri: Any) -> str | None:
+    text = str(uri or "").strip()
+    if not text:
+        return None
+    if text.startswith("gs://"):
+        parts = text.split("/", 3)
+        if len(parts) < 4 or not parts[3].strip():
+            return None
+        return parts[3].strip().lstrip("/")
+    return text.lstrip("/")
+
+
+def _load_market_arm_blocks_map() -> dict[str, tuple[str, ...]]:
+    """Load arm -> required market blocks from repo contract JSON with static fallback."""
+    out = dict(_MARKET_ARM_TO_BLOCKS)
+    try:
+        contract_path = Path(__file__).resolve().parents[3] / "data" / "feature_registry" / "market_conditioner_contract_v1.json"
+        if contract_path.is_file():
+            doc = json.loads(contract_path.read_text(encoding="utf-8"))
+            feat_block = {
+                str(row.get("feature_id")): str(row.get("block"))
+                for row in (doc.get("features") or ())
+                if isinstance(row, Mapping) and row.get("status") == "available" and row.get("feature_id") and row.get("block")
+            }
+            for arm_name, spec in (doc.get("arms") or {}).items():
+                if not isinstance(spec, Mapping):
+                    continue
+                blocks = tuple(
+                    sorted({feat_block[f] for f in (spec.get("add") or ()) if f in feat_block})
+                )
+                out[str(arm_name).lower()] = blocks
+    except Exception:
+        pass
+    return out
+
+
+def _resolve_required_market_blocks(request: ExternalRequest) -> tuple[str, ...]:
+    """Derive required market_conditioner blocks (history/capture_extra/us_credit/official_flow) from request & roster."""
+    payload = request.payload if isinstance(request.payload, Mapping) else {}
+    tokens: list[str] = []
+
+    def _extend_tokens(raw: Any) -> None:
+        if isinstance(raw, (list, tuple, set)):
+            for item in raw:
+                tok = str(item or "").strip()
+                if tok and tok not in tokens:
+                    tokens.append(tok)
+
+    # Load canonical challenger slot/base maps from ml-controller when available.
+    slots_map: dict[str, str] = {}
+    retired_slots: set[str] = set()
+    r33_profile = _R33_PROFILE_SCHEMA
+    try:
+        ctrl_root = str(Path(__file__).resolve().parents[3] / "ml-controller")
+        if ctrl_root not in sys.path:
+            sys.path.insert(0, ctrl_root)
+        from services.alpha_model_roster import (
+            R33_CHALLENGER_SLOTS,
+            R33_RETIRED_CHALLENGER_SLOTS,
+        )
+        from services.formal_feature_contract import R33_PROFILE
+
+        slots_map = dict(R33_CHALLENGER_SLOTS)
+        retired_slots = set(R33_RETIRED_CHALLENGER_SLOTS.keys())
+        r33_profile = str(R33_PROFILE)
+    except Exception:
+        pass
+
+    if request.request_kind == "oof":
+        _extend_tokens(payload.get("models"))
+        _extend_tokens(payload.get("model_set"))
+        _extend_tokens(request.candidate_models)
+        if payload.get("challenger_models_disabled") is not True:
+            explicit_ch = payload.get("challenger_models")
+            if not explicit_ch:
+                explicit_ch = payload.get("challengers")
+            if isinstance(explicit_ch, (list, tuple)) and explicit_ch:
+                _extend_tokens(explicit_ch)
+            elif str(payload.get("model_profile_schema_version") or "").strip() == r33_profile:
+                # Controller-generated R33 OOF requests omit challenger_models -> all active R33 lifecycle slots run!
+                for slot, name in sorted(slots_map.items()):
+                    if slot not in retired_slots:
+                        _extend_tokens([name])
+    else:
+        contract = payload.get("release_training_contract")
+        if isinstance(contract, Mapping):
+            _extend_tokens(contract.get("models"))
+        _extend_tokens(payload.get("promotion_eligible_models"))
+        _extend_tokens(payload.get("models"))
+        _extend_tokens(request.candidate_models)
+
+    arm_blocks_map = _load_market_arm_blocks_map()
+    needed_blocks: set[str] = set()
+    for tok in tokens:
+        canonical = slots_map.get(tok, tok)
+        match = _MARKET_ARM_SUFFIX_RE.search(canonical)
+        if not match:
+            match = _MARKET_ARM_SUFFIX_RE.search(tok)
+        if match:
+            arm = match.group(1).lower()
+            needed_blocks.update(arm_blocks_map.get(arm, ()))
+    return tuple(sorted(needed_blocks))
+
+
+def _plan_market_conditioner_objects(
+    *,
+    manifest_doc: Mapping[str, Any],
+    required_blocks: Sequence[str],
+    gcs_store: Any,
+    add_obj: Callable[..., None],
+    check_manifest_cohorts: Callable[[Mapping[str, Any]], None],
+    explicit_gcs_by_rel: Mapping[str, str],
+    errors: list[str],
+) -> None:
+    """Plan every sealed market-conditioner object read by ``ml-service/app/market_conditioner.py``.
+
+    Covers all 4 blocks (``history``, ``capture_extra``, ``us_credit``, ``official_flow``) so all
+    6 arms (``mkt0/mkt9/mkt16/mkt18/mkt16o/mkt18o``) build cleanly with zero manual ``stage_items``.
+    Fails closed (appending ``stage_items_gcs_missing``) whenever any required manifest or data
+    file for a needed block is absent from GCS.
+    """
+    needed = set(required_blocks)
+    if not needed:
+        return
+
+    def _add_market_file(rel_path: str) -> str | None:
+        try:
+            norm_rel = _normalize_rel_gcs_path(rel_path)
+        except ValueError:
+            errors.append("stage_items_gcs_missing")
+            return None
+        eff_gcs = explicit_gcs_by_rel.get(norm_rel, norm_rel)
+        add_obj(eff_gcs, rel_path_raw=norm_rel, category="capture", counts_as_data=True)
+        return eff_gcs
+
+    price_cap = manifest_doc.get("price_capture")
+    global_cap = manifest_doc.get("global_capture")
+    inst_cap = manifest_doc.get("institutional_capture")
+
+    price_manifest_raw = (
+        str(price_cap.get("capture_manifest_path") or "").strip()
+        if isinstance(price_cap, Mapping)
+        else ""
+    )
+    if not price_manifest_raw:
+        errors.append("stage_items_gcs_missing")
+        return
+
+    try:
+        price_manifest_norm = _normalize_rel_gcs_path(price_manifest_raw)
+    except ValueError:
+        errors.append("stage_items_gcs_missing")
+        return
+
+    price_root = price_manifest_norm.rsplit("/", 1)[0] if "/" in price_manifest_norm else ""
+    if not price_root:
+        errors.append("stage_items_gcs_missing")
+        return
+
+    # Price capture manifest + close.parquet + optional daily_history.json snapshot.
+    price_manifest_gcs = _add_market_file(price_manifest_norm)
+    _add_market_file(f"{price_root}/close.parquet")
+    has_daily_history = False
+    if price_manifest_gcs and gcs_store.exists(price_manifest_gcs):
+        price_doc = gcs_store.read_json(price_manifest_gcs)
+        if isinstance(price_doc, Mapping):
+            check_manifest_cohorts(price_doc)
+            if str(price_doc.get("daily_history_sha256") or "").strip():
+                has_daily_history = True
+                _add_market_file(f"{price_root}/daily_history.json")
+    else:
+        errors.append("stage_items_gcs_missing")
+
+    # Shared breadth manifest + per-day official_breadth/*.json (needed by history, capture_extra, us_credit, official_flow).
+    breadth_rel = f"{price_root}/training_breadth.json"
+    breadth_gcs = _add_market_file(breadth_rel)
+    if isinstance(global_cap, Mapping):
+        alt_breadth = str(global_cap.get("breadth_manifest_path") or "").strip()
+        if alt_breadth and alt_breadth.lstrip("/") != breadth_rel:
+            _add_market_file(alt_breadth)
+    if breadth_gcs and gcs_store.exists(breadth_gcs):
+        breadth_doc = gcs_store.read_json(breadth_gcs)
+        if isinstance(breadth_doc, Mapping):
+            check_manifest_cohorts(breadth_doc)
+            b_sources = breadth_doc.get("sources")
+            if not isinstance(b_sources, list) or not b_sources:
+                errors.append("stage_items_gcs_missing")
+            elif not has_daily_history and (needed & {"history", "capture_extra"}):
+                for item in b_sources:
+                    day = str(item.get("date") or "").strip() if isinstance(item, Mapping) else ""
+                    if not day:
+                        errors.append("stage_items_gcs_missing")
+                    else:
+                        _add_market_file(f"{price_root}/official_breadth/{day}.json")
+        else:
+            errors.append("stage_items_gcs_missing")
+    else:
+        errors.append("stage_items_gcs_missing")
+
+    # Block: history (training_calendar + official_calendar/*.json + training_us_quotes + us_quotes/*.json + us_component parquet)
+    if "history" in needed:
+        cal_rel = f"{price_root}/training_calendar.json"
+        cal_gcs = _add_market_file(cal_rel)
+        if cal_gcs and gcs_store.exists(cal_gcs):
+            cal_doc = gcs_store.read_json(cal_gcs)
+            if isinstance(cal_doc, Mapping):
+                check_manifest_cohorts(cal_doc)
+                c_sources = cal_doc.get("sources")
+                if not isinstance(c_sources, list) or not c_sources:
+                    errors.append("stage_items_gcs_missing")
+                elif not has_daily_history:
+                    for item in c_sources:
+                        if not isinstance(item, Mapping):
+                            errors.append("stage_items_gcs_missing")
+                            continue
+                        market = str(item.get("market") or "").strip()
+                        month = str(item.get("month") or "").strip()
+                        if not market or not month:
+                            errors.append("stage_items_gcs_missing")
+                        else:
+                            _add_market_file(f"{price_root}/official_calendar/{market}-{month}.json")
+            else:
+                errors.append("stage_items_gcs_missing")
+        else:
+            errors.append("stage_items_gcs_missing")
+
+        us_q_rel = f"{price_root}/training_us_quotes.json"
+        us_q_gcs = _add_market_file(us_q_rel)
+        us_q_fields: list[str] = list(_US_QUOTE_REQUIRED_FIELDS)
+        if us_q_gcs and gcs_store.exists(us_q_gcs):
+            us_q_doc = gcs_store.read_json(us_q_gcs)
+            if isinstance(us_q_doc, Mapping):
+                check_manifest_cohorts(us_q_doc)
+                q_sources = us_q_doc.get("sources")
+                if isinstance(q_sources, Mapping):
+                    for k in sorted(q_sources.keys()):
+                        if str(k) not in us_q_fields:
+                            us_q_fields.append(str(k))
+            else:
+                errors.append("stage_items_gcs_missing")
+        else:
+            errors.append("stage_items_gcs_missing")
+        for field_name in us_q_fields:
+            _add_market_file(f"{price_root}/us_quotes/{field_name}.json")
+
+        us_comp = global_cap.get("us_component") if isinstance(global_cap, Mapping) else None
+        us_rel = _extract_gcs_rel_from_uri(
+            us_comp.get("gcs_uri") if isinstance(us_comp, Mapping) else None
+        )
+        if not us_rel:
+            errors.append("stage_items_gcs_missing")
+        else:
+            _add_market_file(us_rel)
+
+    # Block: capture_extra (institutional_capture manifest + foreign_net.parquet)
+    if "capture_extra" in needed:
+        inst_manifest_raw = (
+            str(inst_cap.get("capture_manifest_path") or "").strip()
+            if isinstance(inst_cap, Mapping)
+            else ""
+        )
+        if not inst_manifest_raw:
+            errors.append("stage_items_gcs_missing")
+        else:
+            try:
+                inst_norm = _normalize_rel_gcs_path(inst_manifest_raw)
+                inst_root = inst_norm.rsplit("/", 1)[0] if "/" in inst_norm else ""
+                _add_market_file(inst_norm)
+                if inst_root:
+                    _add_market_file(f"{inst_root}/foreign_net.parquet")
+                else:
+                    errors.append("stage_items_gcs_missing")
+            except ValueError:
+                errors.append("stage_items_gcs_missing")
+
+    # Block: us_credit (training_us_credit.json + us_credit/{hyg,iei}.json)
+    if "us_credit" in needed:
+        cred_rel = f"{price_root}/training_us_credit.json"
+        cred_gcs = _add_market_file(cred_rel)
+        cred_fields: list[str] = list(_US_CREDIT_REQUIRED_FIELDS)
+        if cred_gcs and gcs_store.exists(cred_gcs):
+            cred_doc = gcs_store.read_json(cred_gcs)
+            if isinstance(cred_doc, Mapping):
+                check_manifest_cohorts(cred_doc)
+                cr_sources = cred_doc.get("sources")
+                if isinstance(cr_sources, Mapping):
+                    for k in sorted(cr_sources.keys()):
+                        if str(k) not in cred_fields:
+                            cred_fields.append(str(k))
+            else:
+                errors.append("stage_items_gcs_missing")
+        else:
+            errors.append("stage_items_gcs_missing")
+        for field_name in cred_fields:
+            _add_market_file(f"{price_root}/us_credit/{field_name}.json")
+
+    # Block: official_flow (raw/institutional_amount_summary_full_vintage/{manifest.json,net_amount.parquet})
+    if "official_flow" in needed:
+        if not price_manifest_norm.endswith(_PRICE_MANIFEST_SUFFIX):
+            errors.append("stage_items_gcs_missing")
+        else:
+            raw_root = price_manifest_norm[: -len(_PRICE_MANIFEST_SUFFIX)].rstrip("/")
+            amount_root = (
+                f"{raw_root}/{_OFFICIAL_FLOW_FOLDER}" if raw_root else _OFFICIAL_FLOW_FOLDER
+            )
+            _add_market_file(f"{amount_root}/manifest.json")
+            _add_market_file(f"{amount_root}/net_amount.parquet")
+
+
 def plan_stage_objects_for_request(
     request: ExternalRequest,
     gcs_store: Any | None,
@@ -430,6 +755,25 @@ def plan_stage_objects_for_request(
             counts_as_data=False,
         )
 
+    # 1b. Pre-scan explicit stage_items / stage_paths remappings (rel_path -> gcs_path)
+    # so derived market-conditioner paths honor shadow remappings (e.g. shadow/<tag>/official_flow/*).
+    explicit_gcs_by_rel: dict[str, str] = {}
+    raw_explicit_entries = payload.get("stage_items")
+    if raw_explicit_entries is None:
+        raw_explicit_entries = payload.get("stage_paths")
+    if isinstance(raw_explicit_entries, (list, tuple)):
+        for entry in raw_explicit_entries:
+            if isinstance(entry, Mapping):
+                g_raw = str(entry.get("gcs_path") or entry.get("rel_path") or "").strip()
+                r_raw = str(entry.get("rel_path") or g_raw).strip()
+                if g_raw and r_raw:
+                    try:
+                        explicit_gcs_by_rel[_normalize_rel_gcs_path(r_raw)] = _normalize_rel_gcs_path(g_raw)
+                    except ValueError:
+                        pass
+
+    required_market_blocks = _resolve_required_market_blocks(request)
+
     # 2. Prep prefixes from top-level request and per-window entries.
     prep_prefixes: list[str] = []
     for key in ("prep_gcs_prefix", "gcs_prefix"):
@@ -529,6 +873,19 @@ def plan_stage_objects_for_request(
                     breadth_path = str(cap_val.get("breadth_manifest_path") or "").strip()
                     if breadth_path and gcs_store.exists(breadth_path):
                         _add_obj(breadth_path, category="capture", counts_as_data=True)
+
+                # 2f. Card #1066 Item 2: Market-conditioner blocks (history, capture_extra, us_credit, official_flow)
+                # derived strictly from request & roster so all 6 arms build cleanly without manual stage_items.
+                if idx_prep == 0 and required_market_blocks:
+                    _plan_market_conditioner_objects(
+                        manifest_doc=manifest_doc,
+                        required_blocks=required_market_blocks,
+                        gcs_store=gcs_store,
+                        add_obj=_add_obj,
+                        check_manifest_cohorts=_check_manifest_cohorts,
+                        explicit_gcs_by_rel=explicit_gcs_by_rel,
+                        errors=errors,
+                    )
 
         for obj_path in gcs_store.list_paths(f"{prep_prefix}/prep/"):
             if obj_path.endswith("/"):

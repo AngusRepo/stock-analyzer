@@ -404,6 +404,65 @@ def _make_base_env(
     }
 
 
+def _seed_fake_market_capture_objects(bucket: FakeGcsBucket, *, capture_id: str = "test-cap-20261204") -> dict[str, Any]:
+    """Seed minimal synthetic market-conditioner capture files matching conftest prep_manifest."""
+    raw_root = f"finlab/v4/backfill/{capture_id}/raw"
+    price_root = f"{raw_root}/daily_price_full_vintage"
+    chip_root = f"{raw_root}/chip_diversity_full_vintage"
+    flow_root = f"{raw_root}/institutional_amount_summary_full_vintage"
+
+    bucket.put_json(f"{price_root}/manifest.json", {"capture_id": capture_id, "checksums": {"close": "1" * 64}})
+    bucket.put_bytes(f"{price_root}/close.parquet", b"PAR1-fake-close")
+    bucket.put_json(
+        f"{price_root}/training_calendar.json",
+        {"capture_id": capture_id, "sources": [{"market": "TWSE", "month": "2026-12", "sha256": "a" * 64}]},
+    )
+    bucket.put_json(f"{price_root}/official_calendar/TWSE-2026-12.json", {"stat": "OK", "date": "20261201", "data": []})
+    bucket.put_json(
+        f"{price_root}/training_breadth.json",
+        {"capture_id": capture_id, "sources": [{"date": "2026-12-04", "sha256": "b" * 64}]},
+    )
+    bucket.put_json(f"{price_root}/official_breadth/2026-12-04.json", {"stat": "OK", "date": "20261204", "tables": []})
+    bucket.put_json(
+        f"{price_root}/training_us_quotes.json",
+        {"capture_id": capture_id, "sources": {k: {"sha256": "c" * 64} for k in ("sox", "gspc", "vix", "dxy")}},
+    )
+    for field in ("sox", "gspc", "vix", "dxy"):
+        bucket.put_json(f"{price_root}/us_quotes/{field}.json", {"meta": {"symbol": field}})
+    bucket.put_bytes("datasets/backtest_dataset/tw_market_us_features.parquet", b"PAR1-fake-us")
+    bucket.put_json(f"{chip_root}/manifest.json", {"capture_id": capture_id, "checksums": {"foreign_net": "2" * 64}})
+    bucket.put_bytes(f"{chip_root}/foreign_net.parquet", b"PAR1-fake-foreign")
+    bucket.put_json(
+        f"{price_root}/training_us_credit.json",
+        {"capture_id": capture_id, "sources": {k: {"sha256": "d" * 64} for k in ("hyg", "iei")}},
+    )
+    for field in ("hyg", "iei"):
+        bucket.put_json(f"{price_root}/us_credit/{field}.json", {"meta": {"symbol": field}})
+    bucket.put_json(f"{flow_root}/manifest.json", {"capture_id": capture_id, "checksums": {"net_amount": "e" * 64}})
+    bucket.put_bytes(f"{flow_root}/net_amount.parquet", b"PAR1-fake-net-amount")
+
+    return {
+        "price_capture": {
+            "capture_id": capture_id,
+            "capture_manifest_path": f"{price_root}/manifest.json",
+            "checksums": {"close": "1" * 64},
+        },
+        "institutional_capture": {
+            "capture_id": capture_id,
+            "capture_manifest_path": f"{chip_root}/manifest.json",
+            "checksums": {"foreign_net": "2" * 64},
+        },
+        "global_capture": {
+            "capture_id": capture_id,
+            "breadth_manifest_path": f"{price_root}/training_breadth.json",
+            "us_component": {
+                "gcs_uri": "gs://fake-bucket/datasets/backtest_dataset/tw_market_us_features.parquet",
+                "content_checksum": "sha256:" + "3" * 64,
+            },
+        },
+    }
+
+
 def _seed_oof_gcs_request(
     bucket: FakeGcsBucket,
     fixture: dict[str, Any],
@@ -440,6 +499,7 @@ def _seed_oof_gcs_request(
     bucket.put_bytes(f"{prep_prefix}/prep/batch_1.parquet", b"PAR1-fake-prep-1")
     bucket.put_bytes(f"{seq_prefix}/prep/batch_0.parquet", b"PAR1-fake-seq-0")
     bucket.put_bytes(f"{seq_prefix}/prep/batch_1.parquet", b"PAR1-fake-seq-1")
+    _seed_fake_market_capture_objects(bucket)
 
     fixture["oof_request"] = oof_req
     fixture["oof_request_sha256"] = req_sha
@@ -464,9 +524,15 @@ def _seed_full_fit_gcs_request(
     req_sha = compute_request_sha256(ff_req)
     ff_req["request_sha256"] = req_sha
 
+    cap_meta = _seed_fake_market_capture_objects(bucket)
     bucket.put_json(
         f"{ff_prep_prefix}/prep/manifest.json",
-        {"status": "ready", "business_date": cutoff, "producer_source_sha": fixture["producer_sha"]},
+        {
+            "status": "ready",
+            "business_date": cutoff,
+            "producer_source_sha": fixture["producer_sha"],
+            **cap_meta,
+        },
     )
     bucket.put_bytes(f"{ff_prep_prefix}/prep/batch_0.parquet", b"PAR1-fake-ff-prep-0")
 

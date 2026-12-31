@@ -436,15 +436,16 @@ def test_oof_rejects_insufficient_row_coverage_missing_row(tmp_path: Path):
     )
     from services.formal_feature_contract import FEATURE131_SEMANTIC
 
+    # Full-pool family (TabM) missing even 1 row MUST ALWAYS fail closed (Card #1066 Item 6).
     fx = build_oof_outbox_fixture(tmp_path)
     manifest = copy.deepcopy(fx["manifest"])
-    art_rel = manifest["windows"][0]["model_metrics"]["TimeXer"]["oof_artifact"]
+    art_rel = manifest["windows"][0]["model_metrics"]["TabM"]["oof_artifact"]
     dates = ["2026-07-01"] * 4 + ["2026-07-02"] * 3
     syms = ["0050", "2330", "2317", "2454", "0050", "2330", "2317"]
     short_bytes = make_npz_bytes(
         cohort_id=fx["cohort_id"],
         fold_id="w0",
-        model_name="TimeXer",
+        model_name="TabM",
         dates=dates,
         symbols=syms,
         feature_semantic=FEATURE131_SEMANTIC,
@@ -456,7 +457,7 @@ def test_oof_rejects_insufficient_row_coverage_missing_row(tmp_path: Path):
     (fx["outbox_dir"] / art_rel).write_bytes(short_bytes)
     sha = sha256_bytes(short_bytes)
     fx["vm_manifest"]["files"][art_rel]["sha256"] = sha
-    manifest["windows"][0]["model_metrics"]["TimeXer"]["artifact_checksum"] = sha
+    manifest["windows"][0]["model_metrics"]["TabM"]["artifact_checksum"] = sha
     resign_oof_manifest(fx, manifest)
 
     with pytest.raises(VerificationError) as exc_info:
@@ -465,14 +466,25 @@ def test_oof_rejects_insufficient_row_coverage_missing_row(tmp_path: Path):
 
 
 def test_oof_rejects_insufficient_declared_coverage(tmp_path: Path):
-    fx = build_oof_outbox_fixture(tmp_path)
+    # Full-pool family (TabM) declared coverage < 1.0 MUST fail closed.
+    fx = build_oof_outbox_fixture(tmp_path / "full_pool")
     manifest = copy.deepcopy(fx["manifest"])
-    manifest["windows"][0]["model_metrics"]["PatchTST"]["coverage"] = 0.98
+    manifest["windows"][0]["model_metrics"]["TabM"]["coverage"] = 0.98
     resign_oof_manifest(fx, manifest)
 
     with pytest.raises(VerificationError) as exc_info:
         _run_verify(fx)
     assert exc_info.value.code == "oof_insufficient_row_coverage"
+
+    # Sequence family (PatchTST) below dynamic model_validation_policy min_coverage (0.80) MUST fail closed.
+    fx_seq = build_oof_outbox_fixture(tmp_path / "seq_low")
+    manifest_seq = copy.deepcopy(fx_seq["manifest"])
+    manifest_seq["windows"][0]["model_metrics"]["PatchTST"]["coverage"] = 0.79
+    resign_oof_manifest(fx_seq, manifest_seq)
+
+    with pytest.raises(VerificationError) as exc_info_seq:
+        _run_verify(fx_seq)
+    assert exc_info_seq.value.code == "oof_insufficient_row_coverage"
 
 
 # Negative case #6: cancelled challenger

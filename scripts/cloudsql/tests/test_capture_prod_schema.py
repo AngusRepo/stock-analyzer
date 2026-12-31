@@ -659,6 +659,90 @@ class TestCaptureProdSchema(unittest.TestCase):
             )
         self.assertEqual(rc2, cap.EXIT_ROWS_READ_CIRCUIT_BREAKER)
 
+    def test_card1063_holiday_window_gate_and_full_flow_apply_and_midrun_cutoff(self) -> None:
+        """Card #1063 / PR #1039 CR r1 SA #2: capture_prod_schema.py --allow-holiday-date
+        allows ONLY 2027-01-01 09:30-13:30 TW when matching today, wired at BOTH main()
+        entry and capture_domain() _guard_window() per-query checks."""
+        # Unit gate checks: boundary times, mismatch, unapproved, blocked 1/2 & 1/3
+        self.assertFalse(cap.check_export_window(dt.datetime(2027, 1, 1, 10, 0, tzinfo=TW))[0])
+        self.assertFalse(
+            cap.check_export_window(dt.datetime(2027, 1, 1, 9, 29, tzinfo=TW), allow_holiday_date="2027-01-01")[0]
+        )
+        self.assertTrue(
+            cap.check_export_window(dt.datetime(2027, 1, 1, 9, 30, tzinfo=TW), allow_holiday_date="2027-01-01")[0]
+        )
+        self.assertTrue(
+            cap.check_export_window(dt.datetime(2027, 1, 1, 13, 29, tzinfo=TW), allow_holiday_date="2027-01-01")[0]
+        )
+        self.assertFalse(
+            cap.check_export_window(dt.datetime(2027, 1, 1, 13, 30, tzinfo=TW), allow_holiday_date="2027-01-01")[0]
+        )
+        self.assertFalse(
+            cap.check_export_window(dt.datetime(2027, 1, 4, 10, 0, tzinfo=TW), allow_holiday_date="2027-01-04")[0]
+        )
+        self.assertFalse(
+            cap.check_export_window(dt.datetime(2027, 1, 4, 10, 0, tzinfo=TW), allow_holiday_date="2027-01-01")[0]
+        )
+        self.assertFalse(
+            cap.check_export_window(dt.datetime(2027, 1, 2, 10, 0, tzinfo=TW), allow_holiday_date="2027-01-02")[0]
+        )
+        self.assertFalse(
+            cap.check_export_window(dt.datetime(2027, 1, 3, 10, 0, tzinfo=TW), allow_holiday_date="2027-01-03")[0]
+        )
+
+        # Full-flow --apply on 2027-01-01 10:00 TW with --allow-holiday-date 2027-01-01:
+        # exercises BOTH main() entry gate (line 716) AND capture_domain() _guard_window() (line 487)
+        # across sqlite_master + sqlite_sequence queries!
+        holiday_ok = dt.datetime(2027, 1, 1, 10, 0, tzinfo=TW)
+        out_ok = self.tmp / "out_holiday_ok"
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            rc_ok = cap.main(
+                [
+                    "--apply",
+                    "--domains", "learning,market",
+                    "--allow-holiday-date", "2027-01-01",
+                    "--wrangler-toml", str(self.toml),
+                    "--out-dir", str(out_ok),
+                    "--lock-file", str(self.lock_file),
+                    "--allow-non-firecuda-for-test",
+                ],
+                now_fn=lambda: holiday_ok,
+                runner=_mk_domain_happy_runner(),
+            )
+        self.assertEqual(rc_ok, cap.EXIT_OK)
+        self.assertTrue((out_ok / "learning_sqlite_master.json").is_file())
+        self.assertTrue((out_ok / "market_sqlite_master.json").is_file())
+        self.assertTrue((out_ok / "capture_summary.json").is_file())
+
+        # Full-flow mid-run cutoff at 13:30 TW on 2027-01-01: main() passes at 13:29,
+        # first query passes at 13:29, next query inside capture_domain() hits 13:30 -> exit 3,
+        # 0 final promoted files!
+        out_cutoff = self.tmp / "out_holiday_cutoff"
+        clock = iter(
+            [
+                dt.datetime(2027, 1, 1, 13, 29, tzinfo=TW),  # main() entry gate
+                dt.datetime(2027, 1, 1, 13, 29, tzinfo=TW),  # EXPLAIN sqlite_master
+                dt.datetime(2027, 1, 1, 13, 30, tzinfo=TW),  # estimate -> window closed!
+            ]
+        )
+        with contextlib.redirect_stderr(io.StringIO()):
+            rc_cut = cap.main(
+                [
+                    "--apply",
+                    "--domains", "learning",
+                    "--allow-holiday-date", "2027-01-01",
+                    "--wrangler-toml", str(self.toml),
+                    "--out-dir", str(out_cutoff),
+                    "--lock-file", str(self.lock_file),
+                    "--allow-non-firecuda-for-test",
+                ],
+                now_fn=lambda: next(clock),
+                runner=_mk_domain_happy_runner(),
+            )
+        self.assertEqual(rc_cut, cap.EXIT_WINDOW_CLOSED)
+        self.assertFalse((out_cutoff / "learning.json").exists())
+        self.assertFalse((out_cutoff / "capture_summary.json").exists())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

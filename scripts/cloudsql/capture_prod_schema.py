@@ -106,6 +106,16 @@ BLOCKED_WEEKEND_WINDOWS: tuple[tuple[int, int, str], ...] = (
 SAT_WINDOW = (9 * 60 + 30, 13 * 60 + 30)
 SUN_WINDOW = (9 * 60 + 30, 13 * 60 + 30)
 
+# Explicit blocked dates (aligned with export_d1_domain.py)
+BLOCKED_DATES: dict[str, str] = {
+    "2027-01-02": "SPEC §8: monthly strategy mining / monthly retrain freeze",
+    "2027-01-03": "SPEC §8: monthly retrain freeze",
+}
+
+# Card #1063: Explicit Wei-approved holiday capture windows (aligned with export_d1_domain.py;
+# 09:30-13:30 TW half-open, requires date in this set AND equals today's TW date AND --allow-holiday-date).
+APPROVED_HOLIDAY_WINDOWS: frozenset[str] = frozenset({"2027-01-01"})
+
 # Strict Sunday PAUSED proof regex (rejects "NOT PAUSED", "unpaused", etc.)
 _SUNDAY_PAUSED_PROOF_RE = re.compile(r"(?im)^\s*(?:state\s*:\s*|drain(?:_state)?\s*[:=]\s*)paused\s*$")
 
@@ -243,8 +253,10 @@ def check_export_window(
     *,
     allow_sunday: bool = False,
     sunday_drain_paused_proof: str = "",
+    allow_holiday_date: str | None = None,
 ) -> tuple[bool, str]:
-    """Enforce TW Saturday 09:30-13:30 whitelist; Sunday ONLY with --allow-sunday + strict PAUSED proof."""
+    """Enforce TW Saturday 09:30-13:30 whitelist; Sunday ONLY with --allow-sunday + strict PAUSED proof;
+    or explicit Wei-approved holiday date 09:30-13:30 TW when in APPROVED_HOLIDAY_WINDOWS, equals today, and --allow-holiday-date is passed."""
     if now_tw is not None:
         if now_tw.tzinfo is None:
             raise ValueError("now_tw must be timezone-aware")
@@ -252,12 +264,43 @@ def check_export_window(
     else:
         now = now_tw_clock()
 
+    date_iso = now.date().isoformat()
     stamp = now.strftime("%Y-%m-%d %H:%M %Z")
-    wd = now.weekday()  # Mon=0 .. Fri=4, Sat=5, Sun=6
-    if wd < 5:
-        return False, f"BLOCKED weekday ({stamp}); capture allowed ONLY Saturday 09:30-13:30 TW (or Sunday with --allow-sunday + drain PAUSED proof)"
+    if date_iso in BLOCKED_DATES:
+        return False, f"BLOCKED date {date_iso}: {BLOCKED_DATES[date_iso]}"
 
     hhmm = now.hour * 60 + now.minute
+    wd = now.weekday()  # Mon=0 .. Fri=4, Sat=5, Sun=6
+
+    holiday_arg = str(allow_holiday_date).strip() if allow_holiday_date is not None else ""
+    if holiday_arg:
+        if holiday_arg not in APPROVED_HOLIDAY_WINDOWS:
+            return (
+                False,
+                f"BLOCKED holiday date {holiday_arg!r}: not in approved holiday windows {sorted(APPROVED_HOLIDAY_WINDOWS)}",
+            )
+        if date_iso != holiday_arg:
+            return (
+                False,
+                f"BLOCKED holiday date mismatch: current TW date {date_iso} != --allow-holiday-date {holiday_arg}",
+            )
+        if wd == 6:
+            if not allow_sunday:
+                return False, f"BLOCKED Sunday ({stamp}); requires --allow-sunday AND --sunday-drain-paused-proof"
+            proof_text = sunday_drain_paused_proof.strip()
+            if proof_text and Path(proof_text).is_file():
+                proof_text = Path(proof_text).read_text(encoding="utf-8", errors="replace")
+            if not _SUNDAY_PAUSED_PROOF_RE.search(proof_text):
+                return False, (
+                    f"BLOCKED Sunday ({stamp}); --sunday-drain-paused-proof must contain an explicit "
+                    "'state: PAUSED' or 'drain_state=PAUSED' line"
+                )
+        if not (SAT_WINDOW[0] <= hhmm < SAT_WINDOW[1]):
+            return False, f"OUTSIDE approved holiday window (09:30-13:30 TW); now={stamp}"
+        return True, f"ALLOWED approved holiday 09:30-13:30 TW whitelist ({stamp})"
+
+    if wd < 5:
+        return False, f"BLOCKED weekday ({stamp}); capture allowed ONLY Saturday 09:30-13:30 TW (or Sunday with --allow-sunday + drain PAUSED proof)"
     for blk_start, blk_end, blk_label in BLOCKED_WEEKEND_WINDOWS:
         if blk_start <= hhmm < blk_end:
             return False, f"BLOCKED weekend window: {blk_label}; now={stamp}"
@@ -474,6 +517,7 @@ def capture_domain(
     timeout_sec: int,
     rows_read_budget: int,
     cumulative_rows_read: int,
+    allow_holiday_date: str | None = None,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
 ) -> tuple[dict[str, Any], int]:
     domain = domain_cfg["domain"]
@@ -488,6 +532,7 @@ def capture_domain(
             now_fn(),
             allow_sunday=allow_sunday,
             sunday_drain_paused_proof=sunday_drain_paused_proof,
+            allow_holiday_date=allow_holiday_date,
         )
         if not ok:
             raise WindowClosedError(msg)
@@ -676,6 +721,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--allow-sunday", action="store_true", help="Allow Sunday 09:30-13:30 TW with drain PAUSED proof.")
     p.add_argument("--sunday-drain-paused-proof", default="", help="String or file path containing 'state: PAUSED'.")
     p.add_argument(
+        "--allow-holiday-date",
+        default=None,
+        help="Explicit Wei-approved holiday date (YYYY-MM-DD, e.g. 2027-01-01) allowed during 09:30-13:30 TW when matching today's TW date.",
+    )
+    p.add_argument(
         "--allow-non-firecuda-for-test",
         action="store_true",
         help="Test-only override allowing temp out-dir outside /Volumes/FireCuda/.",
@@ -717,6 +767,7 @@ def main(
             now_fn(),
             allow_sunday=args.allow_sunday,
             sunday_drain_paused_proof=args.sunday_drain_paused_proof,
+            allow_holiday_date=args.allow_holiday_date,
         )
         if not ok:
             raise WindowClosedError(msg)
@@ -738,6 +789,7 @@ def main(
                         now_fn=now_fn,
                         allow_sunday=args.allow_sunday,
                         sunday_drain_paused_proof=args.sunday_drain_paused_proof,
+                        allow_holiday_date=args.allow_holiday_date,
                         timeout_sec=args.timeout_sec,
                         rows_read_budget=args.rows_read_budget,
                         cumulative_rows_read=cumulative_rr,

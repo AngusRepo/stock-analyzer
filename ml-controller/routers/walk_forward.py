@@ -463,11 +463,50 @@ async def _walk_forward_run_impl(req: WalkForwardRequest):
             sequence_gcs_prefix=req.sequence_gcs_prefix,
         )
         coverage = walk_forward_model_coverage(models)
-        return source_bucket, batch_count, sequence_batch_count, data_access, windows, windows_payload, models, cohort_id, resume_plan, coverage
+        # Card #1066 Item 6: Automatically derive expected canonical prep row counts per fold & total
+        # into oof_request.json so verify_publish never requires manual --expected-rows-per-family.
+        expected_rows_per_family: int | None = None
+        expected_rows_per_fold: dict[str, int] | None = None
+        if oof_producer == "colab" and req.prep_gcs_prefix and source_bucket is not None:
+            from services.oof_expected_rows import derive_prep_expected_row_counts
 
-    source_bucket, batch_count, sequence_batch_count, data_access, windows, windows_payload, models, cohort_id, resume_plan, model_coverage = await asyncio.to_thread(
-        _prepare_walk_forward_run_sync
-    )
+            derived_counts = derive_prep_expected_row_counts(
+                source_bucket,
+                prep_gcs_prefix=req.prep_gcs_prefix,
+                windows=windows_payload,
+                batch_count=batch_count,
+            )
+            if derived_counts is not None:
+                expected_rows_per_family, expected_rows_per_fold = derived_counts
+        return (
+            source_bucket,
+            batch_count,
+            sequence_batch_count,
+            data_access,
+            windows,
+            windows_payload,
+            models,
+            cohort_id,
+            resume_plan,
+            coverage,
+            expected_rows_per_family,
+            expected_rows_per_fold,
+        )
+
+    (
+        source_bucket,
+        batch_count,
+        sequence_batch_count,
+        data_access,
+        windows,
+        windows_payload,
+        models,
+        cohort_id,
+        resume_plan,
+        model_coverage,
+        expected_rows_per_family,
+        expected_rows_per_fold,
+    ) = await asyncio.to_thread(_prepare_walk_forward_run_sync)
 
     # KD-03: each window's record-only HMM gets the live contract env cut at its own train_end.
     # The loader never raises; a window without enough verified sessions carries its reason instead.
@@ -509,6 +548,8 @@ async def _walk_forward_run_impl(req: WalkForwardRequest):
         # 2026-04-19 N2: per-window FS to eliminate look-ahead bias
         "fs_max_rounds": req.fs_max_rounds,
         "fs_force_refresh": req.fs_force_refresh,
+        **({"expected_rows_per_family": int(expected_rows_per_family)} if expected_rows_per_family is not None else {}),
+        **({"expected_rows_per_fold": dict(expected_rows_per_fold)} if expected_rows_per_fold is not None else {}),
         **({"challenger_models": list(req.challenger_models)} if req.challenger_models else {}),
         **({"challenger_models_disabled": True} if req.challenger_models_disabled else {}),
         # The env switch covers every dispatch path (monthly lifecycle and direct /run); the request

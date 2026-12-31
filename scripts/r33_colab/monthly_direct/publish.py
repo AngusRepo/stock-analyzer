@@ -71,6 +71,56 @@ from .state import (
 )
 
 
+class _ReadOnlyStoreBlobProxy:
+    """Strictly read-only blob adapter over a bucket or gcs_store for OOF prep/sequence derivation."""
+
+    def __init__(self, *, name: str, bucket: Any | None = None, gcs_store: Any | None = None) -> None:
+        self.name = name
+        self._bucket = bucket
+        self._gcs_store = gcs_store
+
+    def exists(self) -> bool:
+        if self._bucket is not None:
+            return bool(self._bucket.blob(self.name).exists())
+        if self._gcs_store is not None:
+            return bool(self._gcs_store.exists(self.name))
+        return False
+
+    def download_as_bytes(self) -> bytes:
+        if self._bucket is not None:
+            return bytes(self._bucket.blob(self.name).download_as_bytes())
+        if self._gcs_store is not None:
+            read_bytes_fn = getattr(self._gcs_store, "read_bytes", None)
+            if callable(read_bytes_fn):
+                raw = read_bytes_fn(self.name)
+                if raw is not None:
+                    return bytes(raw)
+            doc = self._gcs_store.read_json(self.name)
+            if doc is not None:
+                return json.dumps(doc, sort_keys=True).encode("utf-8")
+        raise FileNotFoundError(self.name)
+
+    def download_as_text(self, encoding: str = "utf-8") -> str:
+        return self.download_as_bytes().decode(encoding)
+
+    def upload_from_string(self, *args: Any, **kwargs: Any) -> Any:
+        raise PermissionError("read_only_source_bucket_proxy")
+
+    def upload_from_file(self, *args: Any, **kwargs: Any) -> Any:
+        raise PermissionError("read_only_source_bucket_proxy")
+
+
+class _ReadOnlySourceBucketProxy:
+    """Strictly read-only bucket proxy passed to verify_oof_outbox for prep/sequence derivation (0 GCS writes)."""
+
+    def __init__(self, *, bucket: Any | None = None, gcs_store: Any | None = None) -> None:
+        self._bucket = bucket
+        self._gcs_store = gcs_store
+
+    def blob(self, name: str) -> _ReadOnlyStoreBlobProxy:
+        return _ReadOnlyStoreBlobProxy(name=name, bucket=self._bucket, gcs_store=self._gcs_store)
+
+
 class PublishVerificationError(MonthlyDirectError):
     """Raised when local verification, completeness check, or E1/F1-F4 invariant fails."""
 
@@ -384,7 +434,7 @@ def check_full_fit_completeness(
         if not isinstance(entry, Mapping):
             missing_models.append(model_name)
             continue
-        art_rel = str(entry.get("artifact_path") or "").strip()
+        art_rel = str(entry.get("artifact_path") or entry.get("gcs_path") or "").strip()
         meta_rel = str(entry.get("metadata_path") or "").strip()
         if (
             not art_rel
@@ -803,6 +853,13 @@ def run_publish(
                 code_tar_commit_sha = str(contract.get("producer_source_sha") or "").strip().lower()
 
         # Run real verify_publish verifier (calls real ml-controller validators!).
+        # Card #1066 Item 6/7: Provide a strictly read-only source bucket proxy (never writes to GCS)
+        # so verify_oof_outbox can derive expected prep & sequence rows even after stage/inputs cleanup.
+        source_bucket_proxy = (
+            _ReadOnlySourceBucketProxy(bucket=bucket, gcs_store=gcs_store)
+            if (bucket is not None or gcs_store is not None)
+            else None
+        )
         try:
             if kind == "oof":
                 verified: Any = verify_oof_outbox(
@@ -816,6 +873,7 @@ def run_publish(
                     expected_producer_runtime=producer_runtime,
                     expected_rows_per_family=expected_rows_per_family,
                     staged_inputs_dir=staged_dir,
+                    source_bucket=source_bucket_proxy,
                     repo_root=config.repo_root,
                 )
             else:

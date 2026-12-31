@@ -1321,7 +1321,8 @@ def test_r4_f2_and_s1_e2e_stage_preflight_blocks_empty_and_cross_cohort_without_
         "cohort_id": cohort_a,
         "producer": "colab",
         "models": FIFTEEN_MODELS,
-        "challenger_models": SEVEN_CHALLENGERS,
+        "challenger_models": [],
+        "challenger_models_disabled": True,
         "prep_gcs_prefix": prep_prefix_a,
         "producer_source_sha": "1" * 40,
     }
@@ -1405,6 +1406,8 @@ def test_r4_f2_and_s1_e2e_stage_preflight_blocks_empty_and_cross_cohort_without_
     batch_bytes = b"synthetic-batch-0"
     batch_rel = f"{prep_prefix_a}/prep/batch_0.npz"
     gcs.put_bytes(batch_rel, batch_bytes)
+    gcs.put(f"{prep_prefix_a}/prep/feature_names.json", ["f1", "f2"])
+    gcs.put(f"{prep_prefix_a}/prep/symbol_market.json", {"2330": "LISTED"})
     gcs.put(
         f"{prep_prefix_a}/prep/manifest.json",
         {

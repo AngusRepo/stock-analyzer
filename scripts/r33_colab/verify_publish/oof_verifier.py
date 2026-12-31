@@ -25,6 +25,7 @@ Implements SPEC §2.4 (OOF verification) + CR r1 hardening (B1-B4, M1-M2):
 from __future__ import annotations
 
 import json
+import pickle
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Mapping
@@ -40,24 +41,31 @@ from .common import (
     canonical_oof_cohort_prefix,
     canonical_oof_execution_receipt_path,
     canonical_oof_manifest_path,
+    derive_runner_intermediate_prefixes,
     ensure_controller_on_sys_path,
+    is_forbidden_outbox_path,
     is_hex40,
     normalize_allowed_prefix,
     normalize_commit_sha,
     normalize_producer_runtime,
     normalize_rel_path,
+    normalize_sha256,
+    partition_verified_outbox_paths,
     scoped_source_sha,
     sha256_bytes,
     stamp_oof_manifest_producer,
     validate_cohort_id,
-    validate_outbox_upload_scope,
     validate_published_oof_manifest_bytes,
     verify_authorized_request,
     verify_outbox_sha256_manifest,
     verify_uniform_producer_runtime,
     write_execution_receipt,
 )
-from .artifact_gate import load_oof_npz
+from .artifact_gate import (
+    load_oof_npz,
+    validate_artifact_extension,
+    validate_outbox_artifact_formats,
+)
 
 _CANCEL_REASON_TOKENS = ("tail_cap", "cancel", "budget_exceeded", "timeout")
 
@@ -85,7 +93,10 @@ class VerifiedOofOutbox:
     challenger_models: tuple[str, ...]
     rows_per_family: dict[str, int]
     rows_per_challenger: dict[str, int]
+    local_only_intermediate_files: tuple[dict[str, Any], ...] = ()
     receipt_output_path: Path | None = None
+    warnings: tuple[str, ...] = ()
+    sequence_verification_mode: str = "not_applicable"
 
 
 class _SingleBlobOverrideBlob:
@@ -120,6 +131,76 @@ class _SingleBlobOverrideBucket:
 
     def list_blobs(self, *args: Any, **kwargs: Any) -> Any:
         return self._base.list_blobs(*args, **kwargs)
+
+
+class _TrustedStagedInputsBlob:
+    """Read-only blob backed strictly by `staged_inputs_dir` (NEVER reads `outbox_dir`)."""
+
+    def __init__(self, base_dir: Path, name: str) -> None:
+        self._base_dir = base_dir
+        self.name = normalize_rel_path(name)
+
+    def _resolve_path(self) -> Path | None:
+        candidate = (self._base_dir / self.name).resolve()
+        try:
+            candidate.relative_to(self._base_dir)
+        except ValueError as exc:
+            raise VerificationError(
+                "invalid_relative_path",
+                f"Staged input path escapes staged_inputs_dir: {self.name}",
+            ) from exc
+        return candidate if candidate.is_file() else None
+
+    def exists(self) -> bool:
+        return self._resolve_path() is not None
+
+    def download_as_bytes(self) -> bytes:
+        path = self._resolve_path()
+        if path is None:
+            raise FileNotFoundError(f"staged_input_object_missing:{self.name}")
+        return path.read_bytes()
+
+    def download_as_text(self, encoding: str = "utf-8") -> str:
+        return self.download_as_bytes().decode(encoding)
+
+
+class _TrustedStagedInputsBucket:
+    """Read-only bucket consulting strictly `staged_inputs_dir` (NEVER Colab `outbox_dir`)."""
+
+    name = "<redacted-staged-inputs>"
+
+    def __init__(self, staged_inputs_dir: Path) -> None:
+        self._base_dir = Path(staged_inputs_dir).resolve()
+
+    def blob(self, name: str) -> _TrustedStagedInputsBlob:
+        return _TrustedStagedInputsBlob(self._base_dir, name)
+
+
+class _ReadOnlyCompositeBucket:
+    """Read-only overlay consulting primary trusted staged inputs then optional source bucket."""
+
+    def __init__(self, primary: Any, fallback: Any | None) -> None:
+        self._primary = primary
+        self._fallback = fallback
+
+    def blob(self, name: str) -> Any:
+        primary_blob = self._primary.blob(name)
+        try:
+            if primary_blob.exists():
+                return primary_blob
+        except Exception:
+            pass
+        if self._fallback is not None:
+            fb_blob = self._fallback.blob(name)
+            try:
+                if fb_blob.exists():
+                    return fb_blob
+            except Exception:
+                pass
+        return primary_blob
+
+    def list_blobs(self, *args: Any, **kwargs: Any) -> Any:
+        return self._primary.list_blobs(*args, **kwargs)
 
 
 def _load_npz_metadata(bucket: Any, path: str) -> dict[str, Any]:
@@ -185,13 +266,147 @@ def _normalize_challenger_names(
     return tuple(sorted(resolved))
 
 
-def _derive_oof_allowed_prefixes(oof_request: Mapping[str, Any], cohort_id: str) -> tuple[str, ...]:
+def _derive_oof_allowed_prefixes(
+    oof_request: Mapping[str, Any],
+    cohort_id: str,
+    *,
+    prep_gcs_prefix: str | None = None,
+    repo_root: Path | None = None,
+) -> tuple[str, ...]:
+    """Derive strict upload-allowed GCS prefixes for OOF from verified request & roster.
+
+    Includes:
+    - `walk_forward/oof_cohorts/<cohort_id>/` (manifest.json, execution_receipt.json, legacy fold paths)
+    - `{prep_gcs_prefix}/oof/<cohort_id>/` (real Colab/Modal OOF `.npz` layout written by `oof_lineage.py`)
+    - `{prep_gcs_prefix}/frozen_models/` (latest-window tree artifacts/metadata verified by
+      `walk_forward.py:_oof_forward_parent_contract`)
+    - `universal/<non_tree_slug>/` (latest-window TabM/GNN artifacts/metadata verified by
+      `walk_forward.py:_oof_forward_parent_contract` + all-fold ModernNCA/MASTER metadata JSONs
+      read by `r33_full_fit_epochs.resolve_fold_early_stop_epochs`)
+    - Optional `artifact_gcs_prefix` / `output_gcs_prefix` when explicitly carried by request.
+
+    Prep/sequence input paths (`{prep}/prep/`, `{seq}/`, `universal/sequence_long/`) and forbidden
+    serving/registry prefixes are NEVER included.
+    """
+    from scripts.r33_colab.shim.run_job import NON_TREE_UNIVERSAL_SLUGS, derive_model_slugs_from_roster
+
     prefixes: list[str] = [canonical_oof_cohort_prefix(cohort_id)]
+    raw_prep = prep_gcs_prefix if prep_gcs_prefix is not None else oof_request.get("prep_gcs_prefix")
+    if raw_prep is not None and str(raw_prep).strip():
+        clean_prep = normalize_rel_path(str(raw_prep).strip().rstrip("/"))
+        clean_cohort = validate_cohort_id(cohort_id)
+        prefixes.append(normalize_allowed_prefix(f"{clean_prep}/oof/{clean_cohort}"))
+        prefixes.append(normalize_allowed_prefix(f"{clean_prep}/frozen_models"))
+    if repo_root is not None:
+        _, non_tree_slugs = derive_model_slugs_from_roster(repo_root=repo_root)
+    else:
+        non_tree_slugs = NON_TREE_UNIVERSAL_SLUGS
+    for slug in non_tree_slugs:
+        prefixes.append(normalize_allowed_prefix(f"universal/{slug}"))
     for key in ("artifact_gcs_prefix", "output_gcs_prefix"):
         raw = oof_request.get(key)
         if raw is not None and str(raw).strip():
             prefixes.append(normalize_allowed_prefix(str(raw)))
     return tuple(sorted(set(prefixes)))
+
+
+def _collect_oof_downstream_referenced_paths(
+    *,
+    windows: list[dict[str, Any]],
+    family_models: tuple[str, ...],
+    challenger_models: tuple[str, ...],
+    mac_sha_map: Mapping[str, str],
+) -> set[str]:
+    """Collect manifest-declared non-OOF paths required by official monthly downstream steps.
+
+    Verified downstream GCS consumers (Card #1066 CR r2 audit):
+    1. `ml-controller/routers/walk_forward.py:4128-4129` (`_oof_forward_parent_contract`):
+       latest window's `tree_result.artifact_registrations[model].{gcs_path, metadata_path}`
+       for tree models (`LightGBM`, `XGBoost`, `ExtraTrees`).
+    2. `ml-controller/routers/walk_forward.py:4139-4140` (`_oof_forward_parent_contract`):
+       latest window's `{TabM,GNN}_result.{artifact_path, metadata_path}`.
+    3. `ml-controller/services/r33_full_fit_epochs.py:258-288,463-475`
+       (`resolve_fold_early_stop_epochs`, called by `r33_monthly_lifecycle.py:1807,1861`):
+       every window's `metadata_path` for every `ModernNCA` / `MASTER` family & challenger alias.
+    """
+    from services import r33_full_fit_epochs
+
+    extra_refs: set[str] = set()
+
+    def _require_downstream_path(raw_path: Any, *, label: str, expected_checksum: Any = None) -> None:
+        cleaned = str(raw_path or "").strip()
+        if not cleaned:
+            return
+        norm = normalize_rel_path(cleaned)
+        if norm not in mac_sha_map:
+            raise VerificationError(
+                "oof_downstream_artifact_not_in_outbox",
+                f"Downstream-required manifest artifact {label} ({norm!r}) is missing from verified VM outbox manifest",
+                details={"label": label, "path": norm},
+            )
+        if expected_checksum is not None and str(expected_checksum).strip():
+            exp_sha = normalize_sha256(expected_checksum, field_name=f"{label}_checksum")
+            if mac_sha_map[norm] != exp_sha:
+                raise VerificationError(
+                    "oof_downstream_artifact_checksum_mismatch",
+                    f"Downstream-required artifact {label} ({norm!r}) sha256 mismatch",
+                    details={"label": label, "path": norm, "disk_sha256": mac_sha_map[norm], "manifest_sha256": exp_sha},
+                )
+        extra_refs.add(norm)
+
+    if windows:
+        latest = max(windows, key=lambda row: int(row.get("window_id") or 0))
+        latest_fid = f"w{latest['window_id']}"
+        tree_res = latest.get("tree_result") if isinstance(latest.get("tree_result"), Mapping) else {}
+        tree_regs = (
+            tree_res.get("artifact_registrations")
+            if isinstance(tree_res.get("artifact_registrations"), Mapping)
+            else {}
+        )
+        for model_name in ("LightGBM", "XGBoost", "ExtraTrees"):
+            if model_name not in family_models:
+                continue
+            reg = tree_regs.get(model_name)
+            if not isinstance(reg, Mapping):
+                continue
+            _require_downstream_path(
+                reg.get("gcs_path") or reg.get("artifact_path"),
+                label=f"latest_tree_artifact:{latest_fid}:{model_name}",
+                expected_checksum=reg.get("checksum"),
+            )
+            _require_downstream_path(
+                reg.get("metadata_path"),
+                label=f"latest_tree_metadata:{latest_fid}:{model_name}",
+            )
+
+        for model_name in ("TabM", "GNN"):
+            if model_name not in family_models:
+                continue
+            res = latest.get(f"{model_name}_result")
+            if not isinstance(res, Mapping):
+                continue
+            _require_downstream_path(
+                res.get("artifact_path"),
+                label=f"latest_core_artifact:{latest_fid}:{model_name}",
+                expected_checksum=res.get("checksum"),
+            )
+            _require_downstream_path(
+                res.get("metadata_path"),
+                label=f"latest_core_metadata:{latest_fid}:{model_name}",
+            )
+
+    epoch_aliases = r33_full_fit_epochs.applicable_aliases((*family_models, *challenger_models))
+    for alias in epoch_aliases:
+        for window in windows:
+            fid = f"w{window['window_id']}"
+            meta_path, _err = r33_full_fit_epochs._window_metadata_path(window, alias)
+            if meta_path:
+                _require_downstream_path(
+                    meta_path,
+                    label=f"fold_early_stop_metadata:{fid}:{alias}",
+                )
+
+    return extra_refs
 
 
 def verify_oof_outbox(
@@ -212,9 +427,11 @@ def verify_oof_outbox(
     expected_challenger_slots: Iterable[str] | None = None,
     staged_inputs_dir: Path | None = None,
     bucket: Any | None = None,
+    source_bucket: Any | None = None,
     ignore_outbox_paths: Iterable[str] = (),
     receipt_output_path: Path | None = None,
     repo_root: Path | None = None,
+    legacy_nf_unaligned: bool = False,
 ) -> VerifiedOofOutbox:
     """Run all C5 OOF checks on a local outbox directory. Fail-closed on any violation."""
     ensure_controller_on_sys_path(repo_root)
@@ -230,6 +447,13 @@ def verify_oof_outbox(
         R33_VARIANT_CHALLENGER_BASE,
     )
     from services.formal_feature_contract import R33_PROFILE
+    from services.oof_expected_rows import (
+        SEQUENCE_BUNDLE_OOF_MODELS,
+        SequenceBundleReadError,
+        derive_prep_expected_keys_by_fold,
+        derive_sequence_expected_keys,
+        resolve_sequence_min_coverage,
+    )
     from services.r33_monthly_lifecycle import oof_frame
 
     # 0. Verify authorized oof_request.json against expected_request_sha256 (B4, fail-closed).
@@ -376,6 +600,120 @@ def verify_oof_outbox(
         )
     anchored_expected_sha = next(iter(producer_sha_anchors.values()))
 
+    # 1. Recompute Mac sha256 for every file in outbox and match VM sha256 manifest.
+    # Runs BEFORE reading any prep/sequence inputs so stray/poisoned outbox files are rejected immediately.
+    mac_sha_map, parsed_vm = verify_outbox_sha256_manifest(
+        outbox_dir,
+        vm_sha256_manifest,
+        ignore_paths=ignore_outbox_paths,
+    )
+    if norm_manifest_path not in mac_sha_map:
+        raise VerificationError(
+            "oof_manifest_not_in_outbox",
+            f"OOF manifest {norm_manifest_path!r} is missing from verified outbox files",
+        )
+
+    # 1b. Early prefix whitelist + prep/sequence poison barrier + M7 Artifact Format Gate (B2 & M7):
+    # Runs BEFORE any ml-controller validator or prep/sequence reader touches any files
+    # (blocks out-of-scope files, prep/sequence input poison files, dtype=object .npz, and forbidden extensions).
+    allowed_prefixes = _derive_oof_allowed_prefixes(
+        oof_request,
+        req_cohort_id,
+        prep_gcs_prefix=req_prep_prefix,
+        repo_root=repo_root,
+    )
+    runner_allowed_prefixes = derive_runner_intermediate_prefixes(
+        run_mode="oof",
+        cohort_id=req_cohort_id,
+        prep_gcs_prefix=req_prep_prefix,
+        window_ids=req_window_ids,
+        repo_root=repo_root,
+    )
+    early_outside: list[str] = []
+    cohort_prefix = canonical_oof_cohort_prefix(req_cohort_id)
+    oof_data_prefix = f"{req_prep_prefix}/oof/{req_cohort_id}/"
+    early_format_paths: list[str] = []
+    for rel_path in sorted(mac_sha_map.keys()):
+        if is_forbidden_outbox_path(
+            rel_path,
+            prep_gcs_prefix=req_prep_prefix,
+            sequence_gcs_prefix=req_seq_prefix,
+        ):
+            early_outside.append(rel_path)
+            continue
+        in_upload = any(rel_path.startswith(pfx) for pfx in allowed_prefixes)
+        in_runner = any(
+            (rel_path.startswith(p) if p.endswith("/") else rel_path == p)
+            for p in runner_allowed_prefixes
+        )
+        if not (in_upload or in_runner):
+            early_outside.append(rel_path)
+            continue
+        validate_artifact_extension(rel_path)
+        if rel_path == norm_manifest_path or (
+            rel_path.endswith(".npz")
+            and (rel_path.startswith(cohort_prefix) or rel_path.startswith(oof_data_prefix))
+        ):
+            early_format_paths.append(rel_path)
+    if early_outside:
+        raise VerificationError(
+            "outbox_path_outside_allowed_prefix",
+            f"Outbox contains file(s) outside allowed GCS prefixes: {early_outside}",
+            details={"disallowed_paths": early_outside, "allowed_prefixes": list(allowed_prefixes)},
+        )
+    if early_format_paths:
+        validate_outbox_artifact_formats(outbox_dir, early_format_paths)
+
+    # 2. Point GCS shim/adapter at local outbox (+ optional read-only staged inputs for prep/manifest.json).
+    # CRITICAL (Card #1066 CR r1 Must-Fix 1): `inputs_read_bucket` used to derive expected rows/keys
+    # MUST read ONLY from trusted `staged_inputs_dir` and/or read-only `source_bucket` — NEVER `outbox_dir`!
+    read_bucket = bucket if bucket is not None else LocalOutboxBucket(
+        outbox_dir,
+        staged_inputs_dir=staged_inputs_dir,
+    )
+    staged_only_bucket = (
+        _TrustedStagedInputsBucket(staged_inputs_dir)
+        if staged_inputs_dir is not None
+        else None
+    )
+    if staged_only_bucket is not None and source_bucket is not None:
+        inputs_read_bucket: Any = _ReadOnlyCompositeBucket(staged_only_bucket, source_bucket)
+    elif staged_only_bucket is not None:
+        inputs_read_bucket = staged_only_bucket
+    else:
+        inputs_read_bucket = source_bucket
+
+    # Card #1066 Item 6: Derive expected canonical prep rows & exact keys per fold if prep shards are
+    # accessible via trusted staged_inputs_dir or read-only source_bucket (NEVER outbox_dir!).
+    try:
+        derived_prep = derive_prep_expected_keys_by_fold(
+            inputs_read_bucket,
+            prep_gcs_prefix=req_prep_prefix,
+            windows=raw_req_windows,
+            batch_count=int(oof_request.get("batch_count") or 0) or None,
+        )
+    except (ValueError, pickle.UnpicklingError, OSError) as exc:
+        raise VerificationError(
+            "oof_prep_bundle_read_failed",
+            f"Failed to read trusted prep bundle shards: {exc}",
+        ) from exc
+    derived_prep_counts: dict[str, int] | None = derived_prep[0] if derived_prep is not None else None
+    derived_prep_keys: dict[str, set[tuple[str, str]]] | None = derived_prep[1] if derived_prep is not None else None
+
+    req_rows_per_fold_raw = oof_request.get("expected_rows_per_fold")
+    req_rows_per_fold: dict[str, int] | None = (
+        {str(k): int(v) for k, v in req_rows_per_fold_raw.items()}
+        if isinstance(req_rows_per_fold_raw, Mapping) and req_rows_per_fold_raw
+        else None
+    )
+    effective_expected_rows_per_fold: dict[str, int] | None = None
+    if expected_rows_per_fold is not None:
+        effective_expected_rows_per_fold = {str(k): int(v) for k, v in expected_rows_per_fold.items()}
+    elif req_rows_per_fold is not None:
+        effective_expected_rows_per_fold = dict(req_rows_per_fold)
+    elif derived_prep_counts is not None:
+        effective_expected_rows_per_fold = dict(derived_prep_counts)
+
     rows_anchors: dict[str, int] = {}
     if expected_rows_per_family is not None:
         rows_val = int(expected_rows_per_family)
@@ -392,17 +730,25 @@ def verify_oof_outbox(
         if rows_val <= 0:
             raise VerificationError("oof_expected_rows_per_family_invalid", "staged prep expected_rows_per_family must be > 0")
         rows_anchors["staged_prep_manifest"] = rows_val
-    if expected_rows_per_fold is not None:
-        req_fold_keys = {f"w{wid}" for wid in req_window_ids}
-        if req_fold_keys.issubset(set(expected_rows_per_fold.keys())):
-            total_from_folds = sum(int(expected_rows_per_fold[k]) for k in req_fold_keys)
-            if total_from_folds <= 0:
-                raise VerificationError("oof_expected_rows_per_family_invalid", "expected_rows_per_fold sum must be > 0")
-            rows_anchors["expected_rows_per_fold"] = total_from_folds
+    req_fold_keys = {f"w{wid}" for wid in req_window_ids}
+    if expected_rows_per_fold is not None and req_fold_keys.issubset(set(expected_rows_per_fold.keys())):
+        total_from_folds = sum(int(expected_rows_per_fold[k]) for k in req_fold_keys)
+        if total_from_folds <= 0:
+            raise VerificationError("oof_expected_rows_per_family_invalid", "expected_rows_per_fold sum must be > 0")
+        rows_anchors["expected_rows_per_fold"] = total_from_folds
+    if req_rows_per_fold is not None and req_fold_keys.issubset(set(req_rows_per_fold.keys())):
+        total_from_req_folds = sum(int(req_rows_per_fold[k]) for k in req_fold_keys)
+        if total_from_req_folds <= 0:
+            raise VerificationError("oof_expected_rows_per_family_invalid", "oof_request.expected_rows_per_fold sum must be > 0")
+        rows_anchors["oof_request_rows_per_fold"] = total_from_req_folds
+    if derived_prep_counts is not None and req_fold_keys.issubset(set(derived_prep_counts.keys())):
+        total_from_prep = sum(int(derived_prep_counts[k]) for k in req_fold_keys)
+        if total_from_prep > 0:
+            rows_anchors["prep_batches"] = total_from_prep
     if not rows_anchors:
         raise VerificationError(
             "oof_expected_rows_per_family_missing",
-            "expected_rows_per_family is required (provide --expected-rows-per-family or include it in verified request)",
+            "expected_rows_per_family is required (provide --expected-rows-per-family, include it in verified request, or provide prep shards)",
         )
     if len(set(rows_anchors.values())) > 1:
         raise VerificationError(
@@ -411,33 +757,6 @@ def verify_oof_outbox(
             details={"anchors": rows_anchors},
         )
     anchored_expected_rows_per_family = next(iter(rows_anchors.values()))
-
-    # 1. Recompute Mac sha256 for every file in outbox and match VM sha256 manifest.
-    mac_sha_map, parsed_vm = verify_outbox_sha256_manifest(
-        outbox_dir,
-        vm_sha256_manifest,
-        ignore_paths=ignore_outbox_paths,
-    )
-    if norm_manifest_path not in mac_sha_map:
-        raise VerificationError(
-            "oof_manifest_not_in_outbox",
-            f"OOF manifest {norm_manifest_path!r} is missing from verified outbox files",
-        )
-
-    # 1b. Early prefix whitelist + M7 Artifact Format Gate (B2 & M7):
-    # Runs BEFORE any ml-controller validator touches outbox files (blocks dtype=object .npz & forbidden extensions).
-    allowed_prefixes = _derive_oof_allowed_prefixes(oof_request, req_cohort_id)
-    validate_outbox_upload_scope(
-        mac_sha_map.keys(),
-        allowed_prefixes=allowed_prefixes,
-        outbox_dir=outbox_dir,
-    )
-
-    # 2. Point GCS shim/adapter at local outbox (+ optional read-only staged inputs for prep/manifest.json).
-    read_bucket = bucket if bucket is not None else LocalOutboxBucket(
-        outbox_dir,
-        staged_inputs_dir=staged_inputs_dir,
-    )
 
     # 3. Parse manifest and verify independent 4-way SHA anchor + request binding + REAL validator.
     try:
@@ -818,13 +1137,33 @@ def verify_oof_outbox(
             else None
         )
 
-    # 10b. Strict reference check (B2): reject ANY unreferenced stray file in outbox!
+    # 10a. Collect manifest-declared downstream-required artifacts (latest tree frozen_models,
+    # latest TabM/GNN universal artifacts/metadata, and all-fold ModernNCA/MASTER metadata JSONs).
+    active_challenger_names = tuple(sorted({ch_name for _, ch_name, _ in challenger_artifact_paths}))
+    referenced_paths.update(
+        _collect_oof_downstream_referenced_paths(
+            windows=windows,
+            family_models=family_models,
+            challenger_models=active_challenger_names,
+            mac_sha_map=mac_sha_map,
+        )
+    )
+
+    # 10b. Partition verified outbox files into:
+    # - Publish bucket (`referenced_paths`): uploaded & verified with full M7 Artifact Format Gate.
+    # - Known local-only intermediate bucket: SHA-verified, listed in receipt, NOT uploaded.
+    # - Anything in NEITHER bucket (or any prep/sequence input path): REJECTED fail-closed!
     frozen_referenced = frozenset(referenced_paths)
-    validate_outbox_upload_scope(
-        mac_sha_map.keys(),
-        allowed_prefixes=allowed_prefixes,
-        referenced_paths=frozen_referenced,
+    publish_sha_map, local_only_intermediate_files = partition_verified_outbox_paths(
+        mac_sha_map,
         outbox_dir=outbox_dir,
+        run_mode="oof",
+        cohort_id=req_cohort_id,
+        prep_gcs_prefix=req_prep_prefix,
+        sequence_gcs_prefix=req_seq_prefix,
+        allowed_upload_prefixes=allowed_prefixes,
+        referenced_paths=frozen_referenced,
+        runner_allowed_prefixes=runner_allowed_prefixes,
     )
 
     # If ANY npz carries producer_runtime, require ALL npz files to carry the same uniform runtime.
@@ -841,7 +1180,15 @@ def verify_oof_outbox(
         expected_runtime=expected_producer_runtime,
     )
 
-    # 11. 100% row coverage across folds, families, and challengers.
+    # 11. Card #1066 Item 6 (SA #8243823758):
+    # - Full-pool families (LightGBM, ExtraTrees, TabM, GNN, ALSTM, ModernNCA, MASTER) & challengers:
+    #   strict 100% row-for-row exact key match (NEVER relaxed).
+    # - Sequence-bundle families (TimeXer, PatchTST, iTransformer):
+    #   * Primary: exact 100% row-for-row match against deterministically derived (date, symbol) keys
+    #     from the sealed sequence bundle + symbol_market (+ features-ready for TimeXer).
+    #   * Fallback (only when sequence bundle shards are not present): dynamic coverage floor read
+    #     from model_validation_policy.py (`_coverage_policy("learned_sequence", "lifecycle", "sequence_window")`),
+    #     warn if < 0.95, forbid duplicates, and forbid unattested extra rows outside full-pool reference.
     if challenger_rows_dropped != 0:
         raise VerificationError(
             "oof_insufficient_row_coverage",
@@ -849,17 +1196,57 @@ def verify_oof_outbox(
             details={"challenger_rows_read": challenger_rows_read, "challenger_rows_dropped": challenger_rows_dropped},
         )
 
+    seq_min_coverage = resolve_sequence_min_coverage(stage="lifecycle")
+    seq_family_models = tuple(m for m in family_models if m in SEQUENCE_BUNDLE_OOF_MODELS)
+    full_pool_family_models = tuple(m for m in family_models if m not in SEQUENCE_BUNDLE_OOF_MODELS)
+
+    try:
+        derived_seq_keys = derive_sequence_expected_keys(
+            inputs_read_bucket,
+            prep_gcs_prefix=req_prep_prefix,
+            sequence_gcs_prefix=req_seq_prefix or str(manifest.get("sequence_gcs_prefix") or "").strip() or None,
+            windows=raw_req_windows,
+            models=seq_family_models,
+            sequence_batch_count=int(oof_request.get("sequence_batch_count") or manifest.get("sequence_batch_count") or 0) or None,
+            profile_schema_version=req_profile_schema or str(manifest.get("model_profile_schema_version") or "").strip() or None,
+            legacy_nf_unaligned=legacy_nf_unaligned,
+        )
+    except (SequenceBundleReadError, ValueError, pickle.UnpicklingError, OSError) as exc:
+        raise VerificationError(
+            "oof_sequence_bundle_read_failed",
+            f"Sequence bundle file exists/declared but failed to read or parse (refusing coverage fallback): {exc}",
+        ) from exc
+    verification_warnings: list[str] = []
+
     for window in windows:
         fold_id = f"w{window['window_id']}"
         for model_name in family_models:
             metric = (window.get("model_metrics") or {}).get(model_name) or {}
             cov = metric.get("coverage")
-            if cov is not None and float(cov) < 1.0 - 1e-12:
-                raise VerificationError(
-                    "oof_insufficient_row_coverage",
-                    f"Family {model_name}:{fold_id} coverage={cov} < 1.0",
-                    details={"fold_id": fold_id, "model": model_name, "coverage": float(cov)},
-                )
+            if cov is not None:
+                cov_f = float(cov)
+                if model_name in SEQUENCE_BUNDLE_OOF_MODELS:
+                    if cov_f < seq_min_coverage - 1e-12:
+                        raise VerificationError(
+                            "oof_insufficient_row_coverage",
+                            f"Sequence family {model_name}:{fold_id} declared coverage={cov_f} < policy min {seq_min_coverage}",
+                            details={
+                                "fold_id": fold_id,
+                                "model": model_name,
+                                "coverage": cov_f,
+                                "min_coverage": seq_min_coverage,
+                            },
+                        )
+                    if cov_f < 0.95 - 1e-12:
+                        verification_warnings.append(
+                            f"oof_sequence_coverage_below_0_95:{model_name}:{fold_id}:declared={cov_f:.6f}"
+                        )
+                elif cov_f < 1.0 - 1e-12:
+                    raise VerificationError(
+                        "oof_insufficient_row_coverage",
+                        f"Family {model_name}:{fold_id} coverage={cov_f} < 1.0",
+                        details={"fold_id": fold_id, "model": model_name, "coverage": cov_f},
+                    )
         for slot, metric in sorted((window.get("challenger_metrics") or {}).items()):
             if slot in R33_RETIRED_CHALLENGER_SLOTS:
                 continue
@@ -874,11 +1261,14 @@ def verify_oof_outbox(
     rows_per_family: dict[str, int] = {m: 0 for m in family_models}
     challenger_models = tuple(sorted(challenger_attest.keys()))
     rows_per_challenger: dict[str, int] = {m: 0 for m in challenger_models}
+    seq_modes_used: set[str] = set()
 
     for fold_id in expected_folds:
         fold_df = combined_oof.filter(pl.col("fold_id") == fold_id)
         reference_keys: set[tuple[str, str]] | None = None
-        for model_name in family_models:
+
+        # 11a. Full-pool families MUST match 100% row-for-row (and match prep shards when available).
+        for model_name in full_pool_family_models:
             part = fold_df.filter(pl.col("model_name") == model_name)
             n_rows = part.height
             if n_rows <= 0:
@@ -892,13 +1282,26 @@ def verify_oof_outbox(
                     "oof_duplicate_prediction_keys",
                     f"Duplicate (prediction_date, symbol) rows for {model_name} in {fold_id}",
                 )
-            if expected_rows_per_fold is not None and fold_id in expected_rows_per_fold:
-                exp_n = int(expected_rows_per_fold[fold_id])
+            if effective_expected_rows_per_fold is not None and fold_id in effective_expected_rows_per_fold:
+                exp_n = int(effective_expected_rows_per_fold[fold_id])
                 if n_rows != exp_n:
                     raise VerificationError(
                         "oof_insufficient_row_coverage",
                         f"Fold {fold_id} {model_name} has {n_rows} rows, expected {exp_n}",
                         details={"fold_id": fold_id, "model": model_name, "actual": n_rows, "expected": exp_n},
+                    )
+            if derived_prep_keys is not None and fold_id in derived_prep_keys:
+                exp_keys = derived_prep_keys[fold_id]
+                if keys != exp_keys:
+                    raise VerificationError(
+                        "oof_insufficient_row_coverage",
+                        f"Fold {fold_id} {model_name} keys differ from canonical prep ({len(keys)} vs {len(exp_keys)})",
+                        details={
+                            "fold_id": fold_id,
+                            "model": model_name,
+                            "missing_count": len(exp_keys - keys),
+                            "extra_count": len(keys - exp_keys),
+                        },
                     )
             if reference_keys is None:
                 reference_keys = keys
@@ -915,43 +1318,151 @@ def verify_oof_outbox(
                 )
             rows_per_family[model_name] += n_rows
 
-        assert reference_keys is not None
-        non_etf_keys = {(d, s) for (d, s) in reference_keys if not str(s).startswith("00")}
-        for ch_name in challenger_models:
-            part = fold_df.filter(pl.col("model_name") == ch_name)
-            keys = set(zip(part["prediction_date"].to_list(), part["symbol"].to_list()))
-            if len(keys) != part.height:
-                raise VerificationError(
-                    "oof_duplicate_prediction_keys",
-                    f"Duplicate (prediction_date, symbol) rows for challenger {ch_name} in {fold_id}",
-                )
-            variant_info = R33_VARIANT_CHALLENGER_BASE.get(ch_name)
-            variant_steps = (
-                tuple(s.strip() for s in str(VARIANT_DATA_TRANSFORMS.get(variant_info[1], "")).split("+") if s.strip())
-                if variant_info
-                else ()
-            )
-            expected_ch_keys = non_etf_keys if "exclude_etf" in variant_steps else reference_keys
-            if keys != expected_ch_keys:
+        # 11b. Sequence-bundle families (TimeXer, PatchTST, iTransformer).
+        for model_name in seq_family_models:
+            part = fold_df.filter(pl.col("model_name") == model_name)
+            n_rows = part.height
+            if n_rows <= 0:
                 raise VerificationError(
                     "oof_insufficient_row_coverage",
-                    f"Challenger {ch_name} in {fold_id} coverage mismatch ({len(keys)} vs {len(expected_ch_keys)})",
-                    details={
-                        "fold_id": fold_id,
-                        "model": ch_name,
-                        "missing_count": len(expected_ch_keys - keys),
-                        "extra_count": len(keys - expected_ch_keys),
-                    },
+                    f"Zero rows for {model_name} in fold {fold_id}",
                 )
-            rows_per_challenger[ch_name] += part.height
+            keys = set(zip(part["prediction_date"].to_list(), part["symbol"].to_list()))
+            if len(keys) != n_rows:
+                raise VerificationError(
+                    "oof_duplicate_prediction_keys",
+                    f"Duplicate (prediction_date, symbol) rows for {model_name} in {fold_id}",
+                )
+            model_derived_folds = derived_seq_keys.get(model_name)
+            if model_derived_folds is not None and fold_id in model_derived_folds:
+                seq_modes_used.add("exact_derived_from_sequence_bundle")
+                exp_seq_keys = model_derived_folds[fold_id]
+                if keys != exp_seq_keys:
+                    raise VerificationError(
+                        "oof_insufficient_row_coverage",
+                        f"Fold {fold_id} sequence family {model_name} key mismatch vs derived sequence bundle "
+                        f"({len(keys)} vs {len(exp_seq_keys)})",
+                        details={
+                            "fold_id": fold_id,
+                            "model": model_name,
+                            "actual": len(keys),
+                            "expected": len(exp_seq_keys),
+                            "missing_count": len(exp_seq_keys - keys),
+                            "extra_count": len(keys - exp_seq_keys),
+                        },
+                    )
+            else:
+                seq_modes_used.add("policy_coverage_fallback")
+                ref_for_seq = reference_keys
+                if ref_for_seq is None and derived_prep_keys is not None and fold_id in derived_prep_keys:
+                    ref_for_seq = derived_prep_keys[fold_id]
+                if ref_for_seq is not None and ref_for_seq:
+                    extra_keys = keys - ref_for_seq
+                    if extra_keys:
+                        raise VerificationError(
+                            "oof_insufficient_row_coverage",
+                            f"Fold {fold_id} sequence family {model_name} has {len(extra_keys)} extra rows unattested by sequence bundle",
+                            details={
+                                "fold_id": fold_id,
+                                "model": model_name,
+                                "extra_count": len(extra_keys),
+                            },
+                        )
+                    overlap_cov = len(keys & ref_for_seq) / len(ref_for_seq)
+                    if overlap_cov < seq_min_coverage - 1e-12:
+                        raise VerificationError(
+                            "oof_insufficient_row_coverage",
+                            f"Fold {fold_id} sequence family {model_name} coverage={overlap_cov:.6f} < policy min {seq_min_coverage}",
+                            details={
+                                "fold_id": fold_id,
+                                "model": model_name,
+                                "coverage": overlap_cov,
+                                "min_coverage": seq_min_coverage,
+                                "actual": len(keys),
+                                "reference": len(ref_for_seq),
+                            },
+                        )
+                    if overlap_cov < 0.95 - 1e-12:
+                        verification_warnings.append(
+                            f"oof_sequence_coverage_below_0_95:{model_name}:{fold_id}:actual={overlap_cov:.6f}"
+                        )
+            rows_per_family[model_name] += n_rows
 
-    for model_name, actual_total in rows_per_family.items():
+        if reference_keys is None and challenger_models:
+            raise VerificationError(
+                "oof_insufficient_row_coverage",
+                f"No full-pool reference keys available in fold {fold_id} to validate challengers",
+            )
+        if reference_keys is not None:
+            non_etf_keys = {(d, s) for (d, s) in reference_keys if not str(s).startswith("00")}
+            for ch_name in challenger_models:
+                part = fold_df.filter(pl.col("model_name") == ch_name)
+                keys = set(zip(part["prediction_date"].to_list(), part["symbol"].to_list()))
+                if len(keys) != part.height:
+                    raise VerificationError(
+                        "oof_duplicate_prediction_keys",
+                        f"Duplicate (prediction_date, symbol) rows for challenger {ch_name} in {fold_id}",
+                    )
+                variant_info = R33_VARIANT_CHALLENGER_BASE.get(ch_name)
+                variant_steps = (
+                    tuple(s.strip() for s in str(VARIANT_DATA_TRANSFORMS.get(variant_info[1], "")).split("+") if s.strip())
+                    if variant_info
+                    else ()
+                )
+                expected_ch_keys = non_etf_keys if "exclude_etf" in variant_steps else reference_keys
+                if keys != expected_ch_keys:
+                    raise VerificationError(
+                        "oof_insufficient_row_coverage",
+                        f"Challenger {ch_name} in {fold_id} coverage mismatch ({len(keys)} vs {len(expected_ch_keys)})",
+                        details={
+                            "fold_id": fold_id,
+                            "model": ch_name,
+                            "missing_count": len(expected_ch_keys - keys),
+                            "extra_count": len(keys - expected_ch_keys),
+                        },
+                    )
+                rows_per_challenger[ch_name] += part.height
+
+    for model_name in full_pool_family_models:
+        actual_total = rows_per_family[model_name]
         if actual_total != anchored_expected_rows_per_family:
             raise VerificationError(
                 "oof_insufficient_row_coverage",
                 f"Total rows for {model_name} is {actual_total}, expected {anchored_expected_rows_per_family}",
                 details={"model": model_name, "actual": actual_total, "expected": anchored_expected_rows_per_family},
             )
+
+    for model_name in seq_family_models:
+        actual_total = rows_per_family[model_name]
+        model_derived_folds = derived_seq_keys.get(model_name)
+        if model_derived_folds is not None and all(fid in model_derived_folds for fid in expected_folds):
+            exp_seq_total = sum(len(model_derived_folds[fid]) for fid in expected_folds)
+            if actual_total != exp_seq_total:
+                raise VerificationError(
+                    "oof_insufficient_row_coverage",
+                    f"Total rows for sequence family {model_name} is {actual_total}, expected {exp_seq_total}",
+                    details={"model": model_name, "actual": actual_total, "expected": exp_seq_total},
+                )
+        else:
+            min_total = anchored_expected_rows_per_family * seq_min_coverage
+            if actual_total < min_total - 1e-9:
+                raise VerificationError(
+                    "oof_insufficient_row_coverage",
+                    f"Total rows for sequence family {model_name} is {actual_total}, below min {min_total:.1f}",
+                    details={
+                        "model": model_name,
+                        "actual": actual_total,
+                        "expected_full_pool": anchored_expected_rows_per_family,
+                        "min_coverage": seq_min_coverage,
+                    },
+                )
+
+    if not seq_modes_used:
+        sequence_verification_mode = "not_applicable"
+    elif len(seq_modes_used) == 1:
+        sequence_verification_mode = next(iter(seq_modes_used))
+    else:
+        sequence_verification_mode = "mixed"
 
     # 11b. R5d: Stamp canonical `producer` ("colab") into cohort manifest.json, re-sign `manifest_checksum`,
     # and re-verify the stamped manifest bytes through the REAL controller `load_verified_oof_manifest`.
@@ -999,7 +1510,7 @@ def verify_oof_outbox(
 
     vm_manifest_sha256 = mac_sha_map[norm_manifest_path]
     published_manifest_sha256 = sha256_bytes(published_manifest_bytes)
-    published_file_sha_map = dict(mac_sha_map)
+    published_file_sha_map = dict(publish_sha_map)
     published_file_sha_map[norm_manifest_path] = published_manifest_sha256
 
     # 12. Build (and optionally write) deterministic execution_receipt.json (B1 & B3).
@@ -1008,6 +1519,7 @@ def verify_oof_outbox(
         producer_runtime=uniform_runtime,
         execution_meta=execution_meta,
         file_sha256_map=published_file_sha_map,
+        local_only_intermediate_files=local_only_intermediate_files,
         request_sha256=verified_request_sha256,
         cohort_id=actual_cohort_id,
         manifest_checksum=published_manifest_checksum,
@@ -1025,6 +1537,9 @@ def verify_oof_outbox(
             "rows_per_family": rows_per_family,
             "rows_per_challenger": rows_per_challenger,
             "expected_rows_per_family": anchored_expected_rows_per_family,
+            "sequence_verification_mode": sequence_verification_mode,
+            "sequence_min_coverage_policy": seq_min_coverage,
+            "warnings": list(dict.fromkeys(verification_warnings)),
             "challengers_cancelled": 0,
             "four_way_sha_verified": True,
         },
@@ -1052,5 +1567,8 @@ def verify_oof_outbox(
         challenger_models=challenger_models,
         rows_per_family=rows_per_family,
         rows_per_challenger=rows_per_challenger,
+        local_only_intermediate_files=local_only_intermediate_files,
         receipt_output_path=Path(receipt_output_path).resolve() if receipt_output_path is not None else None,
+        warnings=tuple(dict.fromkeys(verification_warnings)),
+        sequence_verification_mode=sequence_verification_mode,
     )

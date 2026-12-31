@@ -295,6 +295,24 @@ def build_oof_outbox_fixture(
         "roundtrip_cost_bps": 18.0,
         "batch_count": 2,
         "producer_source_sha": producer_sha,
+        "price_capture": {
+            "capture_id": "test-cap-20261204",
+            "capture_manifest_path": "finlab/v4/backfill/test-cap-20261204/raw/daily_price_full_vintage/manifest.json",
+            "checksums": {"close": "1" * 64},
+        },
+        "institutional_capture": {
+            "capture_id": "test-cap-20261204",
+            "capture_manifest_path": "finlab/v4/backfill/test-cap-20261204/raw/chip_diversity_full_vintage/manifest.json",
+            "checksums": {"foreign_net": "2" * 64},
+        },
+        "global_capture": {
+            "capture_id": "test-cap-20261204",
+            "breadth_manifest_path": "finlab/v4/backfill/test-cap-20261204/raw/daily_price_full_vintage/training_breadth.json",
+            "us_component": {
+                "gcs_uri": "gs://fake-bucket/datasets/backtest_dataset/tw_market_us_features.parquet",
+                "content_checksum": "sha256:" + "3" * 64,
+            },
+        },
     }
     prep_manifest["manifest_checksum"] = _signed_manifest_checksum(prep_manifest)
     prep_manifest_path = staged_dir / prep_prefix / "prep" / "manifest.json"

@@ -1574,13 +1574,12 @@ def test_r4_full_shadow_oof_and_full_fit_flow_after_pr1027_merge(
     cohort = "shadow-2027-01-r4e2e"
     shadow_prefix = f"shadow/{cohort}"
 
-    # 1. Shadow OOF (request placed under shadow prefix)
+    # 1. Shadow OOF (Card #1066 Item 4.4: request MUST be at canonical default path, not shadow/<cohort>/...)
     oof_fx = build_oof_outbox_fixture(
         tmp_path / "fx_oof", cohort_id=cohort, producer_sha=PRODUCER_SHA, runtime=RUNTIME_A100, window_ids=(0, 1)
     )
     orig_oof_path, oof_sha, oof_rk = _seed_oof_gcs_request(bucket, oof_fx)
-    oof_req_path = f"{shadow_prefix}/{orig_oof_path}"
-    bucket.put_json(oof_req_path, oof_fx["oof_request"])
+    oof_req_path = orig_oof_path
     bucket.write_calls.clear()
 
     pre_oof = run_preflight(
@@ -1662,7 +1661,7 @@ def test_r4_full_shadow_oof_and_full_fit_flow_after_pr1027_merge(
     rb_oof = run_shadow_readback(shadow_prefix=shadow_prefix, cohort_id=cohort, kind="oof", repo_root=REPO_ROOT, bucket=bucket)
     assert rb_oof.ok
 
-    # 2. Shadow full-fit (request placed under shadow prefix)
+    # 2. Shadow full-fit (Card #1066 Item 4.4: request MUST be at canonical default path)
     ff_fx = build_full_fit_outbox_fixture(
         tmp_path / "fx_ff", cohort_id=cohort, producer_sha=PRODUCER_SHA, runtime=RUNTIME_A100
     )
@@ -1670,8 +1669,7 @@ def test_r4_full_shadow_oof_and_full_fit_flow_after_pr1027_merge(
     orig_ff_path, ff_sha, ff_rk = _seed_full_fit_gcs_request(
         bucket, ff_fx, created_at="2027-01-03T02:00:00+00:00"
     )
-    ff_req_path = f"{shadow_prefix}/{orig_ff_path}"
-    bucket.put_json(ff_req_path, ff_fx["full_fit_request"])
+    ff_req_path = orig_ff_path
     # Restore write_calls to exclude test fixture seeding writes (we only assert production code writes).
     bucket.write_calls[:] = writes_before_ff_seed
     pre_ff = run_preflight(

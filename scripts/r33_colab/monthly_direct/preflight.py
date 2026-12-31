@@ -27,7 +27,11 @@ import tempfile
 from typing import Any, Callable, Mapping, Sequence
 
 from scripts.r33_colab.poller.auth_store import derive_run_key, validate_sha256_hex
-from scripts.r33_colab.poller.c3_adapter import DetachedC3RunnerAdapter, is_runner_lock_held
+from scripts.r33_colab.poller.c3_adapter import (
+    DetachedC3RunnerAdapter,
+    is_runner_lock_held,
+    plan_stage_objects_for_request,
+)
 from scripts.r33_colab.poller.keychain import validate_shared_boot_ledger_permissions
 from scripts.r33_colab.poller.poller import (
     ExternalRequest,
@@ -45,11 +49,14 @@ from scripts.r33_colab.runner.boot_ledger import (
     read_boot_ledger_snapshot,
 )
 from scripts.r33_colab.runner.ledger import (
+    DECEMBER_TOTAL_CU_CAP,
+    DECEMBER_VALIDATION_MONTH,
     MONTHLY_TOTAL_CU_CAP,
     SiblingRunsRootError,
     check_monthly_cu_budget,
     compute_monthly_cu_usage,
     resolve_gpu_cu_per_hour,
+    resolve_monthly_total_cu_cap,
     to_taipei_year_month,
     validate_and_scan_sibling_runs_roots,
 )
@@ -123,11 +130,21 @@ class MonthlyCuPlan:
     ok: bool
     errors: tuple[str, ...] = ()
     sibling_breakdown: tuple[dict[str, Any], ...] = ()
+    december_cu_cap: float = float(DECEMBER_TOTAL_CU_CAP)
+    january_cu_cap: float = float(MONTHLY_TOTAL_CU_CAP)
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "year_month": self.year_month,
             "monthly_total_cu_cap": self.monthly_total_cu_cap,
+            "active_month_cu_cap": self.monthly_total_cu_cap,
+            "december_cu_cap": self.december_cu_cap,
+            "january_cu_cap": self.january_cu_cap,
+            "monthly_cu_caps": {
+                DECEMBER_VALIDATION_MONTH: self.december_cu_cap,
+                "2027-01": self.january_cu_cap,
+                "default": self.january_cu_cap,
+            },
             "other_runs_used_cu": self.other_runs_used_cu,
             "current_run_prior_cu": self.current_run_prior_cu,
             "jan_used_cu": self.jan_used_cu,
@@ -487,17 +504,21 @@ def compute_monthly_cu_plan(
     current_prior = round(max(0.0, own_total_incl_self - own_other_used), 6)
     jan_used = round(total_used_incl_self, 6)
 
+    month_total_cap = float(resolve_monthly_total_cu_cap(ym))
     if kind == "oof":
+        # December validation month (400 CU cap) does not reserve 200 CU for monthly full-fit;
+        # regular months (1,200 CU cap) reserve OOF_STAGE_RESERVE_FOR_FULL_FIT_CU (200 CU).
+        oof_reserve = 0.0 if ym == DECEMBER_VALIDATION_MONTH else float(OOF_STAGE_RESERVE_FOR_FULL_FIT_CU)
         raw_cap = min(
             OOF_STAGE_MAX_CAP_CU,
-            float(MONTHLY_TOTAL_CU_CAP) - other_used - OOF_STAGE_RESERVE_FOR_FULL_FIT_CU,
+            month_total_cap - other_used - oof_reserve,
         )
         stage_cap_override = round(max(0.0, raw_cap), 6)
         estimated_cu = float(config.estimated_oof_cu)
     else:
         raw_cap = min(
             FULL_FIT_STAGE_MAX_CAP_CU,
-            float(MONTHLY_TOTAL_CU_CAP) - other_used,
+            month_total_cap - other_used,
         )
         stage_cap_override = round(max(0.0, raw_cap), 6)
         estimated_cu = float(config.estimated_full_fit_cu)
@@ -506,7 +527,7 @@ def compute_monthly_cu_plan(
     if stage_cap_override < min_required:
         errors.append(
             f"cu_cap_below_estimated_plus_15pct:cap={stage_cap_override}:min_required={min_required}"
-            f":jan_used={jan_used}:monthly_total_cap={MONTHLY_TOTAL_CU_CAP}"
+            f":jan_used={jan_used}:monthly_total_cap={month_total_cap}"
         )
 
     eff_gpu = str(config.gpu_type or REQUIRED_GPU_TYPE).strip().upper()
@@ -519,9 +540,9 @@ def compute_monthly_cu_plan(
         )
 
     if stage_cap_override > 0.0:
-        if other_used + stage_cap_override > float(MONTHLY_TOTAL_CU_CAP) + 1e-6:
+        if other_used + stage_cap_override > month_total_cap + 1e-6:
             errors.append(
-                f"monthly_cu_budget_rejected:other_used={other_used}:cap={stage_cap_override}:total_cap={MONTHLY_TOTAL_CU_CAP}"
+                f"monthly_cu_budget_rejected:other_used={other_used}:cap={stage_cap_override}:total_cap={month_total_cap}"
             )
         elif not sibling_errors:
             try:
@@ -538,11 +559,11 @@ def compute_monthly_cu_plan(
             except Exception as exc:
                 errors.append(f"monthly_cu_budget_rejected:{type(exc).__name__}:{exc}")
     else:
-        errors.append(f"monthly_cu_budget_exhausted:jan_used={jan_used}:monthly_total_cap={MONTHLY_TOTAL_CU_CAP}")
+        errors.append(f"monthly_cu_budget_exhausted:jan_used={jan_used}:monthly_total_cap={month_total_cap}")
 
     return MonthlyCuPlan(
         year_month=ym,
-        monthly_total_cu_cap=float(MONTHLY_TOTAL_CU_CAP),
+        monthly_total_cu_cap=month_total_cap,
         other_runs_used_cu=round(other_used, 6),
         current_run_prior_cu=current_prior,
         jan_used_cu=jan_used,
@@ -556,6 +577,8 @@ def compute_monthly_cu_plan(
         ok=not errors,
         errors=tuple(errors),
         sibling_breakdown=tuple(sibling_breakdown),
+        december_cu_cap=float(DECEMBER_TOTAL_CU_CAP),
+        january_cu_cap=float(MONTHLY_TOTAL_CU_CAP),
     )
 
 
@@ -595,6 +618,54 @@ def _default_check_verify_packages() -> tuple[bool, list[str]]:
     return not missing, missing
 
 
+def resolve_canonical_model_names(
+    roster_models: Sequence[str],
+    *,
+    repo_root: Path | None = None,
+) -> tuple[str, ...]:
+    """Item 5: Resolve challenger slot aliases (e.g. ``et_mkt9``) to canonical model names before tier lookup."""
+    ensure_controller_on_sys_path(repo_root)
+    from services.alpha_model_roster import R33_CHALLENGER_SLOTS
+
+    resolved: list[str] = []
+    for raw in roster_models:
+        tok = str(raw or "").strip()
+        if not tok:
+            continue
+        canonical = R33_CHALLENGER_SLOTS.get(tok, tok)
+        if canonical not in resolved:
+            resolved.append(canonical)
+    return tuple(resolved)
+
+
+def is_canonical_request_path(
+    request_path: str,
+    *,
+    cohort_id: str,
+    kind: RequestKind,
+    cohorts_prefix: str = "walk_forward/oof_cohorts/",
+) -> tuple[bool, str]:
+    """Item 4.4: Verify request_path matches the canonical default location accepted by C3 `_validate_stage_binding`."""
+    norm_prefix = str(cohorts_prefix or "walk_forward/oof_cohorts/").strip().strip("/") + "/"
+    clean_cohort = str(cohort_id or "").strip()
+    norm_req = str(request_path or "").strip().replace("\\", "/").lstrip("/")
+    if kind == "oof":
+        expected = f"{norm_prefix}{clean_cohort}/oof_request.json"
+        return norm_req == expected, expected
+    ff_prefix = f"{norm_prefix}{clean_cohort}/full_fit/"
+    legacy_paths = (
+        f"{norm_prefix}{clean_cohort}/full_fit_request.json",
+        f"{norm_prefix}{clean_cohort}/full_fit/full_fit_request.json",
+    )
+    if norm_req in legacy_paths:
+        return True, f"{ff_prefix}*.request.json"
+    if norm_req.startswith(ff_prefix):
+        leaf = norm_req[len(ff_prefix) :]
+        if "/" not in leaf and leaf.endswith(".request.json") and len(leaf) > len(".request.json"):
+            return True, f"{ff_prefix}*.request.json"
+    return False, f"{ff_prefix}*.request.json"
+
+
 def evaluate_a1_cross_env_guard(
     config: MonthlyDirectConfig,
     *,
@@ -605,6 +676,7 @@ def evaluate_a1_cross_env_guard(
     ensure_controller_on_sys_path(config.repo_root)
     from services.r33_monthly_lifecycle import evaluate_cross_env_full_fit_guard
 
+    canonical_models = resolve_canonical_model_names(roster_models, repo_root=config.repo_root)
     eff_gpu = str(config.gpu_type or REQUIRED_GPU_TYPE).strip().upper()
     eff_lock = str(config.lock_sha256 or "").strip().lower()
     expected_receipt = {
@@ -612,8 +684,8 @@ def evaluate_a1_cross_env_guard(
         "gpu_type": eff_gpu,
         "lock_sha256": eff_lock,
     }
-    return evaluate_cross_env_full_fit_guard(
-        roster=list(roster_models),
+    res = evaluate_cross_env_full_fit_guard(
+        roster=list(canonical_models),
         execution_receipt=expected_receipt,
         oof_producer="colab",
         full_fit_producer="colab",
@@ -623,6 +695,8 @@ def evaluate_a1_cross_env_guard(
             equivalence_table_path if equivalence_table_path is not None else config.equivalence_table_path
         ),
     )
+    res["resolved_roster_models"] = list(canonical_models)
+    return res
 
 
 def run_preflight(
@@ -677,6 +751,29 @@ def run_preflight(
         request_path_override=request_path_override,
     )
     request = loaded.request
+
+    # 2b. Card #1066 Item 4.4: Fail-closed if request file is not in the canonical default expected path
+    # (C3 `_validate_stage_binding` rejects non-canonical paths with `stage_request_missing` AFTER auth!).
+    req_path_ok, expected_req_desc = is_canonical_request_path(
+        request.request_path,
+        cohort_id=request.cohort_id,
+        kind=kind,
+        cohorts_prefix=config.cohorts_prefix,
+    )
+    if not req_path_ok:
+        err_msg = f"request_path_not_default:actual={request.request_path}:expected={expected_req_desc}"
+        preboot_checks["request_path_canonical"] = {
+            "ok": False,
+            "actual": request.request_path,
+            "expected": expected_req_desc,
+            "error": err_msg,
+        }
+        errors.append(err_msg)
+    else:
+        preboot_checks["request_path_canonical"] = {
+            "ok": True,
+            "request_path": request.request_path,
+        }
 
     # 3. Check frozen target_lock & mode vs prior run state (E1 + SA #2 建議 1).
     rdir = run_dir_for(config.runs_root, request.run_key)
@@ -823,7 +920,56 @@ def run_preflight(
             preboot_checks["lock_receipt_image_id"] = {"ok": False, "error": err_msg}
             errors.append(err_msg)
 
-    # 6. B2 + D2 + 必修 4 check #5: Boot attempts ledger permissions, caps, and active A100 runtimes.
+    # Check #3b (Card #1066 Item 4.2): Verify prep manifest's producer_source_sha equals current commit
+    # (modal_app.py:4189 fails the entire batch on mismatch AFTER booting VM and burning CU).
+    prep_prefix = str(
+        request.payload.get("prep_gcs_prefix")
+        or (request.payload.get("gcs_prefix") if kind == "full_fit" else "")
+        or ""
+    ).strip().strip("/")
+    explicit_prep_man = str(request.payload.get("prep_manifest_path") or "").strip().lstrip("/")
+    if prep_prefix or explicit_prep_man:
+        prep_manifest_path = explicit_prep_man or f"{prep_prefix}/prep/manifest.json"
+        if not gcs_store.exists(prep_manifest_path):
+            err_msg = f"prep_manifest_missing:{prep_manifest_path}"
+            preboot_checks["prep_producer_source_sha"] = {"ok": False, "error": err_msg}
+            errors.append(err_msg)
+        else:
+            prep_doc = gcs_store.read_json(prep_manifest_path)
+            if not isinstance(prep_doc, Mapping):
+                err_msg = f"prep_manifest_invalid:{prep_manifest_path}"
+                preboot_checks["prep_producer_source_sha"] = {"ok": False, "error": err_msg}
+                errors.append(err_msg)
+            else:
+                prep_producer_sha = str(prep_doc.get("producer_source_sha") or "").strip().lower()
+                if not prep_producer_sha:
+                    err_msg = f"prep_producer_source_sha_missing:{prep_manifest_path}"
+                    preboot_checks["prep_producer_source_sha"] = {
+                        "ok": False,
+                        "expected": eff_producer_sha,
+                        "actual": "",
+                        "error": err_msg,
+                    }
+                    errors.append(err_msg)
+                elif eff_producer_sha and prep_producer_sha != eff_producer_sha:
+                    err_msg = (
+                        f"prep_producer_source_sha_mismatch:expected={eff_producer_sha}"
+                        f":actual={prep_producer_sha}"
+                    )
+                    preboot_checks["prep_producer_source_sha"] = {
+                        "ok": False,
+                        "expected": eff_producer_sha,
+                        "actual": prep_producer_sha,
+                        "error": err_msg,
+                    }
+                    errors.append(err_msg)
+                else:
+                    preboot_checks["prep_producer_source_sha"] = {
+                        "ok": True,
+                        "producer_source_sha": prep_producer_sha,
+                    }
+
+    # 6. B2 + D2 + 必修 4 check #5 + Card #1066 Item 4.1: Boot attempts ledger permissions, caps, and ANY active Colab runtime.
     boot_ledger_status: dict[str, Any] = {
         "path": str(config.boot_attempts_ledger) if config.boot_attempts_ledger else None,
         "daily_cap": int(DEFAULT_DAILY_BOOT_CAP),
@@ -858,16 +1004,22 @@ def run_preflight(
                 rem_google = max(0, int(DEFAULT_GOOGLE_DAY_BOOT_CAP) - int(snap.attempts_google_day))
                 rem_4h = max(0, int(DEFAULT_ROLLING_4H_BOOT_CAP) - int(snap.attempts_last_4h))
                 req_vm_class = classify_accelerator_class(config.gpu_type)
-                conflicting_runtimes = [
+                # Card #1066 Item 4.1: Check ANY still-running Colab machine (A100, L4, CPU, etc.),
+                # matching runner.py `_acquire_session_via_public_api` which blocks on ANY active runtime!
+                active_runtimes = [
                     {
                         "attempt_id": item.get("attempt_id"),
                         "runtime_id": item.get("runtime_id"),
                         "card_id": item.get("card_id"),
                         "accelerator": item.get("accelerator"),
+                        "accelerator_class": classify_accelerator_class(str(item.get("accelerator") or "")),
                     }
                     for item in snap.active_public_api_runtimes
-                    if classify_accelerator_class(str(item.get("accelerator") or "")) == req_vm_class
                 ]
+                conflicting_runtimes = active_runtimes
+                has_a100_conflict = any(
+                    r.get("accelerator_class") == req_vm_class for r in active_runtimes
+                )
                 boot_ledger_status.update(
                     {
                         "attempts_today": int(snap.attempts_today),
@@ -877,16 +1029,24 @@ def run_preflight(
                         "attempts_last_4h": int(snap.attempts_last_4h),
                         "remaining_4h_boots": rem_4h,
                         "unresolved_block": bool(snap.unresolved_block),
+                        "active_runtimes": active_runtimes,
                         "active_conflicting_runtimes": conflicting_runtimes,
                     }
                 )
-                if conflicting_runtimes:
+                if active_runtimes:
+                    err_prefix = (
+                        "boot_ledger_active_a100_runtime_conflict"
+                        if has_a100_conflict
+                        else "boot_ledger_active_runtime_conflict"
+                    )
                     err_msg = (
-                        f"boot_ledger_active_a100_runtime_conflict:count={len(conflicting_runtimes)}"
-                        f":cards={[r.get('card_id') or r.get('attempt_id') for r in conflicting_runtimes]}"
+                        f"{err_prefix}:count={len(active_runtimes)}"
+                        f":accelerators={[r.get('accelerator') or 'unknown' for r in active_runtimes]}"
+                        f":cards={[r.get('card_id') or r.get('attempt_id') for r in active_runtimes]}"
                     )
                     preboot_checks["boot_ledger_active_runtimes"] = {
                         "ok": False,
+                        "active_runtimes": active_runtimes,
                         "active_conflicting_runtimes": conflicting_runtimes,
                         "error": err_msg,
                     }
@@ -894,6 +1054,7 @@ def run_preflight(
                 else:
                     preboot_checks["boot_ledger_active_runtimes"] = {
                         "ok": True,
+                        "active_runtimes": [],
                         "active_conflicting_runtimes": [],
                     }
                 if snap.unresolved_block:
@@ -944,6 +1105,10 @@ def run_preflight(
     for err in adapter_errs:
         if err not in errors:
             errors.append(err)
+    if "stage_items_gcs_missing" in adapter_errs:
+        planned, _ = plan_stage_objects_for_request(request, gcs_store)
+        missing = [obj.gcs_path for obj in planned if not gcs_store.exists(obj.gcs_path)]
+        errors.append(f"stage_items_missing_files:count={len(missing)}:first={missing[:10]}")
 
     # 9. Monthly mutex check (runner lock + sibling active lock).
     try:
@@ -1007,6 +1172,13 @@ def run_preflight(
                 roster_models=loaded.models,
                 equivalence_table_path=equiv_table_path,
             )
+            from services.alpha_model_roster import R33_CANDIDATE_MODELS
+
+            unknown = sorted(
+                set(resolve_canonical_model_names(loaded.models, repo_root=config.repo_root)) - set(R33_CANDIDATE_MODELS)
+            )
+            if unknown:
+                errors.append(f"unknown_roster_models:{','.join(unknown)}")
             cross_env_guard["equivalence_source"] = equiv_source
             cross_env_guard["equivalence_table_sha256"] = equiv_sha256
             cross_env_guard["operator_notice"] = FULL_FIT_GPU_TYPE_OPERATOR_NOTICE

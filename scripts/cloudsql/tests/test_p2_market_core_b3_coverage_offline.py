@@ -217,7 +217,7 @@ class TestP2MarketCoreBatch3CoverageAndGuardsOffline(unittest.TestCase):
         self.assertEqual(sorted(dcr_keys & p0_keys), [])
         self.assertEqual(len(verified_keys), 155)
         self.assertEqual(len(p0_keys), 4)
-        self.assertEqual(len(dcr_keys), 3)
+        self.assertEqual(len(dcr_keys), 2)
         self.assertEqual(len(BATCH3_FILES), 23)
         self.assertEqual(len(EXCLUDED_NEW_GRANT_FILES), 2)
 
@@ -255,7 +255,7 @@ class TestP2MarketCoreBatch3CoverageAndGuardsOffline(unittest.TestCase):
     def test_spec_concurrency_rule_5_zero_blank_locks_on_batch3_writes(self) -> None:
         write_rows = [r for r in self.inventory_batch3_rows if r["direction"] == "write"]
         # marketScreener.ts mergePatch starts with a SQL comment; it is a read, no longer counted as a write.
-        self.assertEqual(len(write_rows), 30)
+        self.assertEqual(len(write_rows), 29)
         for r in write_rows:
             self.assertTrue(
                 bool(r.get("lock")),

@@ -101,18 +101,6 @@ DESIGN_CHANGE_REQUIRED_STATEMENTS: dict[str, dict[str, str]] = {
             "for `rewrite_move_seq`; PG16 has no `sqlite_sequence` and uses in-place CAS + VACUUM."
         ),
     },
-    "market:write:cd033869041870eb": {
-        "file": "worker/src/lib/localMaintenance.ts",
-        "function": "failed",
-        "status": "design_change_required",
-        "owner_card": "Card #955 Phase 2 wiring",
-        "reason": (
-            "Dead legacy schema-mismatched write in `runWeeklyICAudit`: writes columns "
-            "`(feature, ic_mean, ic_std, icir, ic_trend, effective, updated_at)` to `factor_scores`, "
-            "whereas `worker/domain-schemas/market.sql` defines `factor_scores(id, stock_id, date, "
-            "momentum1m, ...)` — fails in D1 SQLite (swallowed by `.catch(() => {})`) and cannot execute on PG16."
-        ),
-    },
 }
 
 

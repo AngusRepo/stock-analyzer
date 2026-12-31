@@ -1752,12 +1752,6 @@
       "rationale": "Single-row idempotent upsert keyed on UNIQUE(stock_id, date) via ON CONFLICT (stock_id, date) DO UPDATE."
     },
     {
-      "file": "worker/src/lib/localMaintenance.ts",
-      "sql_contains": "INSERT OR REPLACE INTO factor_scores (feature, ic_mean, ic_std, icir, ic_trend, effective, updated_at)",
-      "lock": "single_row",
-      "rationale": "Dead legacy schema-mismatched write (DESIGN_CHANGE_REQUIRED; market.factor_scores schema has (stock_id, date, momentum1m, ...) not (feature, ic_mean, ...), swallowed by .catch(() => {}) in D1 and never executed on PG16)."
-    },
-    {
       "file": "worker/src/lib/marketScreener.ts",
       "sql_contains": "-- Daily sector evidence must belong to this decision session",
       "lock": "single_row",

@@ -42,16 +42,13 @@ export async function readScreenerCoreBeforeWrite(db: D1Database, runDate: strin
     knowledge_scope: 'observed_before_seed_write_not_historical_asof' as const }
 }
 
-// PG-native SQL constants (Card #955 P2 Phase 1 — not wired into live execution)
+// PG-native SQL constants (Card #955 P2 Phase 1 + Card #1047 system-table synthesis)
 //
-// NOTE (Card #955 CR r1 F2 — `design_change_required`, deferred to Card #955 Batch 2):
-// The two `system_meta` reads above (`sqlite_master` table DDL and `sqlite_sequence`
-// autoincrement seq for `daily_recommendations`) are consumed by
-// `ml-controller/services/screener_core_replay.py` to rebuild an in-memory SQLite table
-// and replay writes. PG catalog output lacks SQLite PK/UNIQUE/DEFAULT syntax and PG
-// sequences advance on ON CONFLICT updates, so those 2 statements are NOT migrated to PG
-// SQL here; Card #955 Batch 2 will redesign `screener_core_replay.py` to load fixed
-// SQLite DDL from `worker/domain-schemas/core.sql` and compare replay state without `id`.
+// NOTE (Card #1047 — supersedes Card #955 CR r1 F2 `design_change_required`):
+// Both `system_meta` reads above (`sqlite_master` DDL and `sqlite_sequence` autoincrement
+// seq for `daily_recommendations`) are migrated to PG-native catalog/sequence queries below
+// (`SCREENER_CORE_BEFORE_SCHEMA_PG_SQL`, `SCREENER_CORE_BEFORE_SEQUENCE_PG_SQL`), registered in
+// `scripts/cloudsql/p_card1047_sql_catalog.py` and verified end-to-end against `screener_core_replay.py`.
 
 export function buildScreenerCoreBeforeStocksPgSql(symbolCount: number): string {
   const count = Math.max(0, Math.floor(Number(symbolCount) || 0))

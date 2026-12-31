@@ -58,30 +58,29 @@ EXCLUDED_NEW_GRANT_FILES: tuple[str, ...] = (
     "worker/src/lib/marketRiskRuntime.ts",
 )
 
-# CR r1 F2: SQLite system-table queries that require replay redesign rather than 1:1 PG SQL
-# translation. Explicitly excluded from parity-verified counts and live SHA lockfile.
+# CR r1 F2: SQLite system-table queries excluded from Batch 1 parity catalog and migrated in Card #1047
+# (`scripts/cloudsql/p_card1047_sql_catalog.py` via PG catalog DDL synthesis & sequence introspection).
 DESIGN_CHANGE_REQUIRED_STATEMENTS: dict[str, dict[str, str]] = {
     "system_meta:read:afeeaf876fb8b6f8": {
         "file": "worker/src/lib/screenerSeedPersistence.ts",
         "function": "readScreenerCoreBeforeWrite",
-        "status": "design_change_required",
-        "owner_card": "Card #955 Batch 2",
+        "status": "migrated_in_card_1047",
+        "owner_card": "Card #1047 (p_card1047_sql_catalog.py)",
         "reason": (
             "Reads SQLite `sqlite_master` DDL for `ml-controller/services/screener_core_replay.py` "
-            "in-memory SQLite table reconstruction; PG catalog DDL lacks SQLite PK/UNIQUE/DEFAULT "
-            "clauses. Redesign in Card #955 Batch 2 to load fixed SQLite DDL from "
-            "`worker/domain-schemas/core.sql`."
+            "in-memory SQLite table reconstruction. Migrated in Card #1047 via "
+            "`SCREENER_CORE_BEFORE_SCHEMA_PG_SQL` (synthesizes PK/UNIQUE/NOT NULL/DEFAULT from PG catalogs)."
         ),
     },
     "system_meta:read:c09f27bbd268167c": {
         "file": "worker/src/lib/screenerSeedPersistence.ts",
         "function": "readScreenerCoreBeforeWrite",
-        "status": "design_change_required",
-        "owner_card": "Card #955 Batch 2",
+        "status": "migrated_in_card_1047",
+        "owner_card": "Card #1047 (p_card1047_sql_catalog.py)",
         "reason": (
-            "Reads SQLite `sqlite_sequence` autoincrement counter for `screener_core_replay.py`; "
-            "PG identity sequences advance on ON CONFLICT updates unlike SQLite. Redesign in "
-            "Card #955 Batch 2 so replay verification compares business columns without surrogate `id`."
+            "Reads SQLite `sqlite_sequence` autoincrement counter for `screener_core_replay.py`. "
+            "Migrated in Card #1047 via `SCREENER_CORE_BEFORE_SEQUENCE_PG_SQL` (reads PG sequence "
+            "`pg_sequences.last_value` / `MAX(id)` parity verified on live PG16)."
         ),
     },
 }

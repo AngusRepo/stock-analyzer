@@ -152,6 +152,111 @@ class TestCard1047LivePg16(unittest.TestCase):
         self.assertEqual(replayed[0]["score"], 92.0)
         self.assertEqual(replayed[0]["reason"], "updated-seed")
 
+    def test_02b_same_day_rerun_existing_and_new_symbol_replay_id_parity(self) -> None:
+        """CR r1 SA #3: Same-day rerun with 1 existing symbol + 1 new symbol matches live PG16 IDs,
+        and mutating sequence to 0 or MAX(id) (after a deleted row creates a sequence gap) fails RED.
+        """
+        from services.screener_core_replay import replay_core_upsert
+
+        p_schema = self.by_id["card1047.screener_seed_persistence.daily_recs_schema"]
+        p_seq = self.by_id["card1047.screener_seed_persistence.daily_recs_sequence"]
+
+        # Seed stocks 102 (2317) and a deleted temporary row on PG16 so sequence > MAX(id)!
+        with self.pg_conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO core.stocks (id, symbol, name, market, sector) VALUES (%s, %s, %s, %s, %s) ON CONFLICT DO NOTHING",
+                (102, "2317", "Hon Hai", "TWSE", "EMS"),
+            )
+            cur.execute(
+                "INSERT INTO core.daily_recommendations (date, stock_id, symbol, name, sector, rank, score, reason) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s) RETURNING id",
+                ("2026-12-29", 102, "2317", "Hon Hai", "EMS", 2, 70.0, "temp-gap"),
+            )
+            deleted_gap_id = int(cur.fetchone()[0])
+            cur.execute("DELETE FROM core.daily_recommendations WHERE id = %s", (deleted_gap_id,))
+            cur.execute("SELECT id FROM core.daily_recommendations WHERE date = '2026-12-30' AND stock_id = 101")
+            existing_2330_id = int(cur.fetchone()[0])
+        self.pg_conn.commit()
+
+        table_sql = str(_pg_query(self.pg_conn, p_schema.pg_sql)[0]["sql"])
+        seq_val = int(_pg_query(self.pg_conn, p_seq.pg_sql)[0]["seq"])
+        self.assertGreaterEqual(seq_val, deleted_gap_id)
+        self.assertGreater(seq_val, existing_2330_id, "Sequence must exceed MAX(id) after deleted row")
+
+        # Execute the real same-day rerun on live PG16 (1 existing 2330 updated + 1 new 2317 inserted)
+        with self.pg_conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO core.daily_recommendations "
+                "(date, stock_id, symbol, name, sector, industry, rank, score, signal, confidence, reason, watch_points, "
+                "has_buy_signal, current_price, foreign_net_5d, trust_net_5d, rsi14, macd_hist, sector_rank, chip_score) "
+                "VALUES (%s, (SELECT id FROM core.stocks WHERE symbol=%s), %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 0.0) "
+                "ON CONFLICT (date, stock_id) DO UPDATE SET score=EXCLUDED.score, reason=EXCLUDED.reason RETURNING id",
+                ("2026-12-30", "2330", "2330", "TSMC", "Semiconductor", "Foundry", 1, 95.0, "BUY", 0.92, "rerun-existing", None, 1, 960.0, 120.0, 60.0, 62.0, 1.4, "A"),
+            )
+            pg_id_2330 = int(cur.fetchone()[0])
+            cur.execute(
+                "INSERT INTO core.daily_recommendations "
+                "(date, stock_id, symbol, name, sector, industry, rank, score, signal, confidence, reason, watch_points, "
+                "has_buy_signal, current_price, foreign_net_5d, trust_net_5d, rsi14, macd_hist, sector_rank, chip_score) "
+                "VALUES (%s, (SELECT id FROM core.stocks WHERE symbol=%s), %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 0.0) "
+                "ON CONFLICT (date, stock_id) DO UPDATE SET score=EXCLUDED.score, reason=EXCLUDED.reason RETURNING id",
+                ("2026-12-30", "2317", "2317", "Hon Hai", "EMS", "Assembly", 2, 84.0, "BUY", 0.81, "rerun-new", None, 1, 210.0, 80.0, 30.0, 55.0, 0.7, "B"),
+            )
+            pg_id_2317 = int(cur.fetchone()[0])
+        self.pg_conn.rollback()  # keep DB clean after reading real PG next IDs
+
+        def _make_before(seq_override: int) -> dict[str, Any]:
+            return {
+                "schema_version": "screener-core-before-write-v1",
+                "signal_date": "2026-12-30",
+                "symbols": ["2317", "2330"],
+                "table_sql": table_sql,
+                "sequence": seq_override,
+                "stock_rows": [
+                    {"id": 101, "symbol": "2330", "name": "TSMC", "sector": "Semiconductor", "market": "TWSE"},
+                    {"id": 102, "symbol": "2317", "name": "Hon Hai", "sector": "EMS", "market": "TWSE"},
+                ],
+                "daily_rows": [
+                    {
+                        "id": existing_2330_id,
+                        "date": "2026-12-30",
+                        "stock_id": 101,
+                        "symbol": "2330",
+                        "name": "TSMC",
+                        "sector": "Semiconductor",
+                        "rank": 1,
+                        "score": 88.5,
+                        "reason": "prior",
+                    }
+                ],
+                "knowledge_scope": "observed_before_seed_write_not_historical_asof",
+            }
+
+        upsert_sql = (
+            "INSERT INTO daily_recommendations ("
+            "date, stock_id, symbol, name, sector, industry, rank, score, signal, confidence, reason, watch_points, "
+            "has_buy_signal, current_price, foreign_net_5d, trust_net_5d, rsi14, macd_hist, sector_rank, chip_score"
+            ") VALUES (?1, (SELECT id FROM stocks WHERE symbol=?2), ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, 0.0) "
+            "ON CONFLICT(date, stock_id) DO UPDATE SET score=excluded.score, reason=excluded.reason"
+        )
+        bindings = [
+            ["2026-12-30", "2330", "2330", "TSMC", "Semiconductor", "Foundry", 1, 95.0, "BUY", 0.92, "rerun-existing", None, 1, 960.0, 120.0, 60.0, 62.0, 1.4, "A"],
+            ["2026-12-30", "2317", "2317", "Hon Hai", "EMS", "Assembly", 2, 84.0, "BUY", 0.81, "rerun-new", None, 1, 210.0, 80.0, 30.0, 55.0, 0.7, "B"],
+        ]
+
+        replayed = replay_core_upsert(_make_before(seq_val), upsert_sql, bindings, observed_at="2026-12-30T06:00:00Z")
+        by_sym = {r["symbol"]: r for r in replayed}
+        self.assertEqual(by_sym["2330"]["id"], pg_id_2330)
+        self.assertEqual(by_sym["2317"]["id"], pg_id_2317)
+
+        # Mutation RED 1: sequence=0 is rejected fail-closed by replay_core_upsert
+        with self.assertRaisesRegex(ValueError, "atomic_core_prior_identity_invalid"):
+            replay_core_upsert(_make_before(0), upsert_sql, bindings, observed_at="2026-12-30T06:00:00Z")
+
+        # Mutation RED 2: sequence=MAX(id) (ignoring deleted-row sequence advance) diverges on new symbol ID
+        mut_max = {r["symbol"]: r for r in replay_core_upsert(_make_before(existing_2330_id), upsert_sql, bindings, observed_at="2026-12-30T06:00:00Z")}
+        self.assertNotEqual(mut_max["2317"]["id"], pg_id_2317, "seq=MAX(id) mutation must diverge on replay id")
+
     def test_03_retention_archive_legacy_restore_from_pg16(self) -> None:
         from services.retention_archive import (
             create_history_projection_table,

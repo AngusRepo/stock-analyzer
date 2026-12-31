@@ -92,6 +92,161 @@ describe('Card #1047 pendingBuyStore debate_turns PG mode & fail-closed', () => 
     assert.equal(pragmaCalls, 2)
   })
 
+  it('CR r1 SA #2: throws and never caches false when PRAGMA table_info succeeds with 0 rows', async () => {
+    let pragmaCalls = 0
+    const emptyProbeDb = {
+      prepare(sql: string) {
+        return {
+          bind() { return this },
+          async all() {
+            if (sql.includes('PRAGMA table_info(pending_buy_items)')) {
+              pragmaCalls += 1
+              return { results: [], success: true, meta: {} }
+            }
+            return { results: [], success: true, meta: {} }
+          },
+          async first() {
+            return {
+              id: 1,
+              trade_date: '2026-12-30',
+              source_reco_date: '2026-12-29',
+              status: 'pending',
+              debate_status: 'completed',
+              candidate_count: 1,
+              error_message: null,
+              created_at: '2026-12-30 00:00:00',
+              updated_at: '2026-12-30 00:00:00',
+            }
+          },
+          async run() {
+            return { results: [], success: true, meta: { changes: 0 } }
+          },
+        }
+      },
+      async batch() { return [] },
+    } as unknown as D1Database
+
+    const env = { PAPER_DB: emptyProbeDb, DB: emptyProbeDb, KV: createInMemoryKv() } as any
+    await assert.rejects(
+      () => loadPendingBuySnapshot(env, '2026-12-30'),
+      /pending_buy_items_schema_probe_empty/,
+    )
+    await assert.rejects(
+      () => loadPendingBuySnapshot(env, '2026-12-30'),
+      /pending_buy_items_schema_probe_empty/,
+    )
+    assert.equal(pragmaCalls, 2)
+  })
+
+  it('CR r1 Mandatory #1: schema probe failure leaves 0 new pending_buy_runs and retry succeeds with exact candidate count', async () => {
+    let failProbe = true
+    let nextRunId = 1
+    const insertedRuns: Array<{ id: number; trade_date: string; status: string; candidate_count: number }> = []
+    const insertedItems: Array<{ run_id: number; symbol: string }> = []
+
+    const mockD1 = {
+      prepare(sql: string) {
+        let bound: unknown[] = []
+        const stmt = {
+          bind(...vals: unknown[]) {
+            bound = vals
+            return stmt
+          },
+          async all() {
+            if (sql.includes('PRAGMA table_info(pending_buy_items)')) {
+              if (failProbe) throw new Error('transient_d1_pragma_overload')
+              return { results: [{ name: 'symbol' }, { name: 'debate_turns_json' }], success: true, meta: {} }
+            }
+            return { results: [], success: true, meta: {} }
+          },
+          async first() {
+            if (sql.includes('INSERT INTO pending_buy_runs')) {
+              const id = nextRunId++
+              insertedRuns.push({
+                id,
+                trade_date: String(bound[0]),
+                status: String(bound[2]),
+                candidate_count: Number(bound[4]),
+              })
+              return { id }
+            }
+            if (sql.includes('COUNT(*)')) {
+              const count = insertedItems.filter((r) => r.run_id === Number(bound[0])).length
+              return { count }
+            }
+            return null
+          },
+          async run() {
+            if (sql.includes('INSERT INTO pending_buy_items')) {
+              insertedItems.push({ run_id: Number(bound[0]), symbol: String(bound[1]) })
+            }
+            return { results: [], success: true, meta: { changes: 1 } }
+          },
+        }
+        return stmt
+      },
+      async batch() { return [] },
+    } as unknown as D1Database
+
+    const env = { PAPER_DB: mockD1, DB: mockD1, KV: createInMemoryKv() } as any
+    const payload = {
+      tradeDate: '2026-12-30',
+      sourceRecoDate: '2026-12-29',
+      status: 'ready' as const,
+      debateStatus: 'completed' as const,
+      pendingBuys: [
+        {
+          symbol: '2330',
+          name: 'TSMC',
+          signal: 'BUY' as const,
+          confidence: 0.85,
+          ml_entry_price: 950,
+          ml_stop_loss: 900,
+          ml_target1: 1020,
+          ml_target2: 1080,
+          reason: 'r1',
+          watch_points: ['volume'],
+          debate_verdict: 'APPROVE' as const,
+          debate_status: 'completed' as const,
+          execution_status: 'pending' as const,
+          risk_pct: 0.05,
+          kelly_pct: 0.1,
+        },
+        {
+          symbol: '2317',
+          name: 'Hon Hai',
+          signal: 'BUY' as const,
+          confidence: 0.8,
+          ml_entry_price: 200,
+          ml_stop_loss: 185,
+          ml_target1: 220,
+          ml_target2: 240,
+          reason: 'r2',
+          watch_points: ['volume'],
+          debate_verdict: 'APPROVE' as const,
+          debate_status: 'completed' as const,
+          execution_status: 'pending' as const,
+          risk_pct: 0.05,
+          kelly_pct: 0.1,
+        },
+      ],
+    }
+
+    // Attempt 1: schema probe fails BEFORE any UPDATE/INSERT -> 0 runs created
+    await assert.rejects(() => replacePendingBuyState(env, payload), /transient_d1_pragma_overload/)
+    assert.equal(insertedRuns.length, 0, 'failed schema probe must leave 0 new pending_buy_runs rows')
+    assert.equal(insertedItems.length, 0)
+
+    // Attempt 2: schema probe recovers -> writes 1 run and all 2 pending_buy_items
+    failProbe = false
+    const runId = await replacePendingBuyState(env, payload)
+    assert.equal(runId, 1)
+    assert.equal(insertedRuns.length, 1)
+    assert.equal(insertedRuns[0].candidate_count, 2)
+    assert.equal(insertedItems.length, 2)
+    assert.deepEqual(insertedItems.map((r) => r.symbol), ['2330', '2317'])
+  })
+
   it('persists and reads back debate_turns in live PG16 mode via PgD1Adapter', { skip: !PG_DSN }, async () => {
     const { Client } = await import('pg')
     const seedClient = new Client({ connectionString: PG_DSN })

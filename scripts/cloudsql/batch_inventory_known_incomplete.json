@@ -3,8 +3,8 @@
   "spec_ref": "output/cloudsql-pg-native-cutover-20261225/SPEC.md",
   "policy": "Monotonic shrink-only allowlist for unmerged/unfinished Wave 8B batches (Card #955 Item C). New statement keys are FORBIDDEN; entries may only be removed via --shrink-allowlist as batches merge, reaching 0 by zero_by.",
   "zero_by": "2027-01-08",
-  "baseline_max_incomplete_statements": 405,
-  "baseline_max_incomplete_batches": 12,
+  "baseline_max_incomplete_statements": 402,
+  "baseline_max_incomplete_batches": 11,
   "incomplete_batches": {
     "954-D1only": {
       "status": "not_started_d1only",
@@ -214,14 +214,6 @@
         "system_meta:read:fab75259fe980fa5"
       ]
     },
-    "955-b1": {
-      "status": "pr_open_pending_merge",
-      "pr": "#902",
-      "allowed_statement_keys": [
-        "system_meta:read:afeeaf876fb8b6f8",
-        "system_meta:read:c09f27bbd268167c"
-      ]
-    },
     "955-b2": {
       "status": "pr_open_pending_merge",
       "pr": "#929",
@@ -238,7 +230,6 @@
       "status": "pr_open_pending_merge",
       "pr": "#936",
       "allowed_statement_keys": [
-        "market:write:cd033869041870eb",
         "multi_domain:read:5e7791e7b49c205e",
         "multi_domain:write:ee7ea6e0343c5085"
       ]

@@ -1639,6 +1639,7 @@ def test_cr_r2_sa2_broker_event_persistence_failed_not_overwritten_and_recovers_
          counts `failed_persistence_events_dropped`, and NEVER auto-recovers even after DB returns.
       6. CR r3 #3b: If `_callback_overflow > 0`, gateway NEVER auto-recovers via reconcile loop.
     """
+    import queue
     import threading
     import time
     from fastapi.testclient import TestClient
@@ -1835,28 +1836,314 @@ def test_cr_r2_sa2_broker_event_persistence_failed_not_overwritten_and_recovers_
         assert h_ovf["failed_persistence_events_dropped"] == 9
         assert h_ovf["healthy"] is False
 
-        # Even after DB recovers and many reconcile cycles run, dropped > 0 MUST keep healthy=False!
+        # Even after DB recovers and many reconcile cycles run, dropped > 0 MUST keep healthy=False,
+        # AND (CR r4 SA-adopted Suggestion) the 3 buffered events MUST still be persisted so restart never loses them!
         st4["db_down"] = False
+        assert _wait_until(lambda: gw4.health()["failed_persistence_events_pending"] == 0, timeout=3.0)
         prev_calls = st4["freezer_calls"]
         assert _wait_until(lambda: st4["freezer_calls"] >= prev_calls + 5)
         assert gw4.health()["healthy"] is False
         assert gw4.health()["failed_persistence_events_dropped"] == 9
+        persisted_ovf_ids = [e[1].get("broker_order_id") for e in st4["recorded_events"] if e[0] == "DEAL_CALLBACK"]
+        assert persisted_ovf_ids == ["ORD-OVF-0", "ORD-OVF-1", "ORD-OVF-2"], f"remaining buffered events must persist: {persisted_ovf_ids}"
     finally:
         gw4.close()
 
-    # ── Scenario 6 (CR r3 #3b): _callback_overflow > 0 -> NEVER auto-recovers! ──
+    # ── Scenario 6 (CR r3 #3b + CR r4 Suggestion): _callback_overflow > 0 -> NEVER auto-recovers,
+    #    even if callback overflow overwrote unhealthy_reason, buffered failed events STILL persist! ──
     gw5, st5 = _build_harness()
     try:
         gw5._enqueue("DEAL_CALLBACK", {"broker_order_id": "ORD-CB-OVF", "filled_shares": 1000}, "shioaji_deal_callback")
         gw5._events.join()
         gw5._callback_overflow = 1
+        gw5._set_unhealthy_reason("broker_callback_queue_overflow")
         st5["db_down"] = False
+        assert _wait_until(lambda: gw5.health()["failed_persistence_events_pending"] == 0, timeout=3.0)
         prev_calls = st5["freezer_calls"]
         assert _wait_until(lambda: st5["freezer_calls"] >= prev_calls + 5)
         assert gw5.health()["healthy"] is False
         assert gw5.health()["callback_queue_overflow"] == 1
+        assert any(e[1].get("broker_order_id") == "ORD-CB-OVF" for e in st5["recorded_events"])
     finally:
         gw5.close()
+
+
+def test_cr_r4_state_lock_three_concurrency_cases_and_mid_reconnect_persistence_failure() -> None:
+    """PR #1038 CR r4 Mandatory #1 (3 concurrency/lock-contention tests) & Mandatory #2 (`_recover_connection` guard):
+      1. During reconnect logout, SDK notifies `_on_connection("disconnected")` from another thread ->
+         reconnects ONCE (not an infinite loop!) and returns to `healthy=True`.
+      2. Single SDK thread emits `_on_connection("connected")` BEFORE returning order response while
+         `submit_leg()` holds `self._lock` -> returns immediately without deadlock/timeout.
+      3. Broker reconcile (`update_status`) blocks for 1.5s while holding `self._lock` -> both
+         `gw.health()` and FastAPI `GET /health` return immediately (<0.2s), zero wait on `self._lock`.
+      4. Mandatory #2: During `_recover_connection()`, fake broker's `connect_realtime()` triggers a
+         new callback whose persistence fails -> gateway stays unhealthy (`broker_event_persistence_failed`,
+         `pending == 1`) after reconnect until DB recovers and replays the event!
+    """
+    import queue
+    import threading
+    import time
+    from fastapi.testclient import TestClient
+    import execution_gateway_app
+    from services.finlab_execution_gateway import PersistentFinlabExecutionGateway
+
+    def _wait_until(pred: Callable[[], bool], timeout: float = 3.0) -> bool:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if pred():
+                return True
+            time.sleep(0.01)
+        return pred()
+
+    def _d1_freezer() -> routing.FlowRoutingContext:
+        return routing.FlowRoutingContext(
+            {"execution": routing.DomainRoutingDecision("execution", "d1", "d1_only", release_ref="cr4-test")},
+            flow_id="test:cr4",
+        )
+
+    base_env = {
+        "LIVE_EXECUTION_GATEWAY_MODE": "persistent_singleton",
+        "LIVE_EXECUTION_SINGLE_INSTANCE_CONFIRMED": "1",
+        "LIVE_EXECUTION_CONTINUOUS_CPU_CONFIRMED": "1",
+        "LIVE_EXECUTION_RECONCILE_SECONDS": "10",
+    }
+
+    # ── Case 1 (CR r4 #1a): logout fires _on_connection("disconnected") from another thread -> 1 reconnect, recovers! ──
+    st1: dict[str, Any] = {"connect_count": 0, "conn_cb": None}
+
+    class _Repo1:
+        def record_broker_event(self, *_a: Any, **_kw: Any) -> None:
+            pass
+
+        def recoverable_legs(self) -> list[dict[str, Any]]:
+            return []
+
+    class _Api1:
+        stock_account = object()
+
+        def logout(self) -> None:
+            cb = st1["conn_cb"]
+            if cb is not None:
+                # SDK emits disconnect notification on another thread while logout() runs inside _recover_connection()
+                t = threading.Thread(target=cb, args=("disconnected", "logout_notify"), daemon=True)
+                t.start()
+                t.join(timeout=1.0)
+                assert not t.is_alive(), "CR r4 #1a: _on_connection blocked on self._lock during logout!"
+
+        def update_status(self, _acct: Any, timeout: int = 2000) -> None:
+            del timeout
+
+        def list_trades(self) -> list[Any]:
+            return []
+
+    class _Account1:
+        def __init__(self) -> None:
+            self.api = _Api1()
+
+        def on_order_update(self, _cb: Any) -> None:
+            pass
+
+        def on_fill(self, _cb: Any) -> None:
+            pass
+
+        def on_connection(self, cb: Any) -> None:
+            st1["conn_cb"] = cb
+
+        def connect_realtime(self) -> None:
+            st1["connect_count"] += 1
+
+        def disconnect_realtime(self) -> None:
+            pass
+
+    gw1 = PersistentFinlabExecutionGateway(
+        _Repo1(), env=base_env, account_factory=_Account1, routing_freezer=_d1_freezer, reconcile_interval_seconds=0.02
+    )
+    try:
+        gw1.ensure_started()
+        assert st1["connect_count"] == 1
+        gw1._on_connection("disconnected", "drop")
+        assert _wait_until(lambda: gw1.health()["healthy"] is True, timeout=2.0), f"stuck unhealthy: {gw1.health()}"
+        # Let several reconcile ticks pass to prove NO reconnect storm occurs!
+        time.sleep(0.15)
+        assert st1["connect_count"] == 2, f"CR r4 #1a: expected exactly 1 reconnect (total=2), got {st1['connect_count']}"
+        assert gw1.health()["healthy"] is True
+    finally:
+        gw1.close()
+
+    # ── Case 2 (CR r4 #1b): single SDK thread runs _on_connection BEFORE delivering place_order result -> no deadlock! ──
+    sdk_queue: queue.Queue[tuple[str, threading.Event]] = queue.Queue()
+    sdk_stop = threading.Event()
+    gw2_holder: list[Any] = []
+
+    def _sdk_worker() -> None:
+        while not sdk_stop.is_set():
+            try:
+                kind, done_ev = sdk_queue.get(timeout=0.05)
+            except queue.Empty:
+                continue
+            if kind == "place":
+                # Same SDK thread delivers a connection event BEFORE releasing the order reply!
+                gw2_holder[0]._on_connection("connected", "sdk_heartbeat")
+                done_ev.set()
+
+    sdk_thread = threading.Thread(target=_sdk_worker, daemon=True)
+    sdk_thread.start()
+    gw2 = PersistentFinlabExecutionGateway(
+        _Repo1(), env=base_env, account_factory=_Account1, routing_freezer=_d1_freezer, reconcile_interval_seconds=10.0
+    )
+    gw2_holder.append(gw2)
+    try:
+        gw2.ensure_started()
+
+        def _place_via_sdk_thread(**_kw: Any) -> str:
+            done_ev = threading.Event()
+            sdk_queue.put(("place", done_ev))
+            if not done_ev.wait(timeout=1.5):
+                raise TimeoutError("CR r4 #1b: deadlock between submit_leg(self._lock) and SDK _on_connection!")
+            return "ORD-SDK-SAME-THREAD"
+
+        gw2._place_direct = _place_via_sdk_thread  # type: ignore[method-assign]
+        t0 = time.monotonic()
+        oid = gw2.submit_leg(
+            symbol="2330", side="sell", quantity=1, price=100.0, odd_lot=False, exchange="TSE", client_tag="ABC123"
+        )
+        elapsed = time.monotonic() - t0
+        assert oid == "ORD-SDK-SAME-THREAD"
+        assert elapsed < 1.0, f"CR r4 #1b: submit_leg stalled ({elapsed:.2f}s)"
+    finally:
+        sdk_stop.set()
+        sdk_thread.join(timeout=1.0)
+        gw2.close()
+
+    # ── Case 3 (CR r4 #1c): 1.5s reconcile holds self._lock -> gw.health() & HTTP GET /health return in <0.2s! ──
+    in_reconcile = threading.Event()
+    release_reconcile = threading.Event()
+
+    class _SlowReconcileApi:
+        stock_account = object()
+
+        def logout(self) -> None:
+            pass
+
+        def update_status(self, _acct: Any, timeout: int = 2000) -> None:
+            del timeout
+            if in_reconcile.is_set() is False and getattr(self, "_arm_slow", False):
+                in_reconcile.set()
+                release_reconcile.wait(timeout=3.0)
+
+        def list_trades(self) -> list[Any]:
+            return []
+
+    slow_api = _SlowReconcileApi()
+
+    class _SlowAccount:
+        def __init__(self) -> None:
+            self.api = slow_api
+
+        def on_order_update(self, _cb: Any) -> None:
+            pass
+
+        def on_fill(self, _cb: Any) -> None:
+            pass
+
+        def on_connection(self, _cb: Any) -> None:
+            pass
+
+        def connect_realtime(self) -> None:
+            pass
+
+        def disconnect_realtime(self) -> None:
+            pass
+
+    gw3 = PersistentFinlabExecutionGateway(
+        _Repo1(), env=base_env, account_factory=_SlowAccount, routing_freezer=_d1_freezer, reconcile_interval_seconds=10.0
+    )
+    orig_app_gw = execution_gateway_app.gateway
+    try:
+        gw3.ensure_started()
+        slow_api._arm_slow = True  # type: ignore[attr-defined]
+        rec_thread = threading.Thread(target=gw3.reconcile_once, daemon=True)
+        rec_thread.start()
+        assert in_reconcile.wait(timeout=2.0), "reconcile_once did not enter slow update_status"
+
+        execution_gateway_app.gateway = gw3
+        client = TestClient(execution_gateway_app.app)
+        t0 = time.monotonic()
+        h = gw3.health()
+        http_resp = client.get("/health")
+        elapsed = time.monotonic() - t0
+        assert h["healthy"] is True
+        assert http_resp.status_code == 200
+        assert http_resp.json()["status"] == "ready"
+        assert http_resp.json()["gateway"]["healthy"] is True
+        assert elapsed < 0.3, f"CR r4 #1c: health() blocked on slow reconcile self._lock (elapsed={elapsed:.3f}s)"
+    finally:
+        release_reconcile.set()
+        execution_gateway_app.gateway = orig_app_gw
+        gw3.close()
+
+    # ── Case 4 (CR r4 #2): persistence failure injected inside connect_realtime() during _recover_connection() ──
+    st4: dict[str, Any] = {"db_down": False, "connect_count": 0, "recorded": []}
+    gw4_holder: list[Any] = []
+
+    class _Repo4:
+        def record_broker_event(self, event_type: str, payload: dict[str, Any], *, source: str) -> None:
+            if st4["db_down"]:
+                raise RuntimeError("pg_down_during_reconnect")
+            st4["recorded"].append((event_type, dict(payload), source))
+
+        def recoverable_legs(self) -> list[dict[str, Any]]:
+            return []
+
+    class _Account4:
+        def __init__(self) -> None:
+            self.api = _Api1()
+            self.api.logout = lambda: None  # type: ignore[method-assign]
+
+        def on_order_update(self, _cb: Any) -> None:
+            pass
+
+        def on_fill(self, _cb: Any) -> None:
+            pass
+
+        def on_connection(self, _cb: Any) -> None:
+            pass
+
+        def connect_realtime(self) -> None:
+            st4["connect_count"] += 1
+            if st4["connect_count"] == 2:
+                # During reconnect, DB fails and a fill event arrives & fails persistence BEFORE connect_realtime returns!
+                st4["db_down"] = True
+                gw4_holder[0]._enqueue("DEAL_CALLBACK", {"broker_order_id": "ORD-MID-RECONN", "filled_shares": 1000}, "shioaji_deal_callback")
+                gw4_holder[0]._events.join()
+
+        def disconnect_realtime(self) -> None:
+            pass
+
+    gw4 = PersistentFinlabExecutionGateway(
+        _Repo4(), env=base_env, account_factory=_Account4, routing_freezer=_d1_freezer, reconcile_interval_seconds=0.02
+    )
+    gw4_holder.append(gw4)
+    try:
+        gw4.ensure_started()
+        assert st4["connect_count"] == 1
+        # Trigger disconnect -> _recover_connection() runs connect_realtime() #2 which injects a failed persistence event!
+        gw4._on_connection("disconnected", "drop_before_mid_reconn_fail")
+        assert _wait_until(lambda: st4["connect_count"] >= 2, timeout=2.0)
+        # Wait briefly for _recover_connection() to finish — MUST STILL be unhealthy with pending == 1!
+        time.sleep(0.08)
+        h_mid = gw4.health()
+        assert h_mid["healthy"] is False, f"CR r4 #2: _recover_connection must NOT clear broker_event_persistence_failed: {h_mid}"
+        assert h_mid["unhealthy_reason"] == "broker_event_persistence_failed", h_mid
+        assert h_mid["failed_persistence_events_pending"] == 1, h_mid
+
+        # Now DB recovers -> _reconcile_loop replays the pending event and returns to healthy!
+        st4["db_down"] = False
+        assert _wait_until(lambda: gw4.health()["healthy"] is True, timeout=3.0), f"failed to recover after DB back: {gw4.health()}"
+        assert gw4.health()["failed_persistence_events_pending"] == 0
+        assert any(e[1].get("broker_order_id") == "ORD-MID-RECONN" for e in st4["recorded"])
+    finally:
+        gw4.close()
 
 
 @pytest.mark.skipif(not LIVE_PG_DSN, reason="CLOUDSQL_TEST_PG_DSN not set")

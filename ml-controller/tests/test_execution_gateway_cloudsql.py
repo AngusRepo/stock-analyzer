@@ -2369,3 +2369,311 @@ def test_cr_r3_two_idle_conns_both_killed_read_retry_forces_fresh_conn_live_pg16
         adapter.set_process_pg_pool(None)
         adapter.register_default_pg_connect_fn(prev_connect)
         pool.close_all()
+
+
+def test_cr_r5_1_disconnect_and_reconnect_during_reconcile_keeps_unhealthy_blocks_buy_and_recovers_next_tick() -> None:
+    """CR r5 Follow-up Test 1:
+    While `reconcile_once()` is in progress, SDK fires disconnect then reconnect (`_on_connection`),
+    leaving `_reconnect_required=True`. `_set_unhealthy_reason(None)` at the end of `reconcile_once()`
+    MUST NOT clear `_unhealthy_reason` (`healthy=False`, BUY blocked), and the next `_reconcile_loop`
+    tick reconnects & recovers `healthy=True`!
+    Removing the 3-line fix in `_set_unhealthy_reason` turns this test RED (`healthy` flips True & BUY passes).
+    """
+    from services.finlab_execution_gateway import PersistentFinlabExecutionGateway
+    from services.pg_native_routing import DomainRoutingDecision, FlowRoutingContext
+
+    routing = FlowRoutingContext(
+        {"execution": DomainRoutingDecision("execution", "d1", "d1_only", release_ref="cr5-t1")},
+        flow_id="test:cr5-reconcile-disconnect",
+    )
+    gw_box: dict[str, PersistentFinlabExecutionGateway] = {}
+    reconcile_calls = {"n": 0}
+    reconnect_factories = {"n": 0}
+
+    class _FakeRepo:
+        def record_broker_event(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+    class _FakeApi:
+        stock_account = object()
+
+        def update_status(self, _acct: Any, timeout: int = 2000) -> None:
+            del timeout
+            reconcile_calls["n"] += 1
+            if reconcile_calls["n"] == 1:
+                # Mid-reconcile disconnect followed immediately by reconnect callback!
+                gw_box["gw"]._on_connection("disconnected", "mid_reconcile_drop")
+                gw_box["gw"]._on_connection("connected", "mid_reconcile_reup")
+
+        def list_trades(self) -> list[Any]:
+            return []
+
+        def logout(self) -> None:
+            return None
+
+    class _FakeAccount:
+        def __init__(self) -> None:
+            reconnect_factories["n"] += 1
+            self.api = _FakeApi()
+
+        def on_order_update(self, _cb: Any) -> None:
+            return None
+
+        def on_fill(self, _cb: Any) -> None:
+            return None
+
+        def on_connection(self, _cb: Any) -> None:
+            return None
+
+        def connect_realtime(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+        def disconnect_realtime(self) -> None:
+            return None
+
+    gw = PersistentFinlabExecutionGateway(
+        _FakeRepo(),
+        env={"LIVE_EXECUTION_RECONCILE_SECONDS": "10"},
+        account_factory=_FakeAccount,
+        routing_freezer=lambda: routing,
+    )
+    gw_box["gw"] = gw
+    gw._account = _FakeAccount()
+    gw._started = True
+    gw._connected = True
+
+    # 1) reconcile_once sees mid-way disconnect+reconnect -> MUST remain unhealthy & block BUY!
+    gw.reconcile_once()
+    h1 = gw.health()
+    assert h1["healthy"] is False, f"Expected unhealthy while _reconnect_required=True, got {h1}"
+    assert gw._reconnect_required is True
+    assert h1["unhealthy_reason"] is not None
+
+    gw._place_direct = lambda **_kw: "ord-should-not-place-1"  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="broker_connection|unhealthy|execution_gateway"):
+        gw.submit_leg(
+            symbol="2330",
+            side="buy",
+            quantity=1000,
+            price=500.0,
+            odd_lot=False,
+            exchange="TWSE",
+            client_tag="CR5T01",
+        )
+
+    # 2) Next `_reconcile_loop` tick recovers connection, clears `_reconnect_required`, and restores `healthy=True`!
+    orig_wait = gw._stop.wait
+    ticks = {"n": 0}
+
+    def _one_tick(_interval: float) -> bool:
+        ticks["n"] += 1
+        return ticks["n"] > 1
+
+    gw._stop.wait = _one_tick  # type: ignore[method-assign]
+    try:
+        gw._reconcile_loop()
+    finally:
+        gw._stop.wait = orig_wait  # type: ignore[method-assign]
+
+    h2 = gw.health()
+    assert reconnect_factories["n"] >= 2, "next reconcile tick MUST reconnect broker session"
+    assert h2["healthy"] is True, f"Expected gateway to recover healthy=True on next tick, got {h2}"
+    assert gw._reconnect_required is False
+    assert h2["unhealthy_reason"] is None
+
+
+def test_cr_r5_2_clearing_transient_routing_while_fill_persistence_fails_keeps_unhealthy_blocks_buy_and_recovers() -> None:
+    """CR r5 Follow-up Test 2:
+    When clearing `TRANSIENT_ROUTING_UNAVAILABLE_REASON` races with a concurrent fill write failure
+    (so `_failed_persistence_events` is non-empty), `_set_unhealthy_reason(None)` MUST NOT clear
+    `_unhealthy_reason` (`healthy=False`, BUY blocked), and the next `_reconcile_loop` tick replays
+    the failed event and recovers `healthy=True`!
+    Removing the 3-line fix in `_set_unhealthy_reason` turns this test RED (`healthy` flips True & BUY passes).
+    """
+    from services.finlab_execution_gateway import (
+        TRANSIENT_ROUTING_UNAVAILABLE_REASON,
+        PersistentFinlabExecutionGateway,
+    )
+    from services.pg_native_routing import DomainRoutingDecision, FlowRoutingContext
+
+    routing = FlowRoutingContext(
+        {"execution": DomainRoutingDecision("execution", "d1", "d1_only", release_ref="cr5-t2")},
+        flow_id="test:cr5-routing-clear-race",
+    )
+    persisted: list[tuple[str, dict[str, Any], str]] = []
+
+    class _FakeRepo:
+        def record_broker_event(self, event_type: str, payload: dict[str, Any], source: str = "") -> None:
+            persisted.append((event_type, dict(payload), source))
+
+    class _FakeApi:
+        stock_account = object()
+
+        def update_status(self, _acct: Any, timeout: int = 2000) -> None:
+            del timeout
+
+        def list_trades(self) -> list[Any]:
+            return []
+
+    class _FakeAccount:
+        api = _FakeApi()
+
+        def disconnect_realtime(self) -> None:
+            return None
+
+    gw_box: dict[str, PersistentFinlabExecutionGateway] = {}
+    injected = {"done": False}
+
+    def _racy_routing_freezer() -> FlowRoutingContext:
+        # Simulate another thread's fill write failing right as routing read succeeds and tries to clear
+        # TRANSIENT_ROUTING_UNAVAILABLE_REASON!
+        if not injected["done"]:
+            injected["done"] = True
+            with gw_box["gw"]._state_lock:
+                gw_box["gw"]._failed_persistence_events.append(
+                    ("DEAL_CALLBACK", {"broker_order_id": "ord-r5-fill-1", "status": "deal", "filled_shares": 1000}, "shioaji_deal_callback")
+                )
+        return routing
+
+    gw = PersistentFinlabExecutionGateway(
+        _FakeRepo(),
+        env={"LIVE_EXECUTION_RECONCILE_SECONDS": "10"},
+        account_factory=_FakeAccount,
+        routing_freezer=_racy_routing_freezer,
+    )
+    gw_box["gw"] = gw
+    gw._account = _FakeAccount()
+    gw._started = True
+    gw._connected = True
+    gw._set_unhealthy_reason(TRANSIENT_ROUTING_UNAVAILABLE_REASON)
+
+    # 1) `_freeze_flow_routing_with_retry()` sees `_unhealthy_reason == TRANSIENT_ROUTING_UNAVAILABLE_REASON`
+    #    and calls `_set_unhealthy_reason(None)`, which MUST be blocked because `_failed_persistence_events` is non-empty!
+    gw._freeze_flow_routing_with_retry()
+    h1 = gw.health()
+    assert h1["healthy"] is False, f"Expected unhealthy while failed persistence events pending, got {h1}"
+    assert h1["failed_persistence_events_pending"] == 1
+    assert h1["unhealthy_reason"] is not None
+
+    gw._place_direct = lambda **_kw: "ord-should-not-place-2"  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="broker_routing|broker_event|unhealthy|execution_gateway"):
+        gw.submit_leg(
+            symbol="2330",
+            side="buy",
+            quantity=1000,
+            price=500.0,
+            odd_lot=False,
+            exchange="TWSE",
+            client_tag="CR5T02",
+        )
+
+    # 2) Next `_reconcile_loop` tick replays the unsaved fill event, drains the buffer, and restores `healthy=True`!
+    orig_wait = gw._stop.wait
+    ticks = {"n": 0}
+
+    def _one_tick(_interval: float) -> bool:
+        ticks["n"] += 1
+        return ticks["n"] > 1
+
+    gw._stop.wait = _one_tick  # type: ignore[method-assign]
+    try:
+        gw._reconcile_loop()
+    finally:
+        gw._stop.wait = orig_wait  # type: ignore[method-assign]
+
+    h2 = gw.health()
+    assert any(p[1].get("broker_order_id") == "ord-r5-fill-1" for p in persisted), "unsaved fill MUST be replayed"
+    assert h2["failed_persistence_events_pending"] == 0
+    assert h2["healthy"] is True, f"Expected healthy=True after replay on next tick, got {h2}"
+    assert h2["unhealthy_reason"] is None
+
+
+@pytest.mark.skipif(not LIVE_PG_DSN, reason="CLOUDSQL_TEST_PG_DSN not set")
+def test_cr_r5_3_unknown_submit_with_db_write_failure_never_resends_same_idempotency_key_live_pg16() -> None:
+    """CR r5 Follow-up Test 3 (SA ruling):
+    When broker submit result is unknown AND the follow-up DB write (`mark_unknown`) ALSO fails,
+    `run_finlab_live_submit` returns `status='unknown'` (leaving the DB row in `SUBMITTING`),
+    and a subsequent retry with the SAME `idempotency_key` MUST NOT send a duplicate order to the broker!
+    """
+    import psycopg  # type: ignore[import-not-found]
+    from services.broker_execution_repository import D1BrokerExecutionRepository
+    from services.pg_native_routing import DomainRoutingDecision, FlowRoutingContext, flow_routing_scope
+
+    with psycopg.connect(LIVE_PG_DSN, autocommit=True) as admin:
+        _bootstrap_formal_execution_ddl_and_w4_gateway_grants(admin)
+        admin.execute("TRUNCATE execution.broker_execution_events, execution.broker_execution_legs, execution.broker_execution_intents CASCADE")
+
+    prev_connect = adapter._DEFAULT_CONNECT_FN
+    try:
+        adapter.set_process_pg_pool(None)
+        adapter.register_default_pg_connect_fn(lambda: psycopg.connect(LIVE_PG_DSN, autocommit=False))
+        repo = D1BrokerExecutionRepository()
+        now = datetime(2026, 12, 31, 1, 45, 0, tzinfo=timezone.utc)
+        pkt, sig, env = _build_signed_packet(idempotency_key="card1057-cr5-unknown-no-resend-1", shares=1000, now=now)
+
+        gw = _FakeShioajiGateway(repo, env)
+        orig_place = gw._place_direct
+
+        def _place_then_timeout(**kwargs: Any) -> str:
+            orig_place(**kwargs)
+            raise TimeoutError("broker_reply_timed_out_after_send")
+
+        gw._place_direct = _place_then_timeout  # type: ignore[method-assign]
+
+        # Simulate DB write failure on `mark_submit_unknown` right after broker timeout!
+        orig_mark_unknown = repo.mark_submit_unknown
+
+        def _failing_mark_unknown(*_a: Any, **_kw: Any) -> Any:
+            raise RuntimeError("pg_write_down_during_mark_unknown")
+
+        repo.mark_submit_unknown = _failing_mark_unknown  # type: ignore[method-assign]
+
+        routing = FlowRoutingContext(
+            {"execution": DomainRoutingDecision("execution", "pg", "pg_native", release_ref="cr5-t3")},
+            flow_id="test:cr5-unknown-no-resend",
+        )
+        with flow_routing_scope(routing):
+            res1 = run_finlab_live_submit(
+                packet=pkt,
+                signature=sig,
+                allow_live_submit=True,
+                env=env,
+                repository=repo,
+                gateway=gw,
+                risk_loader=_risk_config,
+                snapshot_revalidator=lambda _p: {"errors": [], "observations": {}},
+                now=now,
+            )
+        assert res1["status"] == "unknown", res1
+        assert len(gw.placed_orders) == 1
+
+        # Verify DB row stayed in SUBMITTING so reconciliation will inspect it.
+        with psycopg.connect(LIVE_PG_DSN, autocommit=True) as check_conn:
+            row = check_conn.execute(
+                "SELECT status FROM execution.broker_execution_intents WHERE idempotency_key = %s",
+                ("card1057-cr5-unknown-no-resend-1",),
+            ).fetchone()
+            assert row is not None and row[0] == "SUBMITTING", row
+
+        # Restore DB & retry with the EXACT same idempotency_key -> MUST NOT place a 2nd broker order!
+        repo.mark_submit_unknown = orig_mark_unknown  # type: ignore[method-assign]
+        gw._place_direct = orig_place  # type: ignore[method-assign]
+        with flow_routing_scope(routing):
+            res2 = run_finlab_live_submit(
+                packet=pkt,
+                signature=sig,
+                allow_live_submit=True,
+                env=env,
+                repository=repo,
+                gateway=gw,
+                risk_loader=_risk_config,
+                snapshot_revalidator=lambda _p: {"errors": [], "observations": {}},
+                now=now,
+            )
+        assert len(gw.placed_orders) == 1, f"Duplicate broker order placed on retry! res2={res2}"
+        assert res2["status"] != "submitted" or res2.get("idempotent_replay") is True, res2
+    finally:
+        adapter.set_process_pg_pool(None)
+        adapter.register_default_pg_connect_fn(prev_connect)
+        with psycopg.connect(LIVE_PG_DSN, autocommit=True) as admin:
+            admin.execute("TRUNCATE execution.broker_execution_events, execution.broker_execution_legs, execution.broker_execution_intents CASCADE")

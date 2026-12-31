@@ -109,6 +109,9 @@ class PersistentFinlabExecutionGateway:
                 # CR r3 #3: NEVER auto-recover if any callback or failed-persistence event was dropped!
                 if self._callback_overflow > 0 or self._failed_persistence_dropped > 0:
                     return
+                # CR r5: a stale check-then-clear must not hide an unsaved event or a pending reconnect.
+                if self._failed_persistence_events or self._reconnect_required:
+                    return
                 self._unhealthy_reason = None
                 self._unhealthy_since = None
                 return

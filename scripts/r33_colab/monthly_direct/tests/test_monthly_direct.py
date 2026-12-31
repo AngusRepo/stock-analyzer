@@ -493,6 +493,8 @@ def _seed_oof_gcs_request(
     )
     prep_prefix = oof_req["prep_gcs_prefix"]
     bucket.put_json(f"{prep_prefix}/prep/manifest.json", fixture["prep_manifest"])
+    bucket.put_json(f"{prep_prefix}/prep/feature_names.json", ["f1", "f2"])
+    bucket.put_json(f"{prep_prefix}/prep/symbol_market.json", {"2330": "LISTED", "2317": "LISTED"})
     seq_prefix = oof_req["sequence_gcs_prefix"]
     bucket.put_json(f"{seq_prefix}/prep/sequence_manifest.json", fixture["manifest"]["sequence_manifest"])
     bucket.put_bytes(f"{prep_prefix}/prep/batch_0.parquet", b"PAR1-fake-prep-0")
@@ -534,6 +536,8 @@ def _seed_full_fit_gcs_request(
             **cap_meta,
         },
     )
+    bucket.put_json(f"{ff_prep_prefix}/prep/feature_names.json", ["f1", "f2"])
+    bucket.put_json(f"{ff_prep_prefix}/prep/symbol_market.json", {"2330": "LISTED", "2317": "LISTED"})
     bucket.put_bytes(f"{ff_prep_prefix}/prep/batch_0.parquet", b"PAR1-fake-ff-prep-0")
 
     req_path = f"walk_forward/oof_cohorts/{cohort_id}/full_fit/{cutoff}.{run_id}.request.json"

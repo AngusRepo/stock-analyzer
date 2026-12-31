@@ -122,28 +122,6 @@ DESERIALIZATION_ALLOWLIST: list[dict[str, Any]] = [
         "producer": "modal",
     },
     {
-        "path": "ml-controller/services/oof_expected_rows.py",
-        "function": "derive_prep_expected_row_counts",
-        "call": "np.load(allow_pickle=True)",
-        "reason": "Reads Modal CPU immutable prep/batch_*.npz dates arrays for expected row counts (Card #1066)",
-        "producer": "modal",
-    },
-    {
-        "path": "ml-controller/services/oof_expected_rows.py",
-        "function": "derive_prep_expected_keys_by_fold",
-        "call": "np.load(allow_pickle=True)",
-        "reason": "Reads Modal CPU immutable prep/batch_*.npz (dates, symbols) arrays for expected fold keys (Card #1066)",
-        "producer": "modal",
-    },
-    {
-        "path": "ml-controller/services/oof_expected_rows.py",
-        "function": "derive_sequence_expected_keys",
-        "call": "np.load(allow_pickle=True)",
-        "count": 2,
-        "reason": "Reads Modal CPU sequence_records and source prep batch_*.npz to derive exact sequence keys (Card #1066)",
-        "producer": "modal",
-    },
-    {
         "path": "ml-controller/services/state_space_series.py",
         "function": "VerifiedSequenceInputs.read",
         "call": "pickle.loads",

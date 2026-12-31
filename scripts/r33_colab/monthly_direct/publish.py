@@ -434,7 +434,7 @@ def check_full_fit_completeness(
         if not isinstance(entry, Mapping):
             missing_models.append(model_name)
             continue
-        art_rel = str(entry.get("artifact_path") or "").strip()
+        art_rel = str(entry.get("artifact_path") or entry.get("gcs_path") or "").strip()
         meta_rel = str(entry.get("metadata_path") or "").strip()
         if (
             not art_rel

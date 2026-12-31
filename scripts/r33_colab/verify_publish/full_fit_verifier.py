@@ -27,6 +27,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
+from .artifact_gate import validate_artifact_extension
 from .common import (
     ExecutionMetadata,
     LocalOutboxBucket,
@@ -35,17 +36,19 @@ from .common import (
     canonical_full_fit_execution_receipt_path,
     canonical_full_fit_prefix,
     canonical_full_fit_terminal_path,
+    derive_runner_intermediate_prefixes,
     ensure_controller_on_sys_path,
+    is_forbidden_outbox_path,
     is_hex64,
     model_artifact_slug,
     normalize_allowed_prefix,
     normalize_commit_sha,
     normalize_rel_path,
     normalize_sha256,
+    partition_verified_outbox_paths,
     sha256_bytes,
     validate_cohort_id,
     validate_iso_date,
-    validate_outbox_upload_scope,
     validate_run_id,
     validate_safe_segment,
     verify_authorized_request,
@@ -75,6 +78,7 @@ class VerifiedFullFitOutbox:
     allowed_gcs_prefixes: tuple[str, ...]
     referenced_rel_paths: frozenset[str]
     execution_receipt: dict[str, Any]
+    local_only_intermediate_files: tuple[dict[str, Any], ...] = ()
     receipt_output_path: Path | None = None
 
 
@@ -205,6 +209,26 @@ def _collect_terminal_registrations(terminal_payload: Mapping[str, Any]) -> dict
     return combined
 
 
+def _extract_full_fit_prep_and_sequence_prefixes(
+    full_fit_request: Mapping[str, Any],
+) -> tuple[str, str | None]:
+    """Extract normalized `(prep_gcs_prefix, sequence_gcs_prefix)` matching `shim/run_job.py:610-612`."""
+    raw_prep = full_fit_request.get("prep_gcs_prefix") or full_fit_request.get("gcs_prefix") or "universal"
+    clean_prep = normalize_rel_path(str(raw_prep).strip().rstrip("/") or "universal")
+
+    contract = full_fit_request.get("release_training_contract")
+    contract = contract if isinstance(contract, Mapping) else {}
+    lineage = contract.get("input_lineage")
+    lineage = lineage if isinstance(lineage, Mapping) else {}
+    raw_seq = full_fit_request.get("sequence_gcs_prefix") or lineage.get("sequence_gcs_prefix")
+    clean_seq = (
+        normalize_rel_path(str(raw_seq).strip().rstrip("/"))
+        if raw_seq is not None and str(raw_seq).strip()
+        else None
+    )
+    return clean_prep, clean_seq
+
+
 def _derive_full_fit_allowed_prefixes(
     full_fit_request: Mapping[str, Any],
     *,
@@ -218,7 +242,7 @@ def _derive_full_fit_allowed_prefixes(
         raw = full_fit_request.get(key)
         if raw is not None and str(raw).strip():
             prefixes.append(normalize_allowed_prefix(str(raw)))
-    raw_gcs_prefix = full_fit_request.get("gcs_prefix")
+    raw_gcs_prefix = full_fit_request.get("prep_gcs_prefix") or full_fit_request.get("gcs_prefix")
     if raw_gcs_prefix is not None and str(raw_gcs_prefix).strip():
         clean_gcs_prefix = normalize_rel_path(str(raw_gcs_prefix).strip().rstrip("/"))
         prefixes.append(normalize_allowed_prefix(f"{clean_gcs_prefix}/frozen_models"))
@@ -301,6 +325,26 @@ def verify_full_fit_outbox(
             "full_fit_terminal_not_in_outbox",
             f"Terminal payload {norm_terminal_path!r} is missing from verified outbox files",
         )
+
+    # 1b. Early barrier against forbidden prod prefixes, prep/sequence poison inputs, and forbidden extensions.
+    req_prep_prefix, req_seq_prefix = _extract_full_fit_prep_and_sequence_prefixes(full_fit_request)
+    early_forbidden = [
+        p
+        for p in sorted(mac_sha_map.keys())
+        if is_forbidden_outbox_path(
+            p,
+            prep_gcs_prefix=req_prep_prefix,
+            sequence_gcs_prefix=req_seq_prefix,
+        )
+    ]
+    if early_forbidden:
+        raise VerificationError(
+            "outbox_path_outside_allowed_prefix",
+            f"Outbox contains forbidden or prep/sequence input path(s): {early_forbidden}",
+            details={"disallowed_paths": early_forbidden},
+        )
+    for rel_path in sorted(mac_sha_map.keys()):
+        validate_artifact_extension(rel_path)
 
     read_bucket = bucket if bucket is not None else LocalOutboxBucket(
         outbox_dir,
@@ -420,7 +464,7 @@ def verify_full_fit_outbox(
             f"code_tar_commit_sha ({norm_code_sha}) != contract producer_source_sha ({contract_producer_sha})",
         )
 
-    # 4b. Derive allowed GCS prefixes strictly from verified request + authorized release models (B2).
+    # 4b. Derive allowed GCS upload prefixes + runner intermediate prefixes strictly from verified request (B2).
     candidate_version_raw = terminal_payload.get("candidate_version")
     candidate_version = str(candidate_version_raw).strip() if candidate_version_raw is not None and str(candidate_version_raw).strip() else None
     allowed_prefixes = _derive_full_fit_allowed_prefixes(
@@ -429,11 +473,30 @@ def verify_full_fit_outbox(
         release_models=expected_order,
         candidate_version=candidate_version,
     )
-    validate_outbox_upload_scope(
-        mac_sha_map.keys(),
-        allowed_prefixes=allowed_prefixes,
-        outbox_dir=outbox_dir,
+    runner_allowed_prefixes = derive_runner_intermediate_prefixes(
+        run_mode="full_fit",
+        cohort_id=expected_cohort_id,
+        prep_gcs_prefix=req_prep_prefix,
+        release_models=expected_order,
+        repo_root=repo_root,
     )
+    outside_early = [
+        p
+        for p in sorted(mac_sha_map.keys())
+        if not (
+            any(p.startswith(pfx) for pfx in allowed_prefixes)
+            or any(
+                (p.startswith(rp) if rp.endswith("/") else p == rp)
+                for rp in runner_allowed_prefixes
+            )
+        )
+    ]
+    if outside_early:
+        raise VerificationError(
+            "outbox_path_outside_allowed_prefix",
+            f"Outbox contains file(s) outside allowed GCS prefixes: {outside_early}",
+            details={"disallowed_paths": outside_early, "allowed_prefixes": list(allowed_prefixes)},
+        )
 
     # 5. Artifact list matches release_models exactly + hydrate from local outbox files.
     raw_registrations = _collect_terminal_registrations(terminal_payload)
@@ -509,13 +572,21 @@ def verify_full_fit_outbox(
             str(rt).strip() if rt is not None and str(rt).strip() else None
         )
 
-    # 5b. Strict reference check (B2): reject ANY unreferenced stray file in outbox!
+    # 5b. Partition verified outbox files into:
+    # - Publish bucket (`referenced_paths`): uploaded & verified with full M7 Artifact Format Gate.
+    # - Known local-only intermediate bucket: SHA-verified, listed in receipt, NOT uploaded.
+    # - Anything in NEITHER bucket (or any prep/sequence input path): REJECTED fail-closed!
     frozen_referenced = frozenset(referenced_paths)
-    validate_outbox_upload_scope(
-        mac_sha_map.keys(),
-        allowed_prefixes=allowed_prefixes,
-        referenced_paths=frozen_referenced,
+    publish_sha_map, local_only_intermediate_files = partition_verified_outbox_paths(
+        mac_sha_map,
         outbox_dir=outbox_dir,
+        run_mode="full_fit",
+        cohort_id=expected_cohort_id,
+        prep_gcs_prefix=req_prep_prefix,
+        sequence_gcs_prefix=req_seq_prefix,
+        allowed_upload_prefixes=allowed_prefixes,
+        referenced_paths=frozen_referenced,
+        runner_allowed_prefixes=runner_allowed_prefixes,
     )
 
     # 6. Run REAL repo validator: active8_release_training_contract.validate_release_artifact_receipts.
@@ -591,7 +662,8 @@ def verify_full_fit_outbox(
         run_mode="full_fit",
         producer_runtime=uniform_runtime,
         execution_meta=execution_meta,
-        file_sha256_map=mac_sha_map,
+        file_sha256_map=publish_sha_map,
+        local_only_intermediate_files=local_only_intermediate_files,
         request_sha256=verified_request_sha256,
         cohort_id=expected_cohort_id,
         run_id=expected_run_id,
@@ -627,9 +699,10 @@ def verify_full_fit_outbox(
         producer_source_sha=contract_producer_sha,
         producer_runtime=uniform_runtime,
         release_models=expected_order,
-        file_sha256_map=mac_sha_map,
+        file_sha256_map=publish_sha_map,
         allowed_gcs_prefixes=allowed_prefixes,
         referenced_rel_paths=frozen_referenced,
         execution_receipt=receipt,
+        local_only_intermediate_files=local_only_intermediate_files,
         receipt_output_path=Path(receipt_output_path).resolve() if receipt_output_path is not None else None,
     )

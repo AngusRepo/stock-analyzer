@@ -16,7 +16,7 @@ import sys
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
-from typing import Any, Iterable, Iterator, Mapping
+from typing import Any, Iterable, Iterator, Mapping, Sequence
 
 EXECUTION_RECEIPT_SCHEMA = "r33-colab-execution-receipt-v1"
 # Contract shared with C6 (`ml-controller/services/r33_monthly_lifecycle.py`):
@@ -42,11 +42,20 @@ def validate_receipt_gpu_type(value: Any, *, field_name: str = "gpu_type") -> st
 FORBIDDEN_UPLOAD_PREFIXES: tuple[str, ...] = (
     "universal/serving/",
     "universal/registry/",
+    "market_regime/",
 )
 FORBIDDEN_UPLOAD_EXACT_PATHS: frozenset[str] = frozenset({
     "universal/feature_pool.json",
     "universal/shap_audit.json",
 })
+
+_PREP_INPUT_SHARD_DIR_RE = re.compile(
+    r"^universal/(?:canonical_adjusted_v\d+|oof_forward_prep_v\d+)/[^/]+/prep(?:/|$)"
+)
+_OOF_FOLD_RESULTS_SUFFIX_RE = re.compile(r"^fold_results/w\d+\.json$")
+_OOF_FOLD_SIDECAR_SUFFIX_RE = re.compile(
+    r"^w\d+/[a-z0-9_]+(?:\.evidence\.json|\.asof-predictions\.json|\.[0-9a-f]{64}\.zip)$"
+)
 
 _HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -288,6 +297,280 @@ def normalize_allowed_prefix(prefix: str) -> str:
                 f"Upload prefix {norm!r} overlaps forbidden prefix {forbidden!r}",
             )
     return norm
+
+
+def is_prep_or_sequence_input_path(
+    path: str,
+    *,
+    prep_gcs_prefix: str | None = None,
+    sequence_gcs_prefix: str | None = None,
+) -> bool:
+    """Return True iff `path` targets a prep or sequence INPUT location (CR r1 Must-Fix 1).
+
+    Prep and sequence input paths MUST NEVER be accepted as allowed upload prefixes or
+    known local-only intermediate files, preventing Colab-returned poison inputs from
+    entering or bypassing the outbox boundary.
+    """
+    norm = normalize_rel_path(path)
+    if prep_gcs_prefix is not None and str(prep_gcs_prefix).strip():
+        clean_prep = normalize_rel_path(str(prep_gcs_prefix).strip().rstrip("/"))
+        prep_input_root = f"{clean_prep}/prep"
+        if norm == prep_input_root or norm.startswith(f"{prep_input_root}/"):
+            return True
+    if sequence_gcs_prefix is not None and str(sequence_gcs_prefix).strip():
+        clean_seq = normalize_rel_path(str(sequence_gcs_prefix).strip().rstrip("/"))
+        if norm == clean_seq or norm.startswith(f"{clean_seq}/"):
+            return True
+    if norm == "universal/sequence_long" or norm.startswith("universal/sequence_long/"):
+        return True
+    if _PREP_INPUT_SHARD_DIR_RE.match(norm):
+        return True
+    return False
+
+
+def _matches_prefix_or_exact(norm_path: str, allowed_entries: Iterable[str]) -> bool:
+    for raw in allowed_entries:
+        cleaned = str(raw or "").strip()
+        if not cleaned:
+            continue
+        if cleaned.endswith("/"):
+            dir_prefix = normalize_rel_path(cleaned.rstrip("/")) + "/"
+            if norm_path.startswith(dir_prefix):
+                return True
+        else:
+            if norm_path == normalize_rel_path(cleaned):
+                return True
+    return False
+
+
+def is_forbidden_outbox_path(
+    path: str,
+    *,
+    prep_gcs_prefix: str | None = None,
+    sequence_gcs_prefix: str | None = None,
+) -> bool:
+    """Return True iff `path` hits a forbidden prod prefix/path or prep/sequence input path."""
+    norm = normalize_rel_path(path)
+    if norm in FORBIDDEN_UPLOAD_EXACT_PATHS or any(
+        norm.startswith(fp) for fp in FORBIDDEN_UPLOAD_PREFIXES
+    ):
+        return True
+    return is_prep_or_sequence_input_path(
+        norm,
+        prep_gcs_prefix=prep_gcs_prefix,
+        sequence_gcs_prefix=sequence_gcs_prefix,
+    )
+
+
+def derive_runner_intermediate_prefixes(
+    *,
+    run_mode: str,
+    cohort_id: str,
+    prep_gcs_prefix: str,
+    window_ids: Sequence[int] = (),
+    release_models: Sequence[str] | None = None,
+    repo_root: Path | None = None,
+) -> tuple[str, ...]:
+    """Derive runner frozen `allowed_outbox_prefixes` from C2 shim / C3 outbox_filter."""
+    from scripts.r33_colab.runner.outbox_filter import derive_allowed_outbox_prefixes_from_shim
+
+    clean_prep = normalize_rel_path(str(prep_gcs_prefix or "universal").strip().rstrip("/"))
+    return derive_allowed_outbox_prefixes_from_shim(
+        run_mode=run_mode,
+        cohort_id=validate_cohort_id(cohort_id),
+        prep_prefix=clean_prep,
+        window_ids=window_ids,
+        release_models=release_models,
+        repo_root=repo_root,
+    )
+
+
+def is_known_local_intermediate_path(
+    path: str,
+    *,
+    run_mode: str,
+    cohort_id: str,
+    prep_gcs_prefix: str,
+    sequence_gcs_prefix: str | None = None,
+    runner_allowed_prefixes: Sequence[str] = (),
+) -> bool:
+    """Return True iff an unreferenced outbox path is a known runner local-only intermediate file.
+
+    Security invariants:
+    - NEVER accepts forbidden production prefixes/paths (`universal/serving/`, `universal/registry/`,
+      `market_regime/`, `universal/feature_pool.json`, `universal/shap_audit.json`).
+    - NEVER accepts prep or sequence input paths (CR r1 Must-Fix 1).
+    - NEVER accepts arbitrary stray files under `walk_forward/oof_cohorts/<cohort>/` (only
+      explicit `fold_results/w<id>.json` in OOF mode; NONE in full_fit mode).
+    - In OOF mode under `{prep}/oof/<cohort>/`, accepts ONLY exact known runner sidecars
+      (`.evidence.json`, `.asof-predictions.json`, `.<sha64>.zip`, `fold_results/w<id>.json`).
+    - In full_fit mode, NEVER treats unreferenced files under `universal/<slug>/` or
+      `walk_forward/oof_cohorts/<cohort>/` as known intermediates (those prefixes contain
+      ONLY terminal-referenced release artifacts/metadata, terminal.json, and receipt).
+    """
+    norm = normalize_rel_path(path)
+    if is_forbidden_outbox_path(
+        norm,
+        prep_gcs_prefix=prep_gcs_prefix,
+        sequence_gcs_prefix=sequence_gcs_prefix,
+    ):
+        return False
+
+    if not _matches_prefix_or_exact(norm, runner_allowed_prefixes):
+        return False
+
+    clean_cohort = validate_cohort_id(cohort_id)
+    clean_prep = normalize_rel_path(str(prep_gcs_prefix or "universal").strip().rstrip("/"))
+    cohort_prefix = canonical_oof_cohort_prefix(clean_cohort)
+
+    if norm.startswith(cohort_prefix):
+        if run_mode != "oof":
+            return False
+        suffix = norm[len(cohort_prefix):]
+        return bool(_OOF_FOLD_RESULTS_SUFFIX_RE.fullmatch(suffix))
+
+    oof_data_prefix = f"{clean_prep}/oof/{clean_cohort}/"
+    if norm.startswith(oof_data_prefix):
+        if run_mode != "oof":
+            return False
+        suffix = norm[len(oof_data_prefix):]
+        return bool(
+            _OOF_FOLD_SIDECAR_SUFFIX_RE.fullmatch(suffix)
+            or _OOF_FOLD_RESULTS_SUFFIX_RE.fullmatch(suffix)
+        )
+
+    if run_mode == "full_fit":
+        # In full_fit, unreferenced files under `universal/<slug>/` (serving artifact directory),
+        # `universal/models/`, or `universal/model_pool.json` are NEVER silently ignored.
+        if norm.startswith("universal/"):
+            if clean_prep == "universal":
+                # Only explicit bookkeeping dirs/files under bare `universal/` are intermediates.
+                allowed_bare_universal = (
+                    "universal/manifests/",
+                    "universal/oos/",
+                    "universal/frozen_models/",
+                    "universal/ic_history/",
+                    "universal/ic_tracking.json",
+                )
+                return _matches_prefix_or_exact(norm, allowed_bare_universal)
+            # Nested prep prefix (e.g. `universal/canonical_adjusted_v6/<run>`): allow only
+            # intermediate paths under `{clean_prep}/...`, NEVER arbitrary `universal/<slug>/...`!
+            return norm.startswith(f"{clean_prep}/")
+        return True
+
+    # run_mode == "oof": remaining runner_allowed_prefixes are frozen_models/, manifests/, oos/,
+    # ic_tracking.json, ic_history/, training_call_journal/, meta/, {prep}/{slug}/, universal/{non_tree_slug}/.
+    return True
+
+
+def partition_verified_outbox_paths(
+    mac_sha_map: Mapping[str, str],
+    *,
+    outbox_dir: Path,
+    run_mode: str,
+    cohort_id: str,
+    prep_gcs_prefix: str,
+    sequence_gcs_prefix: str | None = None,
+    allowed_upload_prefixes: Iterable[str],
+    referenced_paths: Iterable[str],
+    runner_allowed_prefixes: Sequence[str],
+) -> tuple[dict[str, str], tuple[dict[str, Any], ...]]:
+    """Partition verified outbox files into `(publish_sha_map, local_only_intermediate_entries)`.
+
+    Every file in `mac_sha_map` must fall into EXACTLY ONE bucket:
+    1. Publish bucket (`referenced_paths`): validated strictly against `allowed_upload_prefixes`,
+       `referenced_paths`, and full M7 Artifact Format Gate.
+    2. Local-only intermediate bucket: known runner intermediate files (SHA already verified
+       against VM manifest, forbidden extensions rejected, prep/sequence inputs forbidden).
+       Returned with deterministic `{path, sha256, bytes}` records for receipt listing and NOT uploaded.
+    3. Anything else fails closed (`outbox_path_outside_allowed_prefix` or `outbox_unreferenced_file`).
+    """
+    from .artifact_gate import validate_artifact_extension
+
+    norm_upload_prefixes = tuple(sorted({normalize_allowed_prefix(p) for p in allowed_upload_prefixes}))
+    norm_referenced = frozenset(normalize_rel_path(p) for p in referenced_paths)
+    root = Path(outbox_dir).resolve()
+
+    publish_sha_map: dict[str, str] = {}
+    local_only_entries: list[dict[str, Any]] = []
+    outside_prefix: list[str] = []
+    unreferenced: list[str] = []
+
+    for raw_path in sorted(mac_sha_map.keys()):
+        norm = normalize_rel_path(raw_path)
+        if is_forbidden_outbox_path(
+            norm,
+            prep_gcs_prefix=prep_gcs_prefix,
+            sequence_gcs_prefix=sequence_gcs_prefix,
+        ):
+            outside_prefix.append(norm)
+            continue
+
+        if norm in norm_referenced:
+            if not any(norm.startswith(prefix) for prefix in norm_upload_prefixes):
+                outside_prefix.append(norm)
+                continue
+            publish_sha_map[norm] = mac_sha_map[raw_path]
+            continue
+
+        if is_known_local_intermediate_path(
+            norm,
+            run_mode=run_mode,
+            cohort_id=cohort_id,
+            prep_gcs_prefix=prep_gcs_prefix,
+            sequence_gcs_prefix=sequence_gcs_prefix,
+            runner_allowed_prefixes=runner_allowed_prefixes,
+        ):
+            validate_artifact_extension(norm)
+            disk_file = (root / norm).resolve()
+            try:
+                disk_file.relative_to(root)
+            except ValueError as exc:
+                raise VerificationError(
+                    "invalid_relative_path",
+                    f"Intermediate path escapes outbox_dir: {norm}",
+                ) from exc
+            size_bytes = int(disk_file.stat().st_size) if disk_file.is_file() else 0
+            local_only_entries.append(
+                {
+                    "path": norm,
+                    "sha256": mac_sha_map[raw_path],
+                    "bytes": size_bytes,
+                }
+            )
+            continue
+
+        if any(norm.startswith(prefix) for prefix in norm_upload_prefixes) or _matches_prefix_or_exact(
+            norm, runner_allowed_prefixes
+        ):
+            unreferenced.append(norm)
+        else:
+            outside_prefix.append(norm)
+
+    if outside_prefix:
+        raise VerificationError(
+            "outbox_path_outside_allowed_prefix",
+            f"Outbox contains file(s) outside allowed GCS prefixes: {outside_prefix}",
+            details={
+                "disallowed_paths": outside_prefix,
+                "allowed_prefixes": list(norm_upload_prefixes),
+            },
+        )
+    if unreferenced:
+        raise VerificationError(
+            "outbox_unreferenced_file",
+            f"Outbox contains unreferenced stray file(s): {unreferenced}",
+            details={"unreferenced_paths": unreferenced},
+        )
+
+    # Full M7 Artifact Format Gate + scope check on the publish bucket.
+    validate_outbox_upload_scope(
+        publish_sha_map.keys(),
+        allowed_prefixes=norm_upload_prefixes,
+        referenced_paths=norm_referenced,
+        outbox_dir=outbox_dir,
+    )
+    return publish_sha_map, tuple(local_only_entries)
 
 
 def validate_outbox_upload_scope(
@@ -847,6 +1130,7 @@ def build_execution_receipt(
     producer_runtime: str,
     execution_meta: ExecutionMetadata,
     file_sha256_map: Mapping[str, str],
+    local_only_intermediate_files: Sequence[Mapping[str, Any]] | None = None,
     request_sha256: str | None = None,
     cohort_id: str | None = None,
     run_id: str | None = None,
@@ -888,6 +1172,20 @@ def build_execution_receipt(
             for k, v in sorted(file_sha256_map.items())
         },
     }
+    if local_only_intermediate_files is not None:
+        normalized_local_only = sorted(
+            (
+                {
+                    "path": normalize_rel_path(str(entry["path"])),
+                    "sha256": normalize_sha256(entry["sha256"], field_name="intermediate_file_sha256"),
+                    "bytes": int(entry["bytes"]),
+                }
+                for entry in local_only_intermediate_files
+            ),
+            key=lambda item: item["path"],
+        )
+        receipt["local_only_intermediate_count"] = len(normalized_local_only)
+        receipt["local_only_intermediate_files"] = normalized_local_only
     if request_sha256:
         receipt["request_sha256"] = normalize_sha256(request_sha256, field_name="request_sha256")
     if execution_meta.cu_before is not None:

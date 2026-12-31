@@ -64,11 +64,16 @@ from scripts.r33_colab.poller.auth_store import derive_run_key
 from scripts.r33_colab.poller.c3_adapter import plan_stage_objects_for_request
 from scripts.r33_colab.poller.poller import ExternalRequest, compute_request_sha256
 from scripts.r33_colab.verify_publish.common import ExecutionMetadata, VerificationError, sha256_bytes
+from scripts.r33_colab.verify_publish.full_fit_verifier import verify_full_fit_outbox
 from scripts.r33_colab.verify_publish.oof_verifier import verify_oof_outbox
 from scripts.r33_colab.verify_publish.tests.conftest import (
     build_full_fit_outbox_fixture,
     build_oof_outbox_fixture,
     make_npz_bytes,
+    make_valid_extratrees_npz_bytes,
+    make_valid_lgbm_txt_bytes,
+    make_valid_nf_zip_transitional_bytes,
+    make_valid_pt_bytes,
     resign_oof_manifest,
 )
 
@@ -688,11 +693,22 @@ def _build_realistic_prep_and_seq_oof_fixture(
     producer_sha: str = PRODUCER_SHA,
     runtime: str = RUNTIME_A100,
     include_expected_rows_in_request: bool = True,
+    real_layout: bool = True,
+    include_challengers: bool = False,
+    include_downstream_and_intermediates: bool = False,
 ) -> dict[str, Any]:
     """Build a self-contained OOF fixture with real prep/source/sequence .npz shards where:
     - Full-pool families (LightGBM, ExtraTrees, TabM, GNN, ALSTM, ModernNCA, MASTER) have 100% canonical prep rows.
     - Sequence families (TimeXer, PatchTST, iTransformer) have FEWER rows (young stocks lack lookback)
       PLUS extra rows (a valid symbol with per-row `markets == 'UNKNOWN'` in source prep, exact origin of 34-42 rows!).
+    - When `real_layout=True`, OOF `.npz` files use the REAL Colab/Modal path
+      `{prep_gcs_prefix}/oof/{cohort_id}/w{i}/{slug}.npz` (and request omits `artifact_gcs_prefix`/`output_gcs_prefix`).
+    - When `include_downstream_and_intermediates=True`, populates BOTH downstream-required manifest files
+      (latest-window tree frozen_models, latest-window TabM/GNN universal artifacts/metadata, all-fold
+      ModernNCA/MASTER family & challenger metadata) AND local-only runner intermediate files
+      (`frozen_models/` earlier window, `manifests/`, `oos/`, `universal/<model>/*.pt`, `oof/*.evidence.json`,
+      `oof/*.asof-predictions.json`, `oof/*.*.zip`, `fold_results/w0.json`, `ic_tracking.json`, `ic_history/`,
+      `training_call_journal/`).
     """
     from services.active8_oof_cohort_materializer import (
         FEATURE_IMPUTATION_SEMANTIC_VERSION,
@@ -868,11 +884,33 @@ def _build_realistic_prep_and_seq_oof_fixture(
 
     vm_files: dict[str, dict[str, str]] = {}
     windows_manifest: list[dict[str, Any]] = []
+    downstream_required_paths: set[str] = set()
+    local_only_intermediate_paths: set[str] = set()
     seq_man_artifact_checksum = sha256_bytes(bucket.objects[f"{seq_prefix}/prep/sequence_manifest.json"])
+
+    def _write_outbox(rel: str, raw_bytes: bytes) -> str:
+        fp = outbox_dir / rel
+        fp.parent.mkdir(parents=True, exist_ok=True)
+        fp.write_bytes(raw_bytes)
+        digest = sha256_bytes(raw_bytes)
+        vm_files[rel] = {"sha256": digest, "producer_runtime": runtime}
+        return digest
+
+    active_challenger_specs: tuple[tuple[str, str], ...] = (
+        (("et_mkt9", "ExtraTrees_MKT9"), ("master_resid3", "MASTER_RESID3"))
+        if include_challengers
+        else ()
+    )
+    latest_wid = max(int(w["window_id"]) for w in win_defs)
+
     for w in win_defs:
         wid = int(w["window_id"])
         fid = f"w{wid}"
+        fold_version = f"{cohort_id}-{fid}"
         model_metrics: dict[str, Any] = {}
+        window_extra: dict[str, Any] = {}
+        tree_regs: dict[str, Any] = {}
+
         for m_idx, model_name in enumerate(R33_MODELS):
             if model_name in seq_keys:
                 klist = sorted(seq_keys[model_name][fid])
@@ -882,7 +920,12 @@ def _build_realistic_prep_and_seq_oof_fixture(
                 cov = 1.0
             r_dates = [d for d, _ in klist]
             r_syms = [s for _, s in klist]
-            art_rel = f"walk_forward/oof_cohorts/{cohort_id}/folds/{fid}/{model_name}.npz"
+            slug = model_name.lower().replace("-", "_")
+            art_rel = (
+                f"{prep_prefix}/oof/{cohort_id}/{fid}/{slug}.npz"
+                if real_layout
+                else f"walk_forward/oof_cohorts/{cohort_id}/folds/{fid}/{model_name}.npz"
+            )
             raw = make_npz_bytes(
                 cohort_id=cohort_id,
                 fold_id=fid,
@@ -897,18 +940,188 @@ def _build_realistic_prep_and_seq_oof_fixture(
                 train_label_known_max=w["train_end"],
                 seed=wid * 100 + m_idx,
             )
-            art_path = outbox_dir / art_rel
-            art_path.parent.mkdir(parents=True, exist_ok=True)
-            art_path.write_bytes(raw)
-            art_sha = sha256_bytes(raw)
-            vm_files[art_rel] = {"sha256": art_sha, "producer_runtime": runtime}
-            model_metrics[model_name] = {
+            art_sha = _write_outbox(art_rel, raw)
+            metric_entry: dict[str, Any] = {
                 "status": "ready",
                 "oof_artifact": art_rel,
                 "artifact_checksum": art_sha,
                 "coverage": cov,
                 "oos_ic": 0.04,
             }
+
+            if include_downstream_and_intermediates:
+                if model_name in ("LightGBM", "ExtraTrees"):
+                    ext = "txt" if model_name == "LightGBM" else "npz"
+                    model_bytes = (
+                        make_valid_lgbm_txt_bytes(model_name, fold_version)
+                        if model_name == "LightGBM"
+                        else make_valid_extratrees_npz_bytes(model_name, fold_version)
+                    )
+                    fm_art = f"{prep_prefix}/frozen_models/{slug}/{fold_version}.{ext}"
+                    fm_meta = f"{prep_prefix}/frozen_models/{slug}/metadata_{fold_version}.json"
+                    fm_art_sha = _write_outbox(fm_art, model_bytes)
+                    meta_doc = {
+                        "model_name": model_name,
+                        "version": fold_version,
+                        "artifact_path": fm_art,
+                        "artifact_checksum": f"sha256:{fm_art_sha}",
+                        "producer_source_sha": producer_sha,
+                        "producer_runtime": runtime,
+                    }
+                    _write_outbox(fm_meta, json.dumps(meta_doc, sort_keys=True).encode("utf-8"))
+                    tree_regs[model_name] = {
+                        "status": "shadow_source",
+                        "promotion_eligible": False,
+                        "version": fold_version,
+                        "gcs_path": fm_art,
+                        "metadata_path": fm_meta,
+                        "checksum": f"sha256:{fm_art_sha}",
+                    }
+                    if wid == latest_wid:
+                        downstream_required_paths.update({fm_art, fm_meta})
+                    else:
+                        local_only_intermediate_paths.update({fm_art, fm_meta})
+                elif model_name in ("TabM", "GNN"):
+                    pt_rel = f"universal/{slug}/{fold_version}.pt"
+                    meta_rel = f"universal/{slug}/metadata_{fold_version}.json"
+                    pt_sha = _write_outbox(pt_rel, make_valid_pt_bytes())
+                    meta_doc = {
+                        "model_name": model_name,
+                        "version": fold_version,
+                        "artifact_path": pt_rel,
+                        "checksum": pt_sha,
+                        "producer_source_sha": producer_sha,
+                        "producer_runtime": runtime,
+                    }
+                    _write_outbox(meta_rel, json.dumps(meta_doc, sort_keys=True).encode("utf-8"))
+                    window_extra[f"{model_name}_result"] = {
+                        "status": "ok",
+                        "version": fold_version,
+                        "artifact_path": pt_rel,
+                        "metadata_path": meta_rel,
+                        "checksum": pt_sha,
+                    }
+                    if wid == latest_wid:
+                        downstream_required_paths.update({pt_rel, meta_rel})
+                    else:
+                        local_only_intermediate_paths.update({pt_rel, meta_rel})
+                elif model_name in ("ModernNCA", "MASTER"):
+                    pt_rel = f"universal/{slug}/{fold_version}.pt"
+                    meta_rel = f"universal/{slug}/metadata_{fold_version}.json"
+                    pt_sha = _write_outbox(pt_rel, make_valid_pt_bytes())
+                    meta_doc = {
+                        "model_name": model_name,
+                        "version": fold_version,
+                        "artifact_path": pt_rel,
+                        "checksum": pt_sha,
+                        "producer_source_sha": producer_sha,
+                        "producer_runtime": runtime,
+                        "fit_report": {"mode": "fold", "window_id": wid, "median_best_epochs_trained": 7},
+                        "metrics": {"median_best_epochs_trained": 7},
+                    }
+                    _write_outbox(meta_rel, json.dumps(meta_doc, sort_keys=True).encode("utf-8"))
+                    metric_entry["metadata_path"] = meta_rel
+                    window_extra[f"{model_name}_result"] = {
+                        "status": "ok",
+                        "version": fold_version,
+                        "artifact_path": pt_rel,
+                        "metadata_path": meta_rel,
+                        "checksum": pt_sha,
+                    }
+                    # ModernNCA/MASTER fold metadata JSON is read across ALL folds by r33_full_fit_epochs!
+                    downstream_required_paths.add(meta_rel)
+                    # Their fold .pt weights are local-only intermediates!
+                    local_only_intermediate_paths.add(pt_rel)
+                elif model_name == "ALSTM":
+                    pt_rel = f"universal/alstm/{fold_version}.pt"
+                    _write_outbox(pt_rel, make_valid_pt_bytes())
+                    local_only_intermediate_paths.add(pt_rel)
+                elif model_name == "PatchTST":
+                    nf_zip_bytes = make_valid_nf_zip_transitional_bytes("PatchTST")
+                    nf_zip_sha = sha256_bytes(nf_zip_bytes)
+                    nf_zip_rel = f"{prep_prefix}/oof/{cohort_id}/{fid}/patchtst.{nf_zip_sha}.zip"
+                    ev_rel = f"{prep_prefix}/oof/{cohort_id}/{fid}/patchtst.evidence.json"
+                    asof_rel = f"{prep_prefix}/oof/{cohort_id}/{fid}/patchtst.asof-predictions.json"
+                    _write_outbox(nf_zip_rel, nf_zip_bytes)
+                    _write_outbox(ev_rel, json.dumps({"model_name": "PatchTST", "fold_id": fid}).encode("utf-8"))
+                    _write_outbox(asof_rel, json.dumps({"schema_version": "sequence-asof-predictions-v1", "rows": []}).encode("utf-8"))
+                    local_only_intermediate_paths.update({nf_zip_rel, ev_rel, asof_rel})
+                elif model_name == "TimeXer":
+                    ev_rel = f"{prep_prefix}/oof/{cohort_id}/{fid}/timexer.evidence.json"
+                    _write_outbox(ev_rel, json.dumps({"model_name": "TimeXer", "fold_id": fid}).encode("utf-8"))
+                    local_only_intermediate_paths.add(ev_rel)
+
+            model_metrics[model_name] = metric_entry
+
+        ch_metrics: dict[str, Any] = {}
+        for ch_idx, (slot, ch_name) in enumerate(active_challenger_specs):
+            klist = sorted(prep_keys[fid])
+            r_dates = [d for d, _ in klist]
+            r_syms = [s for _, s in klist]
+            ch_slug = ch_name.lower().replace("-", "_")
+            ch_art_rel = (
+                f"{prep_prefix}/oof/{cohort_id}/{fid}/{ch_slug}.npz"
+                if real_layout
+                else f"walk_forward/oof_cohorts/{cohort_id}/folds/{fid}/{ch_name}.npz"
+            )
+            ch_raw = make_npz_bytes(
+                cohort_id=cohort_id,
+                fold_id=fid,
+                model_name=ch_name,
+                dates=r_dates,
+                symbols=r_syms,
+                feature_semantic=FEATURE131_SEMANTIC,
+                imputation_semantic=FEATURE_IMPUTATION_SEMANTIC_VERSION,
+                target_semantic=TARGET_SEMANTIC_VERSION,
+                producer_source_sha=producer_sha,
+                producer_runtime=runtime,
+                train_label_known_max=w["train_end"],
+                seed=wid * 100 + 50 + ch_idx,
+            )
+            ch_sha = _write_outbox(ch_art_rel, ch_raw)
+            ch_entry: dict[str, Any] = {
+                "status": "ready",
+                "model": ch_name,
+                "oof_artifact": ch_art_rel,
+                "artifact_checksum": ch_sha,
+                "coverage": 1.0,
+                "oos_ic": 0.045,
+            }
+            if include_downstream_and_intermediates and ch_name == "MASTER_RESID3":
+                ch_pt_rel = f"universal/{ch_slug}/{fold_version}.pt"
+                ch_meta_rel = f"universal/{ch_slug}/metadata_{fold_version}.json"
+                ch_pt_sha = _write_outbox(ch_pt_rel, make_valid_pt_bytes())
+                ch_meta_doc = {
+                    "model_name": ch_name,
+                    "version": fold_version,
+                    "artifact_path": ch_pt_rel,
+                    "checksum": ch_pt_sha,
+                    "producer_source_sha": producer_sha,
+                    "producer_runtime": runtime,
+                    "variant_challenger": {"alias": ch_name, "base_model": "MASTER"},
+                    "fit_report": {"mode": "fold", "window_id": wid, "median_best_epochs_trained": 6},
+                    "metrics": {"median_best_epochs_trained": 6},
+                }
+                _write_outbox(ch_meta_rel, json.dumps(ch_meta_doc, sort_keys=True).encode("utf-8"))
+                ch_entry["metadata_path"] = ch_meta_rel
+                downstream_required_paths.add(ch_meta_rel)
+                local_only_intermediate_paths.add(ch_pt_rel)
+            ch_metrics[slot] = ch_entry
+
+        if include_downstream_and_intermediates:
+            window_extra["tree_result"] = {"artifact_registrations": tree_regs}
+            man_int = f"{prep_prefix}/manifests/{fold_version}-tree.json"
+            oos_int = f"{prep_prefix}/oos/{fold_version}/tree.npz"
+            oos_buf = io.BytesIO()
+            np.savez_compressed(oos_buf, group=np.asarray("tree", dtype=str), y_test=np.asarray([0.01], dtype=float))
+            fold_res_int = f"walk_forward/oof_cohorts/{cohort_id}/fold_results/{fid}.json"
+            journal_int = f"training_call_journal/{fold_version}.json"
+            _write_outbox(man_int, json.dumps({"training_run_id": f"{fold_version}-tree"}).encode("utf-8"))
+            _write_outbox(oos_int, oos_buf.getvalue())
+            _write_outbox(fold_res_int, json.dumps({"window_id": wid, "status": "completed"}).encode("utf-8"))
+            _write_outbox(journal_int, json.dumps({"window_id": wid}).encode("utf-8"))
+            local_only_intermediate_paths.update({man_int, oos_int, fold_res_int, journal_int})
+
         windows_manifest.append(
             {
                 "window_id": wid,
@@ -921,9 +1134,17 @@ def _build_realistic_prep_and_seq_oof_fixture(
                 "source_sequence_manifest_checksum": seq_man_artifact_checksum,
                 "source_producer_source_sha": producer_sha,
                 "model_metrics": model_metrics,
-                "challenger_metrics": {},
+                "challenger_metrics": ch_metrics,
+                **window_extra,
             }
         )
+
+    if include_downstream_and_intermediates:
+        ic_track = f"{prep_prefix}/ic_tracking.json"
+        ic_hist = f"{prep_prefix}/ic_history/2026-12.json"
+        _write_outbox(ic_track, json.dumps({"LightGBM": {"oos_ic": 0.04}}).encode("utf-8"))
+        _write_outbox(ic_hist, json.dumps({"month": "2026-12"}).encode("utf-8"))
+        local_only_intermediate_paths.update({ic_track, ic_hist})
 
     manifest_doc: dict[str, Any] = {
         "schema_version": "active8-oof-cohort-manifest-v5",
@@ -967,16 +1188,12 @@ def _build_realistic_prep_and_seq_oof_fixture(
     ).hexdigest()
     manifest_rel = f"walk_forward/oof_cohorts/{cohort_id}/manifest.json"
     m_bytes = json.dumps(manifest_doc, sort_keys=True, indent=2).encode("utf-8")
-    m_path = outbox_dir / manifest_rel
-    m_path.parent.mkdir(parents=True, exist_ok=True)
-    m_path.write_bytes(m_bytes)
-    vm_files[manifest_rel] = {"sha256": sha256_bytes(m_bytes), "producer_runtime": runtime}
+    _write_outbox(manifest_rel, m_bytes)
 
     oof_req: dict[str, Any] = {
         "cohort_id": cohort_id,
         "models": list(R33_MODELS),
         "model_set": list(R33_MODELS),
-        "challenger_models_disabled": True,
         "model_profile_schema_version": R33_PROFILE,
         "prep_gcs_prefix": prep_prefix,
         "sequence_gcs_prefix": seq_prefix,
@@ -985,6 +1202,10 @@ def _build_realistic_prep_and_seq_oof_fixture(
         "windows": win_defs,
         "producer_source_sha": producer_sha,
     }
+    if include_challengers:
+        oof_req["challenger_models"] = [ch_name for _, ch_name in active_challenger_specs]
+    else:
+        oof_req["challenger_models_disabled"] = True
     if include_expected_rows_in_request:
         oof_req["expected_rows_per_family"] = sum(prep_counts.values())
         oof_req["expected_rows_per_fold"] = dict(prep_counts)
@@ -1006,6 +1227,8 @@ def _build_realistic_prep_and_seq_oof_fixture(
         "prep_counts": prep_counts,
         "prep_keys": prep_keys,
         "seq_keys": seq_keys,
+        "downstream_required_paths": downstream_required_paths,
+        "local_only_intermediate_paths": local_only_intermediate_paths,
     }
 
 
@@ -1365,10 +1588,21 @@ def test_item7_rehearsal_artifact_computed_on_d39f8843f_publishes_cleanly_to_sha
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Item 7: Rehearsal run created on d39f8843f (request WITHOUT expected_rows_per_family,
-    stage/inputs already cleaned up, sequence models having fewer rows + extra UNKNOWN-market rows)
-    publishes cleanly to `shadow/<cohort>/` after switching to the fixed commit, and passes shadow-readback!
+    """Item 7 (CR r2 REAL layout): Rehearsal run created on d39f8843f using REAL Colab layout
+    (`{prep_gcs_prefix}/oof/<cohort>/w{i}/{slug}.npz`, WITHOUT `artifact_gcs_prefix`/`output_gcs_prefix`
+    or `expected_rows_per_family` in request, WITH challengers, WITH downstream-required latest-window
+    `frozen_models/` + `universal/{tabm,gnn}/` + all-fold `ModernNCA`/`MASTER` metadata, AND WITH
+    local-only intermediate files `frozen_models/` earlier window, `manifests/`, `oos/`,
+    `universal/<model>/*.pt`, `oof/*.evidence.json`, `oof/*.asof-predictions.json`, `oof/*.*.zip`,
+    `fold_results/w0.json`):
+    - Publishes cleanly to `shadow/<cohort>/` (dry-run 0 writes, live upload write-once + readback).
+    - Uploads ONLY publish bucket (0 GCS writes for every local-only intermediate file!).
+    - Lists every local-only intermediate file in `execution_receipt.json` with `path`, `sha256`, `bytes`.
+    - Passes `shadow-readback`, `_oof_forward_parent_contract`, AND `r33_full_fit_epochs`!
     """
+    from routers.walk_forward import _oof_forward_parent_contract
+    from services import r33_full_fit_epochs
+
     rehearsal_producer_sha = "d39f8843fb6ef80fa1dea7abb53e8577399ac775"
     cohort = "shadow-rehearsal-20261231-a"
 
@@ -1384,8 +1618,16 @@ def test_item7_rehearsal_artifact_computed_on_d39f8843f_publishes_cleanly_to_sha
         cohort_id=cohort,
         producer_sha=rehearsal_producer_sha,
         runtime=RUNTIME_A100,
-        include_expected_rows_in_request=False,  # Tonight's rehearsal request has NO expected_rows_per_family!
+        include_expected_rows_in_request=False,  # Real rehearsal request has NO expected_rows_per_family!
+        real_layout=True,
+        include_challengers=True,
+        include_downstream_and_intermediates=True,
     )
+    assert "artifact_gcs_prefix" not in fx["oof_request"]
+    assert "output_gcs_prefix" not in fx["oof_request"]
+    assert fx["downstream_required_paths"]
+    assert fx["local_only_intermediate_paths"]
+
     bucket: FakeGcsBucket = fx["bucket"]
     store = FakeGcsStore(bucket)
 
@@ -1463,7 +1705,8 @@ def test_item7_rehearsal_artifact_computed_on_d39f8843f_publishes_cleanly_to_sha
     assert dry.target == "shadow" and dry.shadow_prefix == f"shadow/{cohort}"
     assert bucket.write_calls == []
 
-    # Step 2: Live upload to shadow area -> writes ONLY under shadow/<cohort>/, 0 writes under formal prefix!
+    # Step 2: Live upload to shadow area -> writes ONLY under shadow/<cohort>/, 0 writes under formal prefix,
+    # and ZERO writes for every local-only intermediate file!
     live = run_publish(
         cfg,
         run_key=run_key,
@@ -1479,6 +1722,30 @@ def test_item7_rehearsal_artifact_computed_on_d39f8843f_publishes_cleanly_to_sha
     assert all(p.startswith(f"shadow/{cohort}/") for p in live.publish_result.uploaded_targets)
     assert not any(p.startswith("walk_forward/") for p in bucket.write_calls)
 
+    uploaded_rel = {
+        p[len(f"shadow/{cohort}/"):]
+        for p in live.publish_result.uploaded_targets
+    }
+    # Every downstream-required artifact WAS uploaded!
+    for req_p in fx["downstream_required_paths"]:
+        assert req_p in uploaded_rel, f"Missing downstream-required upload: {req_p}"
+    # ZERO local-only intermediate files were uploaded (0 GCS writes)!
+    for int_p in fx["local_only_intermediate_paths"]:
+        assert int_p not in uploaded_rel, f"Intermediate file must NOT be uploaded: {int_p}"
+        assert f"shadow/{cohort}/{int_p}" not in bucket.write_calls
+        assert int_p not in bucket.write_calls
+
+    # Execution receipt records every local-only intermediate file with path, sha256, bytes!
+    receipt_doc = json.loads(live.receipt_path.read_text(encoding="utf-8"))
+    assert receipt_doc["local_only_intermediate_count"] == len(fx["local_only_intermediate_paths"])
+    recorded_by_path = {entry["path"]: entry for entry in receipt_doc["local_only_intermediate_files"]}
+    assert set(recorded_by_path) == fx["local_only_intermediate_paths"]
+    for int_p, entry in recorded_by_path.items():
+        disk_raw = (rdir / "outbox" / int_p).read_bytes()
+        assert entry["sha256"] == sha256_bytes(disk_raw)
+        assert entry["bytes"] == len(disk_raw)
+        assert int_p not in receipt_doc["file_sha256_map"]
+
     # Step 3: shadow-readback confirms published shadow manifest & receipt are readable by real controller!
     rb = run_shadow_readback(
         shadow_prefix=f"shadow/{cohort}",
@@ -1488,6 +1755,29 @@ def test_item7_rehearsal_artifact_computed_on_d39f8843f_publishes_cleanly_to_sha
         bucket=bucket,
     )
     assert rb.ok, rb.to_dict()
+
+    # Step 4: Prove real controller downstream consumers pass against the uploaded shadow objects!
+    from scripts.r33_colab.monthly_direct.shadow_readback import _ReadOnlyShadowBucket
+
+    ro_shadow = _ReadOnlyShadowBucket(bucket, shadow_prefix=f"shadow/{cohort}")
+    published_manifest = json.loads(
+        ro_shadow.blob(f"walk_forward/oof_cohorts/{cohort}/manifest.json").download_as_text()
+    )
+    parent_contract = _oof_forward_parent_contract(
+        ro_shadow,
+        published_manifest,
+        expected_producer_source_sha=rehearsal_producer_sha,
+    )
+    assert parent_contract["ready"] is True, parent_contract
+    resolved_epochs = r33_full_fit_epochs.resolve_fold_early_stop_epochs(
+        manifest=published_manifest,
+        models=("ModernNCA", "MASTER", "MASTER_RESID3"),
+        read_json=r33_full_fit_epochs.bucket_json_reader(ro_shadow),
+        min_folds=2,
+    )
+    assert resolved_epochs["ModernNCA"]["epochs"] == 7
+    assert resolved_epochs["MASTER"]["epochs"] == 7
+    assert resolved_epochs["MASTER_RESID3"]["epochs"] == 6
 
 
 # ---------------------------------------------------------------------------
@@ -2008,3 +2298,356 @@ def test_cr1_s3_unreadable_sequence_bundle_fails_explicitly_without_coverage_fal
             repo_root=REPO_ROOT,
         )
     assert exc_info.value.code == "oof_sequence_bundle_read_failed"
+
+
+# ---------------------------------------------------------------------------
+# CR r2 Fixes: Real-Layout OOF + Full-Fit Intermediate Partitioning & Security
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "tamper_kind",
+    ["manifests", "oos", "universal_pt", "oof_evidence", "fold_results"],
+)
+def test_cr2_oof_tampered_intermediate_file_sha_is_still_blocked(
+    tmp_path: Path,
+    tamper_kind: str,
+) -> None:
+    """CR r2: Tampering ANY local-only intermediate file after VM manifest generation MUST fail
+    with `outbox_sha256_mismatch` (all outbox files remain SHA-verified)."""
+    fx = _build_realistic_prep_and_seq_oof_fixture(
+        tmp_path / f"tamper_{tamper_kind}",
+        cohort_id=f"cohort-tamper-{tamper_kind}",
+        producer_sha=PRODUCER_SHA,
+        runtime=RUNTIME_A100,
+        include_expected_rows_in_request=False,
+        real_layout=True,
+        include_downstream_and_intermediates=True,
+    )
+    prep_prefix = fx["oof_request"]["prep_gcs_prefix"]
+    cohort = fx["cohort_id"]
+    target_map = {
+        "manifests": f"{prep_prefix}/manifests/{cohort}-w0-tree.json",
+        "oos": f"{prep_prefix}/oos/{cohort}-w0/tree.npz",
+        "universal_pt": f"universal/alstm/{cohort}-w0.pt",
+        "oof_evidence": f"{prep_prefix}/oof/{cohort}/w0/patchtst.evidence.json",
+        "fold_results": f"walk_forward/oof_cohorts/{cohort}/fold_results/w0.json",
+    }
+    target_rel = target_map[tamper_kind]
+    assert target_rel in fx["local_only_intermediate_paths"]
+    target_fp = fx["outbox_dir"] / target_rel
+    target_fp.write_bytes(target_fp.read_bytes() + b"TAMPERED")
+
+    exec_meta = ExecutionMetadata(
+        lock_sha256="2" * 64,
+        code_tar_sha256="3" * 64,
+        shim_sha256="4" * 64,
+        elapsed_s=10.0,
+        cu_delta=1.0,
+        producer_runtime=fx["runtime"],
+        gpu_type="A100",
+    )
+    with pytest.raises(VerificationError) as exc_info:
+        verify_oof_outbox(
+            outbox_dir=fx["outbox_dir"],
+            oof_request=fx["oof_request"],
+            expected_request_sha256=fx["oof_request_sha256"],
+            vm_sha256_manifest=fx["vm_manifest"],
+            code_tar_commit_sha=fx["producer_sha"],
+            execution_meta=exec_meta,
+            expected_producer_source_sha=fx["producer_sha"],
+            expected_producer_runtime=fx["runtime"],
+            staged_inputs_dir=fx["staged_dir"],
+            source_bucket=fx["bucket"],
+            repo_root=REPO_ROOT,
+        )
+    assert exc_info.value.code == "outbox_sha256_mismatch"
+
+
+@pytest.mark.parametrize(
+    "case_name,rel_template,expected_code",
+    [
+        ("stray_in_cohort_dir", "walk_forward/oof_cohorts/{cohort}/stray_unknown.json", "outbox_unreferenced_file"),
+        ("stray_in_oof_dir", "{prep}/oof/{cohort}/w0/rogue_unreferenced.json", "outbox_unreferenced_file"),
+        ("forbidden_serving", "universal/serving/active.json", "outbox_path_outside_allowed_prefix"),
+        ("unknown_universal_slug", "universal/rogue_model/v1.pt", "outbox_path_outside_allowed_prefix"),
+        ("tree_under_universal", "universal/lightgbm/v1.txt", "outbox_path_outside_allowed_prefix"),
+        ("prep_input_poison", "{prep}/prep/batch_0.npz", "outbox_path_outside_allowed_prefix"),
+        ("seq_input_poison", "{seq}/prep/batch_0.npz", "outbox_path_outside_allowed_prefix"),
+        ("other_seq_long_poison", "universal/sequence_long/runs/other/prep/batch_0.npz", "outbox_path_outside_allowed_prefix"),
+    ],
+)
+def test_cr2_oof_unknown_and_prep_sequence_paths_still_blocked(
+    tmp_path: Path,
+    case_name: str,
+    rel_template: str,
+    expected_code: str,
+) -> None:
+    """CR r2: Unknown/out-of-scope files AND prep/sequence input poison files are NEVER treated
+    as known intermediate files and MUST be rejected fail-closed."""
+    fx = _build_realistic_prep_and_seq_oof_fixture(
+        tmp_path / f"blk_{case_name}",
+        cohort_id=f"cohort-blk-{case_name}",
+        producer_sha=PRODUCER_SHA,
+        runtime=RUNTIME_A100,
+        include_expected_rows_in_request=False,
+        real_layout=True,
+        include_downstream_and_intermediates=True,
+    )
+    rel = rel_template.format(
+        cohort=fx["cohort_id"],
+        prep=fx["oof_request"]["prep_gcs_prefix"],
+        seq=fx["oof_request"]["sequence_gcs_prefix"],
+    )
+    raw = b'{"rogue": true}' if rel.endswith(".json") else (
+        make_valid_pt_bytes() if rel.endswith(".pt") else (
+            make_valid_lgbm_txt_bytes("LightGBM", "v1") if rel.endswith(".txt") else _make_poison_prep_npz(case_name)
+        )
+    )
+    fp = fx["outbox_dir"] / rel
+    fp.parent.mkdir(parents=True, exist_ok=True)
+    fp.write_bytes(raw)
+    fx["vm_manifest"]["files"][rel] = {"sha256": sha256_bytes(raw), "producer_runtime": fx["runtime"]}
+
+    exec_meta = ExecutionMetadata(
+        lock_sha256="2" * 64,
+        code_tar_sha256="3" * 64,
+        shim_sha256="4" * 64,
+        elapsed_s=10.0,
+        cu_delta=1.0,
+        producer_runtime=fx["runtime"],
+        gpu_type="A100",
+    )
+    with pytest.raises(VerificationError) as exc_info:
+        verify_oof_outbox(
+            outbox_dir=fx["outbox_dir"],
+            oof_request=fx["oof_request"],
+            expected_request_sha256=fx["oof_request_sha256"],
+            vm_sha256_manifest=fx["vm_manifest"],
+            code_tar_commit_sha=fx["producer_sha"],
+            execution_meta=exec_meta,
+            expected_producer_source_sha=fx["producer_sha"],
+            expected_producer_runtime=fx["runtime"],
+            staged_inputs_dir=fx["staged_dir"],
+            source_bucket=fx["bucket"],
+            repo_root=REPO_ROOT,
+        )
+    assert exc_info.value.code == expected_code
+
+
+def test_cr2_full_fit_real_layout_intermediates_publish_and_security_guards(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CR r2: Real-layout full_fit outbox containing runner intermediates (`manifests/`, `oos/`,
+    `frozen_models/`, `ic_tracking.json`, `ic_history/`, `training_call_journal/`, `meta/`):
+    - Passes `verify_full_fit_outbox`, `run_publish(upload=False/True)`, and `run_shadow_readback`.
+    - 0 GCS writes for all intermediate files; all intermediate files SHA-verified & listed in receipt.
+    - Tampered intermediate SHA -> `outbox_sha256_mismatch`.
+    - Unknown stray files & prep/sequence poison files -> blocked fail-closed!
+    """
+    cohort = "shadow-rehearsal-20261231-ff"
+    env = _make_base_env(tmp_path, target_is_shadow=True, monkeypatch=monkeypatch)
+    cfg = env["config"]
+
+    fx = build_full_fit_outbox_fixture(
+        tmp_path / "ff_fx",
+        cohort_id=cohort,
+        producer_sha=PRODUCER_SHA,
+        runtime=RUNTIME_A100,
+    )
+    # Give full_fit_request a realistic nested canonical prep prefix + sequence prefix (as in prod).
+    prep_prefix = "universal/canonical_adjusted_v6/test-ff-real"
+    seq_prefix = "universal/sequence_long/runs/test-ff-real"
+    ff_req = copy.deepcopy(fx["full_fit_request"])
+    ff_req["gcs_prefix"] = prep_prefix
+    ff_req["prep_gcs_prefix"] = prep_prefix
+    ff_req["sequence_gcs_prefix"] = seq_prefix
+    ff_req.pop("request_sha256", None)
+    ff_req_sha = compute_request_sha256(ff_req)
+    ff_req["request_sha256"] = ff_req_sha
+    fx["full_fit_request"] = ff_req
+    fx["full_fit_request_sha256"] = ff_req_sha
+
+    # Plant real full_fit runner intermediate files inside outbox + vm_sha256_manifest.
+    oos_buf = io.BytesIO()
+    np.savez_compressed(oos_buf, group=np.asarray("tree", dtype=str), y_test=np.asarray([0.02], dtype=float))
+    cand_ver = str(fx["terminal_payload"].get("candidate_version") or "v20261231")
+    intermediates: dict[str, bytes] = {
+        f"{prep_prefix}/manifests/{ff_req['run_id']}.json": json.dumps({"run_id": ff_req["run_id"]}).encode("utf-8"),
+        f"{prep_prefix}/oos/{cand_ver}/tree.npz": oos_buf.getvalue(),
+        f"{prep_prefix}/frozen_models/lightgbm/tmp.txt": make_valid_lgbm_txt_bytes("LightGBM", "tmp"),
+        f"{prep_prefix}/ic_tracking.json": json.dumps({"LightGBM": {"oos_ic": 0.05}}).encode("utf-8"),
+        f"{prep_prefix}/ic_history/2026-12.json": json.dumps({"month": "2026-12"}).encode("utf-8"),
+        f"training_call_journal/{ff_req['run_id']}.json": json.dumps({"run_id": ff_req["run_id"]}).encode("utf-8"),
+        "meta/rank_stacker.json": json.dumps({"status": "skipped"}).encode("utf-8"),
+    }
+    for rel, raw in intermediates.items():
+        fp = fx["outbox_dir"] / rel
+        fp.parent.mkdir(parents=True, exist_ok=True)
+        fp.write_bytes(raw)
+        fx["vm_manifest"]["files"][rel] = {"sha256": sha256_bytes(raw), "producer_runtime": RUNTIME_A100}
+
+    bucket = FakeGcsBucket()
+    store = FakeGcsStore(bucket)
+    req_path = f"walk_forward/oof_cohorts/{cohort}/full_fit/{fx['cutoff_date']}.{ff_req['run_id']}.request.json"
+    bucket.put_json(req_path, ff_req)
+    run_key = derive_run_key(cohort, "full_fit", ff_req_sha)
+
+    rdir = run_dir_for(cfg.runs_root, run_key)
+    rdir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    write_or_verify_target_lock(
+        rdir,
+        target="shadow",
+        cohort_id=cohort,
+        run_key=run_key,
+        request_kind="full_fit",
+        request_sha256=ff_req_sha,
+        request_path=req_path,
+        now_utc=FIXED_NOW,
+    )
+    sdir = saved_inputs_dir(rdir)
+    sdir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    req_bytes = json.dumps(ff_req, sort_keys=True).encode("utf-8")
+    atomic_write_bytes_0600(sdir / "request.json", req_bytes)
+    atomic_write_json_0600(
+        saved_inputs_manifest_path(rdir),
+        {
+            "schema_version": "r33-monthly-direct-saved-inputs-v1",
+            "cohort_id": cohort,
+            "run_key": run_key,
+            "request_kind": "full_fit",
+            "request_path": req_path,
+            "request_sha256": ff_req_sha,
+            "saved_request_file": "request.json",
+            "saved_request_bytes_sha256": sha256_bytes_hex(req_bytes),
+        },
+    )
+    atomic_write_json_0600(
+        rdir / "run.json",
+        {
+            "run_key": run_key,
+            "producer_source_sha": PRODUCER_SHA,
+            "lock_sha256": cfg.lock_sha256,
+            "code_tar_sha256": "c" * 64,
+            "shim_sha256": cfg.shim_sha256,
+            "elapsed_s": 1200.0,
+            "cu_delta": 4.5,
+        },
+    )
+    atomic_write_json_0600(rdir / "vm_sha256_manifest.json", fx["vm_manifest"])
+    import shutil
+
+    shutil.copytree(fx["outbox_dir"], rdir / "outbox")
+    bucket.write_calls.clear()
+
+    # 1. Dry-run -> 0 GCS writes
+    dry = run_publish(
+        cfg,
+        run_key=run_key,
+        upload=False,
+        requested_target="shadow",
+        gcs_store=store,
+        bucket=bucket,
+        discord_notifier=FakeDiscord(),
+        now_fn=lambda: FIXED_NOW,
+    )
+    assert dry.ok and dry.dry_run
+    assert bucket.write_calls == []
+
+    # 2. Live shadow publish -> uploads ONLY release artifacts + receipt + terminal; 0 writes for intermediates!
+    live = run_publish(
+        cfg,
+        run_key=run_key,
+        upload=True,
+        requested_target="shadow",
+        gcs_store=store,
+        bucket=bucket,
+        discord_notifier=FakeDiscord(),
+        now_fn=lambda: FIXED_NOW,
+    )
+    assert live.ok and not live.dry_run
+    uploaded_rel = {p[len(f"shadow/{cohort}/"):] for p in live.publish_result.uploaded_targets}
+    for rel, raw in intermediates.items():
+        assert rel not in uploaded_rel, f"full_fit intermediate must NOT be uploaded: {rel}"
+        assert f"shadow/{cohort}/{rel}" not in bucket.write_calls
+
+    receipt_doc = json.loads(live.receipt_path.read_text(encoding="utf-8"))
+    assert receipt_doc["local_only_intermediate_count"] == len(intermediates)
+    rec_map = {e["path"]: e for e in receipt_doc["local_only_intermediate_files"]}
+    assert set(rec_map) == set(intermediates)
+    for rel, raw in intermediates.items():
+        assert rec_map[rel]["sha256"] == sha256_bytes(raw)
+        assert rec_map[rel]["bytes"] == len(raw)
+        assert rel not in receipt_doc["file_sha256_map"]
+
+    # 3. shadow-readback passes on full_fit shadow objects!
+    rb = run_shadow_readback(
+        shadow_prefix=f"shadow/{cohort}",
+        cohort_id=cohort,
+        kind="full_fit",
+        repo_root=REPO_ROOT,
+        bucket=bucket,
+        full_fit_request=ff_req,
+    )
+    assert rb.ok, rb.to_dict()
+
+    # 4. Security guards: tampered intermediate SHA, stray unknown files, and prep/sequence poison ALL blocked!
+    exec_meta = ExecutionMetadata(
+        lock_sha256="2" * 64,
+        code_tar_sha256="3" * 64,
+        shim_sha256="4" * 64,
+        elapsed_s=10.0,
+        cu_delta=1.0,
+        producer_runtime=RUNTIME_A100,
+        gpu_type="A100",
+    )
+
+    # 4a. Tampered intermediate SHA -> outbox_sha256_mismatch
+    tamper_dir = tmp_path / "ff_tamper"
+    shutil.copytree(fx["outbox_dir"], tamper_dir)
+    first_int = next(iter(intermediates))
+    (tamper_dir / first_int).write_bytes(b"TAMPERED")
+    with pytest.raises(VerificationError) as exc_t:
+        verify_full_fit_outbox(
+            outbox_dir=tamper_dir,
+            full_fit_request=ff_req,
+            expected_request_sha256=ff_req_sha,
+            vm_sha256_manifest=fx["vm_manifest"],
+            execution_meta=exec_meta,
+            code_tar_commit_sha=PRODUCER_SHA,
+            expected_producer_runtime=RUNTIME_A100,
+            expected_gpu_type="A100",
+            repo_root=REPO_ROOT,
+        )
+    assert exc_t.value.code == "outbox_sha256_mismatch"
+
+    # 4b. Unknown stray files & prep/sequence poison inputs -> blocked fail-closed!
+    for label, bad_rel, bad_bytes, exp_code in (
+        ("stray_full_fit", f"walk_forward/oof_cohorts/{cohort}/full_fit/stray.json", b"{}", "outbox_unreferenced_file"),
+        ("stray_in_release_model_dir", "universal/lightgbm/rogue.json", b"{}", "outbox_unreferenced_file"),
+        ("unselected_model", "universal/dlinear/v1.pt", make_valid_pt_bytes(), "outbox_path_outside_allowed_prefix"),
+        ("forbidden_serving", "universal/serving/active.json", b"{}", "outbox_path_outside_allowed_prefix"),
+        ("prep_poison", f"{prep_prefix}/prep/batch_0.npz", _make_poison_prep_npz("ff_prep"), "outbox_path_outside_allowed_prefix"),
+        ("seq_poison", f"{seq_prefix}/prep/batch_0.npz", _make_poison_sequence_npz("ff_seq"), "outbox_path_outside_allowed_prefix"),
+    ):
+        case_dir = tmp_path / f"ff_blk_{label}"
+        shutil.copytree(fx["outbox_dir"], case_dir)
+        bp = case_dir / bad_rel
+        bp.parent.mkdir(parents=True, exist_ok=True)
+        bp.write_bytes(bad_bytes)
+        bad_vm = copy.deepcopy(fx["vm_manifest"])
+        bad_vm["files"][bad_rel] = {"sha256": sha256_bytes(bad_bytes), "producer_runtime": RUNTIME_A100}
+        with pytest.raises(VerificationError) as exc_b:
+            verify_full_fit_outbox(
+                outbox_dir=case_dir,
+                full_fit_request=ff_req,
+                expected_request_sha256=ff_req_sha,
+                vm_sha256_manifest=bad_vm,
+                execution_meta=exec_meta,
+                code_tar_commit_sha=PRODUCER_SHA,
+                expected_producer_runtime=RUNTIME_A100,
+                expected_gpu_type="A100",
+                repo_root=REPO_ROOT,
+            )
+        assert exc_b.value.code == exp_code, f"{label}: got {exc_b.value.code}, expected {exp_code}"

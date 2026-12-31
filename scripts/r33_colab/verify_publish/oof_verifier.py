@@ -41,24 +41,31 @@ from .common import (
     canonical_oof_cohort_prefix,
     canonical_oof_execution_receipt_path,
     canonical_oof_manifest_path,
+    derive_runner_intermediate_prefixes,
     ensure_controller_on_sys_path,
+    is_forbidden_outbox_path,
     is_hex40,
     normalize_allowed_prefix,
     normalize_commit_sha,
     normalize_producer_runtime,
     normalize_rel_path,
+    normalize_sha256,
+    partition_verified_outbox_paths,
     scoped_source_sha,
     sha256_bytes,
     stamp_oof_manifest_producer,
     validate_cohort_id,
-    validate_outbox_upload_scope,
     validate_published_oof_manifest_bytes,
     verify_authorized_request,
     verify_outbox_sha256_manifest,
     verify_uniform_producer_runtime,
     write_execution_receipt,
 )
-from .artifact_gate import load_oof_npz
+from .artifact_gate import (
+    load_oof_npz,
+    validate_artifact_extension,
+    validate_outbox_artifact_formats,
+)
 
 _CANCEL_REASON_TOKENS = ("tail_cap", "cancel", "budget_exceeded", "timeout")
 
@@ -86,6 +93,7 @@ class VerifiedOofOutbox:
     challenger_models: tuple[str, ...]
     rows_per_family: dict[str, int]
     rows_per_challenger: dict[str, int]
+    local_only_intermediate_files: tuple[dict[str, Any], ...] = ()
     receipt_output_path: Path | None = None
     warnings: tuple[str, ...] = ()
     sequence_verification_mode: str = "not_applicable"
@@ -258,13 +266,147 @@ def _normalize_challenger_names(
     return tuple(sorted(resolved))
 
 
-def _derive_oof_allowed_prefixes(oof_request: Mapping[str, Any], cohort_id: str) -> tuple[str, ...]:
+def _derive_oof_allowed_prefixes(
+    oof_request: Mapping[str, Any],
+    cohort_id: str,
+    *,
+    prep_gcs_prefix: str | None = None,
+    repo_root: Path | None = None,
+) -> tuple[str, ...]:
+    """Derive strict upload-allowed GCS prefixes for OOF from verified request & roster.
+
+    Includes:
+    - `walk_forward/oof_cohorts/<cohort_id>/` (manifest.json, execution_receipt.json, legacy fold paths)
+    - `{prep_gcs_prefix}/oof/<cohort_id>/` (real Colab/Modal OOF `.npz` layout written by `oof_lineage.py`)
+    - `{prep_gcs_prefix}/frozen_models/` (latest-window tree artifacts/metadata verified by
+      `walk_forward.py:_oof_forward_parent_contract`)
+    - `universal/<non_tree_slug>/` (latest-window TabM/GNN artifacts/metadata verified by
+      `walk_forward.py:_oof_forward_parent_contract` + all-fold ModernNCA/MASTER metadata JSONs
+      read by `r33_full_fit_epochs.resolve_fold_early_stop_epochs`)
+    - Optional `artifact_gcs_prefix` / `output_gcs_prefix` when explicitly carried by request.
+
+    Prep/sequence input paths (`{prep}/prep/`, `{seq}/`, `universal/sequence_long/`) and forbidden
+    serving/registry prefixes are NEVER included.
+    """
+    from scripts.r33_colab.shim.run_job import NON_TREE_UNIVERSAL_SLUGS, derive_model_slugs_from_roster
+
     prefixes: list[str] = [canonical_oof_cohort_prefix(cohort_id)]
+    raw_prep = prep_gcs_prefix if prep_gcs_prefix is not None else oof_request.get("prep_gcs_prefix")
+    if raw_prep is not None and str(raw_prep).strip():
+        clean_prep = normalize_rel_path(str(raw_prep).strip().rstrip("/"))
+        clean_cohort = validate_cohort_id(cohort_id)
+        prefixes.append(normalize_allowed_prefix(f"{clean_prep}/oof/{clean_cohort}"))
+        prefixes.append(normalize_allowed_prefix(f"{clean_prep}/frozen_models"))
+    if repo_root is not None:
+        _, non_tree_slugs = derive_model_slugs_from_roster(repo_root=repo_root)
+    else:
+        non_tree_slugs = NON_TREE_UNIVERSAL_SLUGS
+    for slug in non_tree_slugs:
+        prefixes.append(normalize_allowed_prefix(f"universal/{slug}"))
     for key in ("artifact_gcs_prefix", "output_gcs_prefix"):
         raw = oof_request.get(key)
         if raw is not None and str(raw).strip():
             prefixes.append(normalize_allowed_prefix(str(raw)))
     return tuple(sorted(set(prefixes)))
+
+
+def _collect_oof_downstream_referenced_paths(
+    *,
+    windows: list[dict[str, Any]],
+    family_models: tuple[str, ...],
+    challenger_models: tuple[str, ...],
+    mac_sha_map: Mapping[str, str],
+) -> set[str]:
+    """Collect manifest-declared non-OOF paths required by official monthly downstream steps.
+
+    Verified downstream GCS consumers (Card #1066 CR r2 audit):
+    1. `ml-controller/routers/walk_forward.py:4128-4129` (`_oof_forward_parent_contract`):
+       latest window's `tree_result.artifact_registrations[model].{gcs_path, metadata_path}`
+       for tree models (`LightGBM`, `XGBoost`, `ExtraTrees`).
+    2. `ml-controller/routers/walk_forward.py:4139-4140` (`_oof_forward_parent_contract`):
+       latest window's `{TabM,GNN}_result.{artifact_path, metadata_path}`.
+    3. `ml-controller/services/r33_full_fit_epochs.py:258-288,463-475`
+       (`resolve_fold_early_stop_epochs`, called by `r33_monthly_lifecycle.py:1807,1861`):
+       every window's `metadata_path` for every `ModernNCA` / `MASTER` family & challenger alias.
+    """
+    from services import r33_full_fit_epochs
+
+    extra_refs: set[str] = set()
+
+    def _require_downstream_path(raw_path: Any, *, label: str, expected_checksum: Any = None) -> None:
+        cleaned = str(raw_path or "").strip()
+        if not cleaned:
+            return
+        norm = normalize_rel_path(cleaned)
+        if norm not in mac_sha_map:
+            raise VerificationError(
+                "oof_downstream_artifact_not_in_outbox",
+                f"Downstream-required manifest artifact {label} ({norm!r}) is missing from verified VM outbox manifest",
+                details={"label": label, "path": norm},
+            )
+        if expected_checksum is not None and str(expected_checksum).strip():
+            exp_sha = normalize_sha256(expected_checksum, field_name=f"{label}_checksum")
+            if mac_sha_map[norm] != exp_sha:
+                raise VerificationError(
+                    "oof_downstream_artifact_checksum_mismatch",
+                    f"Downstream-required artifact {label} ({norm!r}) sha256 mismatch",
+                    details={"label": label, "path": norm, "disk_sha256": mac_sha_map[norm], "manifest_sha256": exp_sha},
+                )
+        extra_refs.add(norm)
+
+    if windows:
+        latest = max(windows, key=lambda row: int(row.get("window_id") or 0))
+        latest_fid = f"w{latest['window_id']}"
+        tree_res = latest.get("tree_result") if isinstance(latest.get("tree_result"), Mapping) else {}
+        tree_regs = (
+            tree_res.get("artifact_registrations")
+            if isinstance(tree_res.get("artifact_registrations"), Mapping)
+            else {}
+        )
+        for model_name in ("LightGBM", "XGBoost", "ExtraTrees"):
+            if model_name not in family_models:
+                continue
+            reg = tree_regs.get(model_name)
+            if not isinstance(reg, Mapping):
+                continue
+            _require_downstream_path(
+                reg.get("gcs_path") or reg.get("artifact_path"),
+                label=f"latest_tree_artifact:{latest_fid}:{model_name}",
+                expected_checksum=reg.get("checksum"),
+            )
+            _require_downstream_path(
+                reg.get("metadata_path"),
+                label=f"latest_tree_metadata:{latest_fid}:{model_name}",
+            )
+
+        for model_name in ("TabM", "GNN"):
+            if model_name not in family_models:
+                continue
+            res = latest.get(f"{model_name}_result")
+            if not isinstance(res, Mapping):
+                continue
+            _require_downstream_path(
+                res.get("artifact_path"),
+                label=f"latest_core_artifact:{latest_fid}:{model_name}",
+                expected_checksum=res.get("checksum"),
+            )
+            _require_downstream_path(
+                res.get("metadata_path"),
+                label=f"latest_core_metadata:{latest_fid}:{model_name}",
+            )
+
+    epoch_aliases = r33_full_fit_epochs.applicable_aliases((*family_models, *challenger_models))
+    for alias in epoch_aliases:
+        for window in windows:
+            fid = f"w{window['window_id']}"
+            meta_path, _err = r33_full_fit_epochs._window_metadata_path(window, alias)
+            if meta_path:
+                _require_downstream_path(
+                    meta_path,
+                    label=f"fold_early_stop_metadata:{fid}:{alias}",
+                )
+
+    return extra_refs
 
 
 def verify_oof_outbox(
@@ -471,15 +613,56 @@ def verify_oof_outbox(
             f"OOF manifest {norm_manifest_path!r} is missing from verified outbox files",
         )
 
-    # 1b. Early prefix whitelist + M7 Artifact Format Gate (B2 & M7):
+    # 1b. Early prefix whitelist + prep/sequence poison barrier + M7 Artifact Format Gate (B2 & M7):
     # Runs BEFORE any ml-controller validator or prep/sequence reader touches any files
-    # (blocks out-of-scope files, dtype=object .npz, and forbidden extensions).
-    allowed_prefixes = _derive_oof_allowed_prefixes(oof_request, req_cohort_id)
-    validate_outbox_upload_scope(
-        mac_sha_map.keys(),
-        allowed_prefixes=allowed_prefixes,
-        outbox_dir=outbox_dir,
+    # (blocks out-of-scope files, prep/sequence input poison files, dtype=object .npz, and forbidden extensions).
+    allowed_prefixes = _derive_oof_allowed_prefixes(
+        oof_request,
+        req_cohort_id,
+        prep_gcs_prefix=req_prep_prefix,
+        repo_root=repo_root,
     )
+    runner_allowed_prefixes = derive_runner_intermediate_prefixes(
+        run_mode="oof",
+        cohort_id=req_cohort_id,
+        prep_gcs_prefix=req_prep_prefix,
+        window_ids=req_window_ids,
+        repo_root=repo_root,
+    )
+    early_outside: list[str] = []
+    cohort_prefix = canonical_oof_cohort_prefix(req_cohort_id)
+    oof_data_prefix = f"{req_prep_prefix}/oof/{req_cohort_id}/"
+    early_format_paths: list[str] = []
+    for rel_path in sorted(mac_sha_map.keys()):
+        if is_forbidden_outbox_path(
+            rel_path,
+            prep_gcs_prefix=req_prep_prefix,
+            sequence_gcs_prefix=req_seq_prefix,
+        ):
+            early_outside.append(rel_path)
+            continue
+        in_upload = any(rel_path.startswith(pfx) for pfx in allowed_prefixes)
+        in_runner = any(
+            (rel_path.startswith(p) if p.endswith("/") else rel_path == p)
+            for p in runner_allowed_prefixes
+        )
+        if not (in_upload or in_runner):
+            early_outside.append(rel_path)
+            continue
+        validate_artifact_extension(rel_path)
+        if rel_path == norm_manifest_path or (
+            rel_path.endswith(".npz")
+            and (rel_path.startswith(cohort_prefix) or rel_path.startswith(oof_data_prefix))
+        ):
+            early_format_paths.append(rel_path)
+    if early_outside:
+        raise VerificationError(
+            "outbox_path_outside_allowed_prefix",
+            f"Outbox contains file(s) outside allowed GCS prefixes: {early_outside}",
+            details={"disallowed_paths": early_outside, "allowed_prefixes": list(allowed_prefixes)},
+        )
+    if early_format_paths:
+        validate_outbox_artifact_formats(outbox_dir, early_format_paths)
 
     # 2. Point GCS shim/adapter at local outbox (+ optional read-only staged inputs for prep/manifest.json).
     # CRITICAL (Card #1066 CR r1 Must-Fix 1): `inputs_read_bucket` used to derive expected rows/keys
@@ -954,13 +1137,33 @@ def verify_oof_outbox(
             else None
         )
 
-    # 10b. Strict reference check (B2): reject ANY unreferenced stray file in outbox!
+    # 10a. Collect manifest-declared downstream-required artifacts (latest tree frozen_models,
+    # latest TabM/GNN universal artifacts/metadata, and all-fold ModernNCA/MASTER metadata JSONs).
+    active_challenger_names = tuple(sorted({ch_name for _, ch_name, _ in challenger_artifact_paths}))
+    referenced_paths.update(
+        _collect_oof_downstream_referenced_paths(
+            windows=windows,
+            family_models=family_models,
+            challenger_models=active_challenger_names,
+            mac_sha_map=mac_sha_map,
+        )
+    )
+
+    # 10b. Partition verified outbox files into:
+    # - Publish bucket (`referenced_paths`): uploaded & verified with full M7 Artifact Format Gate.
+    # - Known local-only intermediate bucket: SHA-verified, listed in receipt, NOT uploaded.
+    # - Anything in NEITHER bucket (or any prep/sequence input path): REJECTED fail-closed!
     frozen_referenced = frozenset(referenced_paths)
-    validate_outbox_upload_scope(
-        mac_sha_map.keys(),
-        allowed_prefixes=allowed_prefixes,
-        referenced_paths=frozen_referenced,
+    publish_sha_map, local_only_intermediate_files = partition_verified_outbox_paths(
+        mac_sha_map,
         outbox_dir=outbox_dir,
+        run_mode="oof",
+        cohort_id=req_cohort_id,
+        prep_gcs_prefix=req_prep_prefix,
+        sequence_gcs_prefix=req_seq_prefix,
+        allowed_upload_prefixes=allowed_prefixes,
+        referenced_paths=frozen_referenced,
+        runner_allowed_prefixes=runner_allowed_prefixes,
     )
 
     # If ANY npz carries producer_runtime, require ALL npz files to carry the same uniform runtime.
@@ -1307,7 +1510,7 @@ def verify_oof_outbox(
 
     vm_manifest_sha256 = mac_sha_map[norm_manifest_path]
     published_manifest_sha256 = sha256_bytes(published_manifest_bytes)
-    published_file_sha_map = dict(mac_sha_map)
+    published_file_sha_map = dict(publish_sha_map)
     published_file_sha_map[norm_manifest_path] = published_manifest_sha256
 
     # 12. Build (and optionally write) deterministic execution_receipt.json (B1 & B3).
@@ -1316,6 +1519,7 @@ def verify_oof_outbox(
         producer_runtime=uniform_runtime,
         execution_meta=execution_meta,
         file_sha256_map=published_file_sha_map,
+        local_only_intermediate_files=local_only_intermediate_files,
         request_sha256=verified_request_sha256,
         cohort_id=actual_cohort_id,
         manifest_checksum=published_manifest_checksum,
@@ -1363,6 +1567,7 @@ def verify_oof_outbox(
         challenger_models=challenger_models,
         rows_per_family=rows_per_family,
         rows_per_challenger=rows_per_challenger,
+        local_only_intermediate_files=local_only_intermediate_files,
         receipt_output_path=Path(receipt_output_path).resolve() if receipt_output_path is not None else None,
         warnings=tuple(dict.fromkeys(verification_warnings)),
         sequence_verification_mode=sequence_verification_mode,

@@ -767,7 +767,8 @@ class PsycopgPgTransport:
         self._domain = _assert_valid_domain(domain)
 
     @contextlib.contextmanager
-    def _acquire_conn(self) -> Iterator[Any]:
+    def _acquire_conn(self, *, force_fresh: bool = False) -> Iterator[Any]:
+        del force_fresh
         if self._conn is not None:
             yield self._conn
             return
@@ -832,7 +833,11 @@ class PsycopgPgTransport:
 
     @contextlib.contextmanager
     def _client_socket_deadline(self, conn: Any, timeout: float) -> Iterator[threading.Event]:
-        """Enforce a client-side socket close deadline at `timeout + 1.0s` (CR r1 #4)."""
+        """Enforce a client-side socket close deadline at `timeout + 1.0s` (CR r1 #4 + CR r2 SA #4).
+
+        If the deadline fired (even if the response arrived right after `shutdown`), close `conn`
+        in `finally` so a shut-down socket is NEVER returned to the connection pool.
+        """
         timed_out = threading.Event()
         deadline_s = max(0.05, float(timeout) + 1.0)
         timer = threading.Timer(deadline_s, self._abort_stalled_connection, args=(conn, timed_out))
@@ -842,6 +847,21 @@ class PsycopgPgTransport:
             yield timed_out
         finally:
             timer.cancel()
+            if timed_out.is_set():
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    @staticmethod
+    def _is_retryable_read_disconnect(code: str) -> bool:
+        """SA Ruling #3 (Card #1057 CR r2): retry ONCE on a fresh connection ONLY for read
+        failures caused by a dropped/broken connection — never on writes or SQL errors."""
+        return (
+            code in ("connect_failed", "query_failed")
+            or code.startswith("pg_08")
+            or code.startswith("pg_57P")
+        )
 
     def query(
         self,
@@ -852,23 +872,31 @@ class PsycopgPgTransport:
         statement_id: str = "",
     ) -> list[dict[str, Any]]:
         timeout_ms = max(1, int(timeout * 1000))
-        with self._acquire_conn() as conn:
-            with self._client_socket_deadline(conn, timeout) as timed_out:
-                try:
-                    with self._open_raw_cursor(conn) as cur:
-                        cur.execute(f"SET LOCAL statement_timeout = {timeout_ms}")
-                        cur.execute(sql, tuple(params) if params else None)
-                        rows = self._cursor_rows(cur)
-                    conn.commit()
-                    return rows
-                except Exception as exc:
-                    if not timed_out.is_set():
+        max_attempts = 2 if self._conn is None else 1
+        for attempt in range(max_attempts):
+            try:
+                with self._acquire_conn(force_fresh=(attempt > 0)) as conn:
+                    with self._client_socket_deadline(conn, timeout) as timed_out:
                         try:
-                            conn.rollback()
-                        except Exception:
-                            pass
-                    code = "client_socket_timeout" if timed_out.is_set() else _classify_pg_error_code(exc)
-                    raise PgExecutionError(code, self._domain, statement_id) from None
+                            with self._open_raw_cursor(conn) as cur:
+                                cur.execute(f"SET LOCAL statement_timeout = {timeout_ms}")
+                                cur.execute(sql, tuple(params) if params else None)
+                                rows = self._cursor_rows(cur)
+                            conn.commit()
+                            return rows
+                        except Exception as exc:
+                            if not timed_out.is_set():
+                                try:
+                                    conn.rollback()
+                                except Exception:
+                                    pass
+                            code = "client_socket_timeout" if timed_out.is_set() else _classify_pg_error_code(exc)
+                            raise PgExecutionError(code, self._domain, statement_id) from None
+            except PgExecutionError as exc:
+                if attempt + 1 < max_attempts and self._is_retryable_read_disconnect(exc.code):
+                    continue
+                raise
+        raise PgExecutionError("query_failed", self._domain, statement_id)
 
     def execute(
         self,

@@ -15,13 +15,17 @@ Contracts (SPEC §3.4, §3.8, §3.9; SECURITY_REVIEW S-B, S-C, S-F):
 """
 from __future__ import annotations
 
+import contextlib
+import ctypes
 import json
 import os
 import re
+import socket
+import threading
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Iterator, Mapping
 
 VALID_CONNECT_MODES = frozenset({"unix_socket", "private_ip"})
 VALID_AUTH_MODES = frozenset({"iam", "password_file"})
@@ -398,6 +402,61 @@ def build_connect_kwargs(
     return kwargs, set_role
 
 
+def _abort_stalled_connect_socket(conn: Any, timed_out: threading.Event) -> None:
+    """Client-side watchdog for post-auth session setup (`SELECT current_user` / `SET ROLE` / `commit`).
+
+    `connect_timeout` only bounds TCP + authentication handshake; if Cloud SQL / proxy blackholes
+    packets during post-auth role setup, POSIX `shutdown(fd, SHUT_RDWR)` unblocks libpq immediately
+    without closing the fd out from under libpq. Kept self-contained in `pg_mirror/connect.py` so
+    `services/` never imports `pg_mirror`.
+    """
+    timed_out.set()
+    fileno_fn = getattr(conn, "fileno", None)
+    if callable(fileno_fn):
+        try:
+            fd = fileno_fn()
+            if isinstance(fd, int) and fd >= 0:
+                try:
+                    libc = ctypes.CDLL(None)
+                    libc.shutdown(ctypes.c_int(fd), ctypes.c_int(socket.SHUT_RDWR))
+                    return
+                except Exception:
+                    pass
+        except Exception:
+            pass
+    cancel_fn = getattr(conn, "cancel", None)
+    if callable(cancel_fn):
+        try:
+            cancel_fn()
+        except Exception:
+            pass
+    close_fn = getattr(conn, "close", None)
+    if callable(close_fn):
+        try:
+            close_fn()
+        except Exception:
+            pass
+
+
+@contextlib.contextmanager
+def _connect_setup_deadline(conn: Any, connect_timeout_s: float) -> Iterator[threading.Event]:
+    """Enforce a client-side socket deadline at `connect_timeout + 1.0s` for post-auth setup."""
+    timed_out = threading.Event()
+    deadline_s = max(0.05, float(connect_timeout_s) + 1.0)
+    timer = threading.Timer(deadline_s, _abort_stalled_connect_socket, args=(conn, timed_out))
+    timer.daemon = True
+    timer.start()
+    try:
+        yield timed_out
+    finally:
+        timer.cancel()
+        if timed_out.is_set():
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
 def connect(
     *,
     env: Mapping[str, str] | None = None,
@@ -416,6 +475,7 @@ def connect(
     if resolved_purpose not in VALID_SESSION_PURPOSES:
         raise PgMirrorConnectError("invalid_session_purpose")
     kwargs, set_role = build_connect_kwargs(env, token_provider=token_provider)
+    connect_timeout_s = float(kwargs.get("connect_timeout", 5))
 
     if psycopg_connect is None:
         try:
@@ -427,17 +487,22 @@ def connect(
         connector = psycopg_connect
 
     conn: Any = None
+    setup_timed_out: threading.Event | None = None
     try:
         conn = connector(**kwargs, autocommit=False)
         if set_role:
-            with conn.cursor() as cur:
-                cur.execute("SELECT current_user")
-                row = cur.fetchone()
-                current = row[0] if row else None
-                if current != set_role:
-                    cur.execute(f'SET ROLE "{set_role}"')
-                    apply_role_session_settings(cur, set_role, purpose=resolved_purpose)
-            conn.commit()
+            with _connect_setup_deadline(conn, connect_timeout_s) as timed_out:
+                setup_timed_out = timed_out
+                with conn.cursor() as cur:
+                    cur.execute("SELECT current_user")
+                    row = cur.fetchone()
+                    current = row[0] if row else None
+                    if current != set_role:
+                        cur.execute(f'SET ROLE "{set_role}"')
+                        apply_role_session_settings(cur, set_role, purpose=resolved_purpose)
+                conn.commit()
+            if timed_out.is_set():
+                raise PgMirrorConnectError("timeout")
         return conn
     except PgMirrorConnectError:
         if conn is not None:
@@ -459,6 +524,8 @@ def connect(
                 conn.close()
             except Exception:
                 pass
+        if setup_timed_out is not None and setup_timed_out.is_set():
+            raise PgMirrorConnectError("timeout") from None
         sqlstate = getattr(exc, "sqlstate", None)
         if isinstance(sqlstate, str) and len(sqlstate) == 5:
             raise PgMirrorConnectError(f"pg_{sqlstate}") from None

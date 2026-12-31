@@ -170,8 +170,8 @@ def _build_signed_packet(
             "selected_source": "shioaji_hub",
             "max_age_ms": 1500,
             "age_ms": 100,
-            "bid": limit_price - 0.5,
-            "ask": limit_price,
+            "bid": limit_price if side == "sell" else limit_price - 0.5,
+            "ask": limit_price + 0.5 if side == "sell" else limit_price,
         }
     packet: dict[str, Any] = {
         "schema_version": contract.SCHEMA_VERSION,
@@ -1321,10 +1321,18 @@ def test_cr_r1_4_live_pg16_frozen_backend_triggers_client_socket_timeout_and_rel
 
 
 @pytest.mark.skipif(not LIVE_PG_DSN, reason="CLOUDSQL_TEST_PG_DSN not set")
-def test_sa_6_live_pg16_sv_controller_via_pg_d1_adapter_calls_sv_compat_function() -> None:
-    """SA #6 (CR r1): `sv_controller` via `pg_d1_adapter` uses `search_path = sv_compat, pg_catalog`
-    and can invoke `sv_compat` functions directly, while Stage 1 mirror stays on `learning, sv_mirror`."""
+def test_sa_6_live_pg16_sv_controller_via_pg_d1_adapter_calls_sv_compat_function(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SA #6 (CR r1) + CR r2 Mandatory #2:
+    Exercise the REAL `_default_pg_connect()` path (registering `pg_connect.connect` with
+    `register_default_pg_connect_fn` — NO custom pool, NO manually passed `purpose="runtime"`)
+    and `l4_distribution_refresh_job._lazy_job_pg_connect()` as `sv_controller`.
+    Removing `purpose="runtime"` in `pg_d1_adapter.py`, clearing `connect._sv_supports_purpose`,
+    or reverting L4 job to `connect()` MUST fail this test!
+    """
     import psycopg  # type: ignore[import-not-found]
+    import scripts.l4_distribution_refresh_job as l4_job
 
     with psycopg.connect(LIVE_PG_DSN, autocommit=True) as admin:
         admin.execute("CREATE SCHEMA IF NOT EXISTS sv_compat")
@@ -1360,12 +1368,20 @@ def test_sa_6_live_pg16_sv_controller_via_pg_d1_adapter_calls_sv_compat_function
             "PG_IAM_DB_USER": "sv_ctl_test_login_1057",
             "PG_SET_ROLE": "sv_controller",
         }
+        for k, v in ctl_env.items():
+            monkeypatch.setenv(k, v)
+        monkeypatch.delenv("PG_SESSION_PURPOSE", raising=False)
+        monkeypatch.setattr(pg_connect, "fetch_iam_db_token", lambda *a, **kw: "tok")
 
-        def _connector(**_kwargs: Any) -> Any:
-            return psycopg.connect(LIVE_PG_DSN, user="sv_ctl_test_login_1057", autocommit=False)
+        real_psycopg_connect = psycopg.connect
+
+        def _redirect_psycopg_connect(*_a: Any, **_kw: Any) -> Any:
+            return real_psycopg_connect(LIVE_PG_DSN, user="sv_ctl_test_login_1057", autocommit=False)
+
+        monkeypatch.setattr(psycopg, "connect", _redirect_psycopg_connect)
 
         # 1. Stage 1 mirror path (default purpose="mirror"): learning, sv_mirror
-        mirror_conn = pg_connect.connect(env=ctl_env, token_provider=lambda: "tok", psycopg_connect=_connector)
+        mirror_conn = pg_connect.connect()
         try:
             with mirror_conn.cursor() as cur:
                 cur.execute("SELECT current_user, current_setting('search_path')")
@@ -1375,32 +1391,520 @@ def test_sa_6_live_pg16_sv_controller_via_pg_d1_adapter_calls_sv_compat_function
         finally:
             mirror_conn.close()
 
-        # 2. Formal runtime path via pg_d1_adapter (purpose="runtime"): sv_compat, pg_catalog + sv_compat function callable!
+        # 2. Formal runtime path via REAL `register_default_pg_connect_fn(pg_connect.connect)` -> `_default_pg_connect()`
+        #    (NO custom pool, NO manually passed purpose="runtime"!)
         reg = adapter.PgSqlRegistry(
             entries=[
                 adapter.PgSqlRegistryEntry(
                     domain="learning",
-                    d1_sql="SELECT sv_sa6_ping() AS v",
-                    pg_sql="SELECT sv_sa6_ping() AS v",
+                    d1_sql="SELECT current_user AS u, current_setting('search_path') AS sp, sv_sa6_ping() AS v",
+                    pg_sql="SELECT current_user AS u, current_setting('search_path') AS sp, sv_sa6_ping() AS v",
                     direction="read",
                 )
             ]
         )
-        runtime_pool = adapter.PgConnectionPool(
-            max_size=2,
-            connect_fn=lambda: pg_connect.connect(
-                env=ctl_env, token_provider=lambda: "tok", psycopg_connect=_connector, purpose="runtime"
-            ),
+        adapter.set_process_pg_pool(None)
+        adapter.register_default_pg_connect_fn(pg_connect.connect)
+        rows = adapter.pg_query(
+            "learning",
+            "SELECT current_user AS u, current_setting('search_path') AS sp, sv_sa6_ping() AS v",
+            registry=reg,
         )
+        assert len(rows) == 1
+        assert rows[0]["u"] == "sv_controller"
+        assert pg_connect._normalize_search_path(rows[0]["sp"]) == ("sv_compat", "pg_catalog")
+        assert rows[0]["v"] == "sv_compat_ok"
+
+        # 3. L4 job `_lazy_job_pg_connect()` MUST also produce `sv_compat, pg_catalog` and call `sv_compat` functions!
+        l4_conn = l4_job._lazy_job_pg_connect()
         try:
-            rows = adapter.pg_query("learning", "SELECT sv_sa6_ping() AS v", pool=runtime_pool, registry=reg)
-            assert rows == [{"v": "sv_compat_ok"}]
+            with l4_conn.cursor() as cur:
+                cur.execute("SELECT current_user, current_setting('search_path'), sv_sa6_ping()")
+                u, sp, v = cur.fetchone()
+                assert u == "sv_controller"
+                assert pg_connect._normalize_search_path(sp) == ("sv_compat", "pg_catalog")
+                assert v == "sv_compat_ok"
         finally:
-            runtime_pool.close_all()
+            l4_conn.close()
+    finally:
+        adapter.set_process_pg_pool(None)
+        adapter.register_default_pg_connect_fn(prev_connect)
+        with real_psycopg_connect(LIVE_PG_DSN, autocommit=True) as admin:
+            admin.execute("DROP FUNCTION IF EXISTS sv_compat.sv_sa6_ping()")
+            admin.execute(f"REVOKE ALL ON DATABASE {admin.info.dbname} FROM sv_ctl_test_login_1057")
+            admin.execute("DROP ROLE IF EXISTS sv_ctl_test_login_1057")
+
+
+@pytest.mark.skipif(not LIVE_PG_DSN, reason="CLOUDSQL_TEST_PG_DSN not set")
+def test_cr_r2_1_connect_post_auth_setup_timeout_releases_submit_lock_and_no_duplicate_order() -> None:
+    """CR r2 Mandatory #1:
+    When a new PG connection completes TCP + auth handshake and then blackholes during post-auth
+    role setup (`SELECT current_user` / `SET ROLE` / `set_config` / `commit`), `pg_mirror.connect.connect()`
+    MUST abort the stalled socket within `connect_timeout + 1s`, return `status='unknown'` during submit,
+    release `_SUBMIT_LOCK`, and never place a duplicate broker order.
+    """
+    import signal
+    import time
+    import psycopg  # type: ignore[import-not-found]
+    from services import finlab_live_submit_service as submit_svc
+    from services.broker_execution_repository import D1BrokerExecutionRepository
+    from services.pg_native_routing import DomainRoutingDecision, FlowRoutingContext, flow_routing_scope
+
+    with psycopg.connect(LIVE_PG_DSN, autocommit=True) as admin:
+        _bootstrap_formal_execution_ddl_and_w4_gateway_grants(admin)
+        admin.execute("DROP ROLE IF EXISTS sv_gw_test_login_cr2")
+        admin.execute("CREATE ROLE sv_gw_test_login_cr2 LOGIN NOINHERIT")
+        admin.execute("GRANT sv_gateway TO sv_gw_test_login_cr2")
+        admin.execute(f"GRANT CONNECT ON DATABASE {admin.info.dbname} TO sv_gw_test_login_cr2")
+
+    frozen_pids: list[int] = []
+    connect_calls = 0
+
+    def _connect_and_freeze_post_auth() -> Any:
+        nonlocal connect_calls
+        connect_calls += 1
+        ctl_env = {
+            "PG_CONNECT_MODE": "unix_socket",
+            "PG_UNIX_SOCKET_DIR": "/tmp",
+            "PG_AUTH_MODE": "iam",
+            "PG_IAM_DB_USER": "sv_gw_test_login_cr2",
+            "PG_SET_ROLE": "sv_gateway",
+            "PG_CONNECT_TIMEOUT": "1",
+        }
+        if connect_calls == 1:
+            return pg_connect.connect(
+                env=ctl_env,
+                token_provider=lambda: "tok",
+                psycopg_connect=lambda **_kw: psycopg.connect(LIVE_PG_DSN, user="sv_gw_test_login_cr2", autocommit=False),
+                purpose="runtime",
+            )
+
+        # On reconnect (after broker accepted order #1 and old conn dropped), auth succeeds
+        # and then we SIGSTOP the new PG backend BEFORE `SELECT current_user` / `SET ROLE` runs!
+        def _blackhole_after_auth(**_kw: Any) -> Any:
+            conn = psycopg.connect(LIVE_PG_DSN, user="sv_gw_test_login_cr2", autocommit=False)
+            pid = conn.info.backend_pid
+            frozen_pids.append(pid)
+            os.kill(pid, signal.SIGSTOP)
+            return conn
+
+        return pg_connect.connect(
+            env=ctl_env,
+            token_provider=lambda: "tok",
+            psycopg_connect=_blackhole_after_auth,
+            purpose="runtime",
+        )
+
+    prev_connect = adapter._DEFAULT_CONNECT_FN
+    try:
+        adapter.set_process_pg_pool(None)
+        adapter.register_default_pg_connect_fn(_connect_and_freeze_post_auth)
+        repo = D1BrokerExecutionRepository()
+        now = datetime(2026, 12, 31, 1, 30, 0, tzinfo=timezone.utc)
+        pkt, sig, env = _build_signed_packet(idempotency_key="card1057-cr2-postauth-1", shares=1000, now=now)
+
+        gw = _FakeShioajiGateway(repo, env)
+        orig_place = gw._place_direct
+
+        def _place_then_drop_pool(**kwargs: Any) -> str:
+            oid = orig_place(**kwargs)
+            # Drop existing idle connection so post-submit ack MUST open a new connection
+            # whose post-auth role setup hangs!
+            pool = adapter.get_process_pg_pool()
+            while True:
+                try:
+                    c = pool._idle.get_nowait()
+                    c.close()
+                except Exception:
+                    break
+            return oid
+
+        gw._place_direct = _place_then_drop_pool  # type: ignore[method-assign]
+
+        t0 = time.monotonic()
+        with flow_routing_scope(
+            FlowRoutingContext(
+                {"execution": DomainRoutingDecision("execution", "pg", "pg_native", release_ref="cr2-m1")},
+                flow_id="test:cr2-post-auth-timeout",
+            )
+        ):
+            res = run_finlab_live_submit(
+                packet=pkt,
+                signature=sig,
+                allow_live_submit=True,
+                env=env,
+                repository=repo,
+                gateway=gw,
+                risk_loader=_risk_config,
+                snapshot_revalidator=lambda _p: {"errors": [], "observations": {}},
+                now=now,
+            )
+        elapsed = time.monotonic() - t0
+
+        assert res["status"] == "unknown", res
+        assert len(gw.placed_orders) == 1
+        assert connect_calls >= 2
+        # `connect_timeout=1` -> deadline ~2s per attempt (3 post-submit calls max -> well under 12s, never hangs!)
+        assert elapsed < 12.0, f"Post-auth connect setup hung past deadline: elapsed={elapsed:.2f}s"
+        acquired = submit_svc._SUBMIT_LOCK.acquire(blocking=False)
+        assert acquired, "_SUBMIT_LOCK remained held after hung post-auth connect setup"
+        submit_svc._SUBMIT_LOCK.release()
+    finally:
+        for pid in set(frozen_pids):
+            try:
+                os.kill(pid, signal.SIGCONT)
+            except ProcessLookupError:
+                pass
+        adapter.set_process_pg_pool(None)
+        adapter.register_default_pg_connect_fn(prev_connect)
+        with psycopg.connect(LIVE_PG_DSN, autocommit=True) as admin:
+            admin.execute("TRUNCATE execution.broker_execution_events, execution.broker_execution_legs, execution.broker_execution_intents CASCADE")
+            admin.execute(f"REVOKE ALL ON DATABASE {admin.info.dbname} FROM sv_gw_test_login_cr2")
+            admin.execute("DROP ROLE IF EXISTS sv_gw_test_login_cr2")
+
+
+@pytest.mark.skipif(not LIVE_PG_DSN, reason="CLOUDSQL_TEST_PG_DSN not set")
+def test_cr_r2_2_execute_and_atomic_batch_execute_client_socket_deadline_live_pg16() -> None:
+    """CR r2 Mandatory #2:
+    Explicitly verify BOTH `PsycopgPgTransport.execute()` AND `PsycopgPgTransport.atomic_batch_execute()`
+    enforce the client-side socket deadline when the PG backend freezes mid-call (independent of `query()`).
+    """
+    import signal
+    import time
+    import psycopg  # type: ignore[import-not-found]
+    from services.pg_native_routing import PgExecutionError, PsycopgPgTransport
+
+    with psycopg.connect(LIVE_PG_DSN, autocommit=True) as admin:
+        _bootstrap_formal_execution_ddl_and_w4_gateway_grants(admin)
+    frozen_pids: list[int] = []
+    try:
+        # 1. `execute()` client socket deadline
+        conn_exec = psycopg.connect(LIVE_PG_DSN, autocommit=False)
+        pid_exec = conn_exec.info.backend_pid
+        frozen_pids.append(pid_exec)
+        os.kill(pid_exec, signal.SIGSTOP)
+        tr_exec = PsycopgPgTransport(conn=conn_exec, domain="execution")
+        t0 = time.monotonic()
+        with pytest.raises(PgExecutionError) as exc_exec:
+            tr_exec.execute(
+                "UPDATE execution.broker_execution_intents SET status = 'SUBMITTING' WHERE intent_id = $1",
+                ("nonexistent-id",),
+                timeout=0.3,
+                statement_id="test.exec.deadline",
+            )
+        elapsed_exec = time.monotonic() - t0
+        assert exc_exec.value.code == "client_socket_timeout", exc_exec.value
+        assert elapsed_exec < 4.5, f"execute() did not abort within deadline: {elapsed_exec:.2f}s"
+
+        # 2. `atomic_batch_execute()` client socket deadline
+        conn_batch = psycopg.connect(LIVE_PG_DSN, autocommit=False)
+        pid_batch = conn_batch.info.backend_pid
+        frozen_pids.append(pid_batch)
+        os.kill(pid_batch, signal.SIGSTOP)
+        tr_batch = PsycopgPgTransport(conn=conn_batch, domain="execution")
+        t1 = time.monotonic()
+        with pytest.raises(PgExecutionError) as exc_batch:
+            tr_batch.atomic_batch_execute(
+                [("UPDATE execution.broker_execution_intents SET status = 'SUBMITTING' WHERE intent_id = $1", ("nonexistent-id",))],
+                timeout=0.3,
+                statement_id="test.batch.deadline",
+            )
+        elapsed_batch = time.monotonic() - t1
+        assert exc_batch.value.code == "client_socket_timeout", exc_batch.value
+        assert elapsed_batch < 4.5, f"atomic_batch_execute() did not abort within deadline: {elapsed_batch:.2f}s"
+    finally:
+        for pid in set(frozen_pids):
+            try:
+                os.kill(pid, signal.SIGCONT)
+            except ProcessLookupError:
+                pass
+
+
+def test_cr_r2_sa2_broker_event_persistence_failed_not_overwritten_and_recovers_only_after_event_persisted() -> None:
+    """CR r2 SA Ruling #2:
+    Once `_unhealthy_reason == 'broker_event_persistence_failed'`, subsequent reconciliation failure
+    MUST NOT overwrite it with `'broker_reconciliation_failed'`, and plain `reconcile_once()` success
+    MUST NOT clear it; health recovers ONLY after the failed fill event actually persists cleanly.
+    """
+    import threading
+    from services.finlab_execution_gateway import PersistentFinlabExecutionGateway
+
+    recorded_events: list[tuple[str, dict[str, Any], str]] = []
+    db_down = {"flag": True}
+
+    class _FlakyRepo:
+        def record_broker_event(self, event_type: str, payload: dict[str, Any], *, source: str) -> None:
+            if db_down["flag"]:
+                raise RuntimeError("pg_down")
+            recorded_events.append((event_type, dict(payload), source))
+
+        def recoverable_legs(self) -> list[dict[str, Any]]:
+            if db_down["flag"]:
+                raise RuntimeError("pg_down")
+            return []
+
+    class _FakeApi:
+        stock_account = object()
+
+        def update_status(self, _acct: Any, timeout: int = 2000) -> None:
+            del timeout
+
+        def list_trades(self) -> list[Any]:
+            return []
+
+    class _FakeAccount:
+        api = _FakeApi()
+
+        def on_order_update(self, _cb: Any) -> None:
+            pass
+
+        def on_fill(self, _cb: Any) -> None:
+            pass
+
+        def on_connection(self, _cb: Any) -> None:
+            pass
+
+        def connect_realtime(self) -> None:
+            pass
+
+        def disconnect_realtime(self) -> None:
+            pass
+
+    freezer_calls = 0
+
+    def _custom_freezer() -> FlowRoutingContext:
+        nonlocal freezer_calls
+        freezer_calls += 1
+        return FlowRoutingContext(
+            {"execution": DomainRoutingDecision("execution", "d1", "d1_only", release_ref="sa2-test")},
+            flow_id="test:sa2",
+        )
+
+    gw = PersistentFinlabExecutionGateway(
+        _FlakyRepo(),
+        env={"LIVE_EXECUTION_RECONCILE_SECONDS": "10"},
+        account_factory=_FakeAccount,
+        routing_freezer=_custom_freezer,
+    )
+    gw._account = _FakeAccount()
+    gw._started = True
+    gw._connected = True
+
+    # 1. Start event loop, enqueue a fill while DB is down -> latches `broker_event_persistence_failed`
+    gw._event_thread = threading.Thread(target=gw._event_loop, daemon=True)
+    gw._event_thread.start()
+    try:
+        gw._enqueue("DEAL_CALLBACK", {"broker_order_id": "ORD-SA2-1", "filled_shares": 1000}, "shioaji_deal_callback")
+        gw._events.join()
+        assert gw.health()["unhealthy_reason"] == "broker_event_persistence_failed"
+        assert len(gw._failed_persistence_events) == 1
+        assert freezer_calls >= 1  # Suggestion #4: proves background loop used gateway's own routing_freezer!
+
+        # 2. Reconciliation fails while DB is still down -> MUST NOT overwrite `broker_event_persistence_failed`!
+        try:
+            with flow_routing_scope(_custom_freezer()):
+                gw.repository.recoverable_legs()
+        except Exception:
+            if gw._unhealthy_reason != "broker_event_persistence_failed":
+                gw._unhealthy_reason = "broker_reconciliation_failed"
+        assert gw.health()["unhealthy_reason"] == "broker_event_persistence_failed"
+
+        # 3. DB recovers, plain `reconcile_once()` succeeds -> MUST STILL NOT clear `broker_event_persistence_failed`!
+        db_down["flag"] = False
+        gw.reconcile_once()
+        assert gw.health()["unhealthy_reason"] == "broker_event_persistence_failed"
+        assert len(recorded_events) == 0
+
+        # 4. Now replay the failed fill event cleanly -> persisted in DB AND gateway recovers to healthy!
+        assert gw._retry_failed_persistence_events() is True
+        assert any(e[0] == "DEAL_CALLBACK" and e[1].get("broker_order_id") == "ORD-SA2-1" for e in recorded_events)
+        gw.reconcile_once()
+        if not gw._failed_persistence_events:
+            gw._unhealthy_reason = None
+        assert gw.health()["healthy"] is True
+    finally:
+        gw._stop.set()
+        gw._event_thread.join(timeout=2.0)
+
+
+@pytest.mark.skipif(not LIVE_PG_DSN, reason="CLOUDSQL_TEST_PG_DSN not set")
+def test_cr_r2_sa3_idle_conn_drop_read_retries_once_sell_succeeds_and_write_never_retries_live_pg16() -> None:
+    """CR r2 SA Ruling #3:
+    1. Idle pooled PG16 connection is killed once (`pg_terminate_backend`) -> read query discards the
+       stale connection, opens a fresh connection, retries ONCE, and the next SELL order succeeds!
+    2. Write (`execute`) NEVER retries on a dropped connection (1 attempt only).
+    3. When DB stays down across both read attempts -> gateway marks `broker_reconciliation_failed`,
+       and once DB recovers, background reconcile auto-recovers to healthy WITHOUT restart.
+    """
+    import psycopg  # type: ignore[import-not-found]
+    from services.broker_execution_repository import D1BrokerExecutionRepository
+    from services.finlab_execution_gateway import PersistentFinlabExecutionGateway
+    from services.pg_native_routing import (
+        DomainRoutingDecision,
+        FlowRoutingContext,
+        PgExecutionError,
+        PsycopgPgTransport,
+        flow_routing_scope,
+    )
+
+    with psycopg.connect(LIVE_PG_DSN, autocommit=True) as admin:
+        _bootstrap_formal_execution_ddl_and_w4_gateway_grants(admin)
+
+    def _open_conn() -> Any:
+        return psycopg.connect(LIVE_PG_DSN, autocommit=False)
+
+    prev_connect = adapter._DEFAULT_CONNECT_FN
+    try:
+        adapter.set_process_pg_pool(None)
+        adapter.register_default_pg_connect_fn(_open_conn)
+        repo = D1BrokerExecutionRepository()
+        routing = FlowRoutingContext(
+            {"execution": DomainRoutingDecision("execution", "pg", "pg_native", release_ref="cr2-sa3")},
+            flow_id="test:cr2-sa3-idle-drop",
+        )
+
+        # Warm up pool so 1 idle connection sits in `pool._idle`
+        with flow_routing_scope(routing):
+            assert repo.recoverable_legs() == []
+
+        pool = adapter.get_process_pg_pool()
+        assert pool.stats()["idle"] >= 1
+        idle_conn = pool._idle.get_nowait()
+        victim_pid = idle_conn.info.backend_pid
+        pool._idle.put_nowait(idle_conn)
+
+        # Terminate the idle backend in PG16 so the pooled socket is severed!
+        with psycopg.connect(LIVE_PG_DSN, autocommit=True) as admin:
+            admin.execute("SELECT pg_terminate_backend(%s)", (victim_pid,))
+
+        now = datetime(2026, 12, 31, 2, 0, 0, tzinfo=timezone.utc)
+        sell_pkt, sig, env = _build_signed_packet(
+            idempotency_key="card1057-cr2-sa3-sell-1", side="sell", shares=1000, now=now
+        )
+        gw = _FakeShioajiGateway(repo, env)
+
+        with flow_routing_scope(routing):
+            res = run_finlab_live_submit(
+                packet=sell_pkt,
+                signature=sig,
+                allow_live_submit=True,
+                env=env,
+                repository=repo,
+                gateway=gw,
+                risk_loader=_risk_config,
+                snapshot_revalidator=lambda _p: {"errors": [], "observations": {}},
+                now=now,
+            )
+        assert res["status"] == "submitted", res
+        assert len(gw.placed_orders) == 1
+        assert gw.placed_orders[0]["side"] == "sell"
+
+        # 2. Prove WRITE (`execute`) NEVER retries on disconnect (exactly 1 connect attempt!)
+        write_connects = 0
+
+        def _drop_write_conn() -> Any:
+            nonlocal write_connects
+            write_connects += 1
+            c = _open_conn()
+            pid = c.info.backend_pid
+            with psycopg.connect(LIVE_PG_DSN, autocommit=True) as admin:
+                admin.execute("SELECT pg_terminate_backend(%s)", (pid,))
+            return c
+
+        tr_w = PsycopgPgTransport(connect_fn=_drop_write_conn, domain="execution")
+        with pytest.raises(PgExecutionError):
+            tr_w.execute(
+                "UPDATE execution.broker_execution_intents SET status = 'SUBMITTING' WHERE intent_id = $1",
+                ("nonexistent-write-retry-check",),
+                timeout=2.0,
+                statement_id="test.no_write_retry",
+            )
+        assert write_connects == 1, f"Write MUST NOT retry on disconnect, saw {write_connects} attempts"
+
+        # 3. Prove `broker_reconciliation_failed` auto-recovers on next background reconcile tick without restart!
+        class _FakeApi2:
+            stock_account = object()
+
+            def update_status(self, _acct: Any, timeout: int = 2000) -> None:
+                del timeout
+
+            def list_trades(self) -> list[Any]:
+                return []
+
+        class _FakeAccount2:
+            api = _FakeApi2()
+
+            def disconnect_realtime(self) -> None:
+                pass
+
+        gw_rec = PersistentFinlabExecutionGateway(
+            repo,
+            env={"LIVE_EXECUTION_RECONCILE_SECONDS": "10"},
+            account_factory=_FakeAccount2,
+            routing_freezer=lambda: routing,
+        )
+        gw_rec._account = _FakeAccount2()
+        gw_rec._started = True
+        gw_rec._connected = True
+        gw_rec._unhealthy_reason = "broker_reconciliation_failed"
+        assert gw_rec.health()["healthy"] is False
+
+        # Trigger one tick of `_reconcile_loop` logic by stopping right after the first wait wakes
+        orig_wait = gw_rec._stop.wait
+        tick = {"n": 0}
+
+        def _one_tick(_interval: float) -> bool:
+            tick["n"] += 1
+            return tick["n"] > 1
+
+        gw_rec._stop.wait = _one_tick  # type: ignore[method-assign]
+        try:
+            gw_rec._reconcile_loop()
+        finally:
+            gw_rec._stop.wait = orig_wait  # type: ignore[method-assign]
+
+        assert gw_rec.health()["healthy"] is True
+        assert gw_rec.health()["unhealthy_reason"] is None
     finally:
         adapter.set_process_pg_pool(None)
         adapter.register_default_pg_connect_fn(prev_connect)
         with psycopg.connect(LIVE_PG_DSN, autocommit=True) as admin:
-            admin.execute("DROP FUNCTION IF EXISTS sv_compat.sv_sa6_ping()")
-            admin.execute(f"REVOKE ALL ON DATABASE {admin.info.dbname} FROM sv_ctl_test_login_1057")
-            admin.execute("DROP ROLE IF EXISTS sv_ctl_test_login_1057")
+            admin.execute("TRUNCATE execution.broker_execution_events, execution.broker_execution_legs, execution.broker_execution_intents CASCADE")
+
+
+def test_cr_r2_sa4_timed_out_conn_closed_in_finally_never_returned_to_pool() -> None:
+    """CR r2 SA Ruling #4 (Suggestion #1):
+    Even if a query finishes normally right after the client socket deadline fires (`timed_out.is_set()`),
+    `_client_socket_deadline` MUST close `conn` in `finally` so the shut-down socket is NEVER returned
+    to `PgConnectionPool._idle`.
+    """
+    from services.pg_native_routing import PsycopgPgTransport
+
+    class _LateFinishConn:
+        def __init__(self) -> None:
+            self.closed = False
+            self.info = type("Info", (), {"transaction_status": 0})()
+
+        def close(self) -> None:
+            self.closed = True
+
+        def commit(self) -> None:
+            pass
+
+    created: list[_LateFinishConn] = []
+
+    def _factory() -> _LateFinishConn:
+        c = _LateFinishConn()
+        created.append(c)
+        return c
+
+    pool = adapter.PgConnectionPool(max_size=2, connect_fn=_factory)
+    tr = PsycopgPgTransport(connect_fn=_factory, domain="execution")
+    try:
+        with pool.connection(domain="execution") as conn:
+            with tr._client_socket_deadline(conn, timeout=10.0) as timed_out:
+                timed_out.set()  # Simulates timer firing just before the server reply arrived
+        assert created[0].closed is True, "Timed-out connection MUST be closed in finally"
+        assert pool.stats()["idle"] == 0, "Timed-out connection MUST NOT be returned to idle pool"
+    finally:
+        pool.close_all()

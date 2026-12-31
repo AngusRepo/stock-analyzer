@@ -363,8 +363,8 @@ class _PooledPgTransport(PsycopgPgTransport):
         super().__init__(connect_fn=_default_pg_connect, domain=domain)
 
     @contextlib.contextmanager
-    def _acquire_conn(self) -> Iterator[Any]:
-        with get_process_pg_pool().connection(domain=self._domain) as conn:
+    def _acquire_conn(self, *, force_fresh: bool = False) -> Iterator[Any]:
+        with get_process_pg_pool().connection(domain=self._domain, force_fresh=force_fresh) as conn:
             yield conn
 
 
@@ -437,7 +437,7 @@ class PgConnectionPool:
             }
 
     @contextlib.contextmanager
-    def connection(self, *, domain: str, sha8: str = "") -> Iterator[Any]:
+    def connection(self, *, domain: str, sha8: str = "", force_fresh: bool = False) -> Iterator[Any]:
         if os.getpid() != self._pid:
             raise PgExecutionError("pool_fork_invalidated", domain, sha8)
         if self._closed:
@@ -454,16 +454,17 @@ class PgConnectionPool:
                     raise PgExecutionError("pool_closed", domain, sha8)
                 self._in_use += 1
 
-            while True:
-                try:
-                    candidate = self._idle.get_nowait()
-                except queue.Empty:
-                    candidate = None
-                    break
-                if _is_conn_healthy(candidate):
-                    conn = candidate
-                    break
-                _safe_close_conn(candidate)
+            if not force_fresh:
+                while True:
+                    try:
+                        candidate = self._idle.get_nowait()
+                    except queue.Empty:
+                        candidate = None
+                        break
+                    if _is_conn_healthy(candidate):
+                        conn = candidate
+                        break
+                    _safe_close_conn(candidate)
 
             if conn is None:
                 try:

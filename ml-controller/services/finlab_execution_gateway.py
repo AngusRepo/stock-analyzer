@@ -85,6 +85,8 @@ class PersistentFinlabExecutionGateway:
         self._stop = threading.Event()
         self._callback_overflow = 0
         size = max(100, int(self.env.get("LIVE_EXECUTION_CALLBACK_QUEUE_SIZE") or 2000))
+        self._max_failed_persistence_events = size
+        self._failed_persistence_events: list[tuple[str, dict[str, Any], str]] = []
         self._events: queue.Queue[tuple[str, dict[str, Any], str]] = queue.Queue(maxsize=size)
         self._event_thread: threading.Thread | None = None
         self._reconcile_thread: threading.Thread | None = None
@@ -145,7 +147,8 @@ class PersistentFinlabExecutionGateway:
         order_lot = _lot_type(raw.get("order_lot"))
         if order_lot not in {"Common", "IntradayOdd", "Odd", "Fixing"}:
             self._unverified_fill_order_ids.add(broker_order_id)
-            self._unhealthy_reason = "broker_fill_lot_type_unrecognized"
+            if self._unhealthy_reason != "broker_event_persistence_failed":
+                self._unhealthy_reason = "broker_fill_lot_type_unrecognized"
             self._enqueue("RECOVERY", {
                 "broker_order_id": broker_order_id,
                 "event_id": str(raw.get("event_id") or ""),
@@ -175,7 +178,8 @@ class PersistentFinlabExecutionGateway:
         state_text = str(getattr(state, "value", state)).lower()
         self._connected = state_text in {"connected", "connectionstate.connected", "0"}
         if not self._connected:
-            self._unhealthy_reason = f"broker_connection:{state_text}"
+            if self._unhealthy_reason != "broker_event_persistence_failed":
+                self._unhealthy_reason = f"broker_connection:{state_text}"
         self._enqueue(
             "CONNECTION_STATE",
             {
@@ -257,13 +261,36 @@ class PersistentFinlabExecutionGateway:
                 if self._unhealthy_reason == TRANSIENT_ROUTING_UNAVAILABLE_REASON:
                     self._unhealthy_reason = None
             except Exception as exc:
-                self._unhealthy_reason = "broker_event_persistence_failed"
+                with self._lock:
+                    self._unhealthy_reason = "broker_event_persistence_failed"
+                    if len(self._failed_persistence_events) < self._max_failed_persistence_events:
+                        self._failed_persistence_events.append((event_type, payload, source))
                 logger.error(
                     "[ExecutionGateway] callback persistence failed %s",
                     format_safe_exception_summary(exc),
                 )
             finally:
                 self._events.task_done()
+
+    def _retry_failed_persistence_events(self) -> bool:
+        """SA Ruling #2 (Card #1057 CR r2): Replay failed callback events in order.
+        Returns True ONLY when there were pending failed events AND every one has now persisted cleanly.
+        """
+        with self._lock:
+            pending = list(self._failed_persistence_events)
+        if not pending:
+            return False
+        persisted = 0
+        try:
+            for event_type, payload, source in pending:
+                self.repository.record_broker_event(event_type, payload, source=source)
+                persisted += 1
+        finally:
+            if persisted > 0:
+                with self._lock:
+                    del self._failed_persistence_events[:persisted]
+        with self._lock:
+            return len(self._failed_persistence_events) == 0
 
     def _reconcile_loop(self) -> None:
         interval = max(10.0, float(self.env.get("LIVE_EXECUTION_RECONCILE_SECONDS") or 30))
@@ -282,21 +309,38 @@ class PersistentFinlabExecutionGateway:
                     )
                     continue
                 with flow_routing_scope(routing):
-                    if not self._connected or (self._unhealthy_reason or "").startswith("broker_connection:"):
+                    if self._unhealthy_reason == "broker_event_persistence_failed":
+                        # SA Ruling #2: Never let reconciliation overwrite/clear `broker_event_persistence_failed`;
+                        # only clearing after all failed callback events actually persist cleanly!
+                        if self._retry_failed_persistence_events():
+                            self.reconcile_once()
+                            with self._lock:
+                                if (
+                                    self._unhealthy_reason == "broker_event_persistence_failed"
+                                    and not self._failed_persistence_events
+                                    and not self._unverified_fill_order_ids
+                                    and not self._trade_cache_degraded()
+                                ):
+                                    self._unhealthy_reason = None
+                    elif not self._connected or (self._unhealthy_reason or "").startswith("broker_connection:"):
                         self._recover_connection()
                     elif (
                         self.repository.recoverable_legs()
                         or self._unhealthy_reason in {
+                            "broker_reconciliation_failed",
                             "broker_fill_lot_type_unrecognized",
                             "broker_trade_cache_degraded",
                             TRANSIENT_ROUTING_UNAVAILABLE_REASON,
                         }
                         or self._trade_cache_degraded()
                     ):
-                        # Callback-first. Poll only ambiguous SUBMITTING/UNKNOWN outcomes.
+                        # Callback-first. Poll only ambiguous SUBMITTING/UNKNOWN outcomes, or auto-recover
+                        # from transient `broker_reconciliation_failed` once DB recovers (SA Ruling #3).
                         self.reconcile_once()
             except Exception as exc:
-                self._unhealthy_reason = "broker_reconciliation_failed"
+                # SA Ruling #2: Never overwrite `broker_event_persistence_failed` with `broker_reconciliation_failed`.
+                if self._unhealthy_reason != "broker_event_persistence_failed":
+                    self._unhealthy_reason = "broker_reconciliation_failed"
                 logger.error(
                     "[ExecutionGateway] reconciliation failed %s",
                     format_safe_exception_summary(exc),
@@ -330,7 +374,8 @@ class PersistentFinlabExecutionGateway:
                     )
             self._account = self._connect_account()
             self._connected = True
-            self._unhealthy_reason = None
+            if self._unhealthy_reason != "broker_event_persistence_failed":
+                self._unhealthy_reason = None
             self.reconcile_once()
 
     def ensure_started(self) -> None:
@@ -503,7 +548,10 @@ class PersistentFinlabExecutionGateway:
                     "exchange_sequence": str(_field(order, "ordno", "") or _field(order, "seqno", "")),
                 }
                 self.repository.record_broker_event("STATUS_RECONCILIATION", payload, source="shioaji_update_status")
-            if unknown_lot or self._unverified_fill_order_ids:
+            if self._unhealthy_reason == "broker_event_persistence_failed":
+                # SA Ruling #2: Never overwrite or clear `broker_event_persistence_failed` inside `reconcile_once`.
+                pass
+            elif unknown_lot or self._unverified_fill_order_ids:
                 self._unhealthy_reason = "broker_fill_lot_type_unrecognized"
             elif self._trade_cache_degraded():
                 self._unhealthy_reason = "broker_trade_cache_degraded"

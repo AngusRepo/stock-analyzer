@@ -1000,7 +1000,7 @@ class TestWindowGuardAndOfflineRedaction(unittest.TestCase):
             _write_mig(
                 mroot, "pg_only", "0001_idx.sql",
                 "-- pg-migrate: kind=additive\n-- pg-migrate: tx=off\n-- pg-migrate: runner=manual_psql\n"
-                "SET lock_timeout = '5s';\nCREATE INDEX CONCURRENTLY IF NOT EXISTS i ON learning.t(a);\n",
+                "CREATE INDEX CONCURRENTLY IF NOT EXISTS i ON learning.t(a);\n",
             )
             _write_mig(
                 mroot, "sv_compat", "0002_bad_runner.sql",
@@ -1026,6 +1026,175 @@ class TestWindowGuardAndOfflineRedaction(unittest.TestCase):
             res_mixed = pm.cmd_check_ci(repo_root=root, base_ref=base_sha)
             self.assertEqual(res_mixed["status"], "CHECK_CI_FAIL")
             self.assertTrue(any("mixed_additive_and_destructive_pr" in e for e in res_mixed["mixed_pr_errors"]))
+
+            # 6. CR r5 suggestion: comment-only edit in paper/0018_drop_old.sql alongside additive file -> MUST ALSO FAIL RED!
+            _write_mig(
+                mroot, "paper", "0018_drop_old.sql",
+                "-- pg-migrate: kind=destructive\n-- pg-migrate: tx=on\n-- extra comment not in base\nDROP TABLE IF EXISTS paper.old_tbl;\n",
+            )
+            subprocess.run(["git", "-C", str(root), "add", "-A"], check=True)
+            subprocess.run(["git", "-C", str(root), "commit", "-q", "-m", "comment-only-edit"], check=True)
+            res_comment_edit = pm.cmd_check_ci(repo_root=root, base_ref=base_sha)
+            self.assertEqual(res_comment_edit["status"], "CHECK_CI_FAIL")
+            self.assertTrue(any("mixed_additive_and_destructive_pr" in e for e in res_comment_edit["mixed_pr_errors"]))
+
+    def test_cr_r5_1_caller_workflow_permissions_cover_all_pg_migrate_jobs(self) -> None:
+        """PR #990 CR r5 #1: Every permission requested by any job (or top-level) in pg-migrate.yml
+        MUST be <= the permissions granted by the pg-migrate caller job in deploy-cloudflare.yml
+        and deploy-controller.yml (GitHub Actions validates all callee job permissions at startup)."""
+        rank = {"none": 0, "read": 1, "write": 2}
+
+        def _parse_permissions_blocks(yml_text: str) -> dict[str, dict[str, str]]:
+            """Parse top-level and per-job `permissions:` mappings without requiring third-party PyYAML."""
+            blocks: dict[str, dict[str, str]] = {}
+            lines = yml_text.splitlines()
+            in_jobs = False
+            current_job: str | None = None
+            i = 0
+            while i < len(lines):
+                raw = lines[i]
+                stripped = raw.strip()
+                if not stripped or stripped.startswith("#"):
+                    i += 1
+                    continue
+                indent = len(raw) - len(raw.lstrip(" "))
+                if indent == 0:
+                    in_jobs = stripped == "jobs:"
+                    current_job = None
+                    if stripped == "permissions:":
+                        perms: dict[str, str] = {}
+                        i += 1
+                        while i < len(lines):
+                            sub = lines[i]
+                            s2 = sub.strip()
+                            if not s2 or s2.startswith("#"):
+                                i += 1
+                                continue
+                            if len(sub) - len(sub.lstrip(" ")) == 0:
+                                break
+                            if ":" in s2:
+                                k, v = [p.strip() for p in s2.split(":", 1)]
+                                perms[k] = v.split("#", 1)[0].strip()
+                            i += 1
+                        blocks["__top__"] = perms
+                        continue
+                elif in_jobs and indent == 2 and stripped.endswith(":") and not stripped.startswith("-"):
+                    current_job = stripped[:-1].strip()
+                elif in_jobs and current_job and indent == 4 and stripped == "permissions:":
+                    perms = {}
+                    i += 1
+                    while i < len(lines):
+                        sub = lines[i]
+                        s2 = sub.strip()
+                        if not s2 or s2.startswith("#"):
+                            i += 1
+                            continue
+                        if len(sub) - len(sub.lstrip(" ")) <= 4:
+                            break
+                        if ":" in s2:
+                            k, v = [p.strip() for p in s2.split(":", 1)]
+                            perms[k] = v.split("#", 1)[0].strip()
+                        i += 1
+                    blocks[current_job] = perms
+                    continue
+                i += 1
+            return blocks
+
+        wf_dir = REPO_ROOT / ".github" / "workflows"
+        callee_blocks = _parse_permissions_blocks((wf_dir / "pg-migrate.yml").read_text(encoding="utf-8"))
+        self.assertGreater(len(callee_blocks), 1, "pg-migrate.yml must declare permissions blocks")
+
+        callee_max: dict[str, str] = {}
+        for scope_name, perms in callee_blocks.items():
+            for perm, level in perms.items():
+                self.assertIn(level, rank, f"Unknown permission level {level!r} in pg-migrate.yml:{scope_name}")
+                if perm not in callee_max or rank[level] > rank[callee_max[perm]]:
+                    callee_max[perm] = level
+        # Sanity: pg-migrate.yml destructive jobs require actions: read
+        self.assertEqual(callee_max.get("actions"), "read")
+
+        for caller_file in ("deploy-cloudflare.yml", "deploy-controller.yml"):
+            caller_blocks = _parse_permissions_blocks((wf_dir / caller_file).read_text(encoding="utf-8"))
+            self.assertIn("pg-migrate", caller_blocks, f"{caller_file} missing pg-migrate job permissions")
+            granted = caller_blocks["pg-migrate"]
+            for perm, req_level in callee_max.items():
+                got_level = granted.get(perm, "none")
+                self.assertGreaterEqual(
+                    rank.get(got_level, -1),
+                    rank[req_level],
+                    f"{caller_file} pg-migrate job grants {perm}={got_level!r}, "
+                    f"but pg-migrate.yml requires {perm}={req_level!r}",
+                )
+
+    def test_cr_r5_2_pg_only_classifier_blocks_destructive_as_additive_and_pins_0001_sha(self) -> None:
+        """PR #990 CR r5 #2: pg_only/ files MUST be classified by classify_migration_sql;
+        destructive SQL tagged additive fails RED; pinned 0001 exception breaks on 1-byte mutation."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            mroot = root / "scripts" / "cloudsql" / "pg_migrations"
+            mroot.mkdir(parents=True, exist_ok=True)
+            for dom in pm.D1_PAIRED_DOMAINS:
+                (root / "worker" / "domain-migrations" / dom).mkdir(parents=True, exist_ok=True)
+            (root / "scripts" / "d1").mkdir(parents=True, exist_ok=True)
+            (root / "scripts" / "d1" / "retired_domains.json").write_text("[]\n", encoding="utf-8")
+            (mroot / "exempt.json").write_text(
+                json.dumps({"schema_version": pm.EXEMPT_SCHEMA_VERSION, "entries": {}}),
+                encoding="utf-8",
+            )
+
+            # Case A: Brand-new pg_only file with DROP TABLE + TRUNCATE + unfiltered DELETE tagged additive -> RED!
+            bad_new = _write_mig(
+                mroot,
+                "pg_only",
+                "0099_disguised_drop.sql",
+                "-- pg-migrate: kind=additive\n-- pg-migrate: tx=off\n-- pg-migrate: runner=manual_psql\n"
+                "DROP TABLE IF EXISTS learning.foo;\n"
+                "TRUNCATE TABLE learning.bar;\n"
+                "DELETE FROM learning.baz;\n",
+            )
+            res_a = pm.cmd_check_ci(repo_root=root, changed_files=[])
+            self.assertEqual(res_a["status"], "CHECK_CI_FAIL")
+            self.assertTrue(
+                any("header_kind_mismatch" in e and "0099_disguised_drop.sql" in e for e in res_a["errors"]),
+                res_a["errors"],
+            )
+            bad_new.unlink()
+
+            # Case B: Existing destructive pg_only file re-tagged as additive -> RED!
+            retagged = _write_mig(
+                mroot,
+                "pg_only",
+                "0002_drop_old_col.sql",
+                "-- pg-migrate: kind=additive\n-- pg-migrate: tx=off\n-- pg-migrate: runner=manual_psql\n"
+                "ALTER TABLE learning.t DROP COLUMN IF EXISTS legacy_col;\n",
+            )
+            res_b = pm.cmd_check_ci(repo_root=root, changed_files=[])
+            self.assertEqual(res_b["status"], "CHECK_CI_FAIL")
+            self.assertTrue(
+                any("header_kind_mismatch" in e and "0002_drop_old_col.sql" in e for e in res_b["errors"]),
+                res_b["errors"],
+            )
+            retagged.unlink()
+
+            # Case C: Exact real 0001_learning_p7_r33_partial_index.sql passes via pinned SHA-256 exception,
+            #         and a 1-byte mutation immediately invalidates the exception -> RED!
+            real_0001 = (
+                REPO_ROOT / "scripts" / "cloudsql" / "pg_migrations" / "pg_only"
+                / "0001_learning_p7_r33_partial_index.sql"
+            ).read_text(encoding="utf-8")
+            p0001 = _write_mig(mroot, "pg_only", "0001_learning_p7_r33_partial_index.sql", real_0001)
+            res_exact = pm.cmd_check_ci(repo_root=root, changed_files=[])
+            self.assertEqual(res_exact["errors"], [], res_exact["errors"])
+            self.assertEqual(res_exact["status"], "CHECK_CI_OK")
+
+            # Mutate by 1 byte (trailing space) -> pinned SHA-256 no longer matches -> classifier flags EXECUTE -> RED!
+            p0001.write_text(real_0001 + " ", encoding="utf-8")
+            res_mut = pm.cmd_check_ci(repo_root=root, changed_files=[])
+            self.assertEqual(res_mut["status"], "CHECK_CI_FAIL")
+            self.assertTrue(
+                any("header_kind_mismatch" in e and "0001_learning_p7_r33_partial_index.sql" in e for e in res_mut["errors"]),
+                res_mut["errors"],
+            )
 
 
 if __name__ == "__main__":

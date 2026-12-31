@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "statements": {
-    "compat:0002_add_sqlite_json_patch": "6ed5ca9746e9c26f282f599fa4a217bc17f10eafe966ef82b0eb2eff57e139e9",
+    "compat:0002_add_sqlite_json_patch": "97ed56746971a6f8d7d39d686851da0074d17a44f96f5ffc22785d3bb47ace9a",
     "core:read:5a4338a75608d7f9": "30567f93f58ba4ded985b7617d0aaecca35889f2f3b5c8b7183130e64ea318ab",
     "core:read:856384929ebcd793": "b08b8eccf4afc08165500ee6718fb216221a93508985013ba79b9bf1477fc55b",
     "core:read:aafd3108d72dd29e": "fe3b53bf2209ba425981d9216046f75e00510207e94ff7094672315c70ba074f",

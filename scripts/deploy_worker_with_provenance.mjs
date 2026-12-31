@@ -118,7 +118,7 @@ SELECT n.nspname || '.' || ic.relname
 export function isValidAllocatorForecastIndexPgDef(indexdef) {
   const normalized = String(indexdef ?? '').replace(/\s+/g, ' ').trim().toLowerCase()
   // Exact tail, like the D1 check: an extra predicate or `active = 10` is a different partial index.
-  return normalized.startsWith('create index idx_allocator_forecast_active_refs_v1 on ops.artifact_hard_references ')
+  return /^create index idx_allocator_forecast_active_refs_v1 on ops\.artifact_hard_references /.test(normalized)
     && normalized.endsWith(
       "(owner_id, artifact_id) where ((owner_type = 'allocator_ev_forecast_run'::text) and (active = 1))",
     )

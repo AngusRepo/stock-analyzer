@@ -89,6 +89,20 @@ DOMAIN_ORDER_INDEX: dict[str, int] = {d: i for i, d in enumerate(MIGRATION_DOMAI
 # e.g. Card #979 `pg_only/0001_learning_p7_r33_partial_index.sql`). Still validated for filename,
 # required `-- pg-migrate:` headers (`kind=`, `tx=`, `runner=manual_psql`), and mixed-PR rules.
 MANUAL_PG_ONLY_DIR = "pg_only"
+# CR r5 #2: `pg_only/0001_learning_p7_r33_partial_index.sql` uses dynamic `EXECUTE` inside its
+# invalid-index cleanup guard, which the strict static classifier tags as `destructive`.
+# Pin ONLY its exact filename + full SHA-256 as an additive exception — any 1-byte edit invalidates it!
+PG_ONLY_ADDITIVE_CLASSIFIER_SHA256_EXCEPTIONS: dict[str, str] = {
+    "pg_only/0001_learning_p7_r33_partial_index.sql": (
+        "eb40955d85667937f436693eeec5e7876ed4618456f80e36f59bcda8dc398768"
+    ),
+}
+_PG_ONLY_CREATE_INDEX_RE = re.compile(
+    r"\bCREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:CONCURRENTLY\s+)?(?:IF\s+NOT\s+EXISTS\s+)?"
+    r'(?:"?(?P<index>[A-Za-z_][A-Za-z0-9_]*)"?)\s+ON\s+(?:ONLY\s+)?'
+    r'(?:"?(?P<schema>[A-Za-z_][A-Za-z0-9_]*)"?\.)?(?:"?(?P<table>[A-Za-z_][A-Za-z0-9_]*)"?)',
+    re.IGNORECASE,
+)
 
 VALID_KINDS: frozenset[str] = frozenset({"additive", "destructive"})
 VALID_TX_MODES: frozenset[str] = frozenset({"on", "off"})
@@ -1864,6 +1878,81 @@ def classify_migration_sql(sql_text: str, *, tx_mode: str = "on") -> Classificat
 # ---------------------------------------------------------------------------
 # Migration Discovery & Deterministic Topological Ordering (SPEC §3)
 # ---------------------------------------------------------------------------
+def discover_pg_only_migrations(
+    repo_root: Path,
+    *,
+    migrations_dir: Path | None = None,
+) -> tuple[list[MigrationFile], list[str]]:
+    """Discover and statically validate manual-psql-only files under `pg_only/` (CR r5 #2 & #3).
+
+    Runs the full `classify_migration_sql` classifier on every `pg_only/` file so a destructive
+    statement cannot masquerade as `kind=additive`, with ONLY exact filename + full SHA-256
+    pinned exceptions (any 1-byte edit invalidates the exception).
+    """
+    base_dir = (repo_root / "scripts" / "cloudsql" / "pg_migrations") if migrations_dir is None else migrations_dir
+    pg_only_dir = base_dir / MANUAL_PG_ONLY_DIR
+    manual_files: list[MigrationFile] = []
+    errors: list[str] = []
+    if not pg_only_dir.is_dir():
+        return manual_files, errors
+    for child in sorted(pg_only_dir.iterdir()):
+        if child.is_dir():
+            errors.append(f"unexpected_subdir_in_domain:{MANUAL_PG_ONLY_DIR}/{child.name}")
+            continue
+        if child.name == "README.md":
+            continue
+        if not child.name.endswith(".sql"):
+            errors.append(f"unexpected_non_sql_file:{MANUAL_PG_ONLY_DIR}/{child.name}")
+            continue
+        m = MIGRATION_FILENAME_RE.match(child.name)
+        if not m:
+            errors.append(f"invalid_migration_filename:{MANUAL_PG_ONLY_DIR}/{child.name}")
+            continue
+        num = int(m.group(1))
+        short_key = f"{MANUAL_PG_ONLY_DIR}/{child.name}"
+        ledger_key = f"pg_migrations/{short_key}"
+        sql_text = child.read_text(encoding="utf-8")
+        file_sha = afs.sha256_file(child)
+        header, h_errs = parse_migration_header(sql_text, context_name=short_key)
+        if h_errs or header is None:
+            errors.extend(h_errs)
+            continue
+        if header.runner != "manual_psql":
+            errors.append(f"{short_key}:pg_only_requires_runner_manual_psql")
+            continue
+        for err_code, pat in _SQLITE_FORBIDDEN_PATTERNS:
+            if pat.search(sql_text):
+                errors.append(f"{short_key}:{err_code}")
+        cls_res = classify_migration_sql(sql_text, tx_mode=header.tx)
+        sha_pinned_exception = (
+            header.kind == "additive"
+            and PG_ONLY_ADDITIVE_CLASSIFIER_SHA256_EXCEPTIONS.get(short_key) == file_sha
+        )
+        if not sha_pinned_exception:
+            for cerr in cls_res.errors:
+                if cerr == "tx_off_multi_statement_forbidden":
+                    continue
+                errors.append(f"{short_key}:{cerr}")
+            if header.kind != cls_res.kind:
+                errors.append(
+                    f"{short_key}:header_kind_mismatch:header={header.kind}:classified={cls_res.kind}:reasons={list(cls_res.reasons)}"
+                )
+        manual_files.append(
+            MigrationFile(
+                domain=MANUAL_PG_ONLY_DIR,
+                basename=child.name,
+                number=num,
+                ledger_key=ledger_key,
+                short_key=short_key,
+                abs_path=child.resolve(),
+                sha256=file_sha,
+                header=header,
+                classification=cls_res,
+            )
+        )
+    return manual_files, errors
+
+
 def discover_migrations(
     repo_root: Path,
     *,
@@ -1933,34 +2022,10 @@ def discover_migrations(
                 classification=cls_res,
             )
 
-    # Validate manual-psql-only files under `pg_only/` (required headers + filename + SQLite ban;
+    # Validate manual-psql-only files under `pg_only/` (CR r5 #2: full classifier + sha256-pinned exception;
     # not added to auto-apply `discovered` DAG because they are multi-statement `psql -f` scripts).
-    pg_only_dir = base_dir / MANUAL_PG_ONLY_DIR
-    if pg_only_dir.is_dir():
-        for child in sorted(pg_only_dir.iterdir()):
-            if child.is_dir():
-                errors.append(f"unexpected_subdir_in_domain:{MANUAL_PG_ONLY_DIR}/{child.name}")
-                continue
-            if child.name == "README.md":
-                continue
-            if not child.name.endswith(".sql"):
-                errors.append(f"unexpected_non_sql_file:{MANUAL_PG_ONLY_DIR}/{child.name}")
-                continue
-            if not MIGRATION_FILENAME_RE.match(child.name):
-                errors.append(f"invalid_migration_filename:{MANUAL_PG_ONLY_DIR}/{child.name}")
-                continue
-            short_key = f"{MANUAL_PG_ONLY_DIR}/{child.name}"
-            sql_text = child.read_text(encoding="utf-8")
-            header, h_errs = parse_migration_header(sql_text, context_name=short_key)
-            if h_errs or header is None:
-                errors.extend(h_errs)
-                continue
-            if header.runner != "manual_psql":
-                errors.append(f"{short_key}:pg_only_requires_runner_manual_psql")
-                continue
-            for err_code, pat in _SQLITE_FORBIDDEN_PATTERNS:
-                if pat.search(sql_text):
-                    errors.append(f"{short_key}:{err_code}")
+    _, pg_only_errors = discover_pg_only_migrations(repo_root, migrations_dir=migrations_dir)
+    errors.extend(pg_only_errors)
 
     by_number: dict[tuple[str, int], list[str]] = {}
     for mf in discovered.values():
@@ -2471,9 +2536,11 @@ def verify_owner_and_runtime_privileges(
 def _evaluate_plan(
     ordered: Sequence[MigrationFile],
     ledger: dict[str, dict[str, Any]],
+    *,
+    manual_files: Sequence[MigrationFile] = (),
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """Evaluate every migration file against `sv_mirror.applied_sql_v1` rows."""
-    disk_keys = {mf.ledger_key for mf in ordered}
+    disk_keys = {mf.ledger_key for mf in ordered} | {mf.ledger_key for mf in manual_files}
     blockers: list[str] = []
 
     # Check for pg_migrations/* rows in ledger that no longer exist on disk in main
@@ -2540,6 +2607,66 @@ def _evaluate_plan(
     return entries, blockers
 
 
+def _evaluate_manual_pg_only(
+    manual_files: Sequence[MigrationFile],
+    ledger: dict[str, dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Evaluate manual `pg_only/` migrations against `sv_mirror.applied_sql_v1` (CR r5 #3)."""
+    entries: list[dict[str, Any]] = []
+    blockers: list[str] = []
+    for mf in manual_files:
+        prev = ledger.get(mf.ledger_key)
+        if prev is None:
+            entries.append(
+                {
+                    "filename": mf.ledger_key,
+                    "short_key": mf.short_key,
+                    "domain": mf.domain,
+                    "kind": mf.header.kind,
+                    "runner": mf.header.runner,
+                    "sha256": mf.sha256,
+                    "ledger_status": None,
+                    "completed": False,
+                    "plan_action": "manual_pending",
+                }
+            )
+            continue
+        prev_status = str(prev.get("status") or "applied")
+        prev_sha = str(prev.get("sha256") or "")
+        sha_same = afs.ledger_sha_matches(mf.ledger_key, prev_sha, mf.sha256)
+        if prev_status in ("applied", "baseline"):
+            if not sha_same:
+                blockers.append(f"sha_mismatch_applied:{mf.ledger_key}")
+                action = "blocked_sha_mismatch"
+                completed = False
+            else:
+                action = "manual_applied"
+                completed = True
+        elif prev_status in ("failed", "running"):
+            action = f"manual_{prev_status}"
+            completed = False
+        else:
+            blockers.append(f"unknown_ledger_status:{mf.ledger_key}:{prev_status}")
+            action = "blocked_unknown_status"
+            completed = False
+        entries.append(
+            {
+                "filename": mf.ledger_key,
+                "short_key": mf.short_key,
+                "domain": mf.domain,
+                "kind": mf.header.kind,
+                "runner": mf.header.runner,
+                "sha256": mf.sha256,
+                "recorded_sha256": prev_sha,
+                "sha_changed": not sha_same,
+                "ledger_status": prev_status,
+                "completed": completed,
+                "plan_action": action,
+            }
+        )
+    return entries, blockers
+
+
 # ---------------------------------------------------------------------------
 # Subcommand: `plan` (Read-Only, SPEC §5 #4 & SA Decision #1)
 # ---------------------------------------------------------------------------
@@ -2557,6 +2684,7 @@ def cmd_plan(
             f"Static migration validation failed: {'; '.join(static_errors)}",
             exit_code=EXIT_REFUSED,
         )
+    manual_files, _ = discover_pg_only_migrations(repo_root, migrations_dir=migrations_dir)
 
     conn = _open_conn_fail_closed(pg_spec, autocommit=False)
     try:
@@ -2571,9 +2699,9 @@ def cmd_plan(
         except Exception:
             pass
 
-    entries, blockers = _evaluate_plan(ordered, ledger)
-    # SA Decision #1: failed + changed SHA -> failed_retry (non-blocking);
-    # unchanged-SHA failed or still running -> remains blocking!
+    entries, blockers = _evaluate_plan(ordered, ledger, manual_files=manual_files)
+    manual_entries, manual_blockers = _evaluate_manual_pg_only(manual_files, ledger)
+    blockers.extend(manual_blockers)
     for e in entries:
         if e["plan_action"] in ("blocked_failed_same_sha", "blocked_prior_running"):
             blockers.append(f"prior_unfinished_migration:{e['filename']}:status={e['ledger_status']}")
@@ -2594,6 +2722,7 @@ def cmd_plan(
         for e in entries
         if e["plan_action"] != "up_to_date" and e.get("must_run_after_baseline")
     ]
+    manual_pending = [e["filename"] for e in manual_entries if not e["completed"]]
 
     return {
         "command": "plan",
@@ -2604,6 +2733,8 @@ def cmd_plan(
         "pending_destructive": pending_destructive,
         "failed_retry": failed_retry,
         "must_run": must_run,
+        "manual_pg_only": manual_entries,
+        "manual_pg_only_pending": manual_pending,
         "blockers": blockers,
         "files": entries,
     }
@@ -3013,6 +3144,7 @@ def cmd_apply(
             f"Static migration validation failed: {'; '.join(static_errors)}",
             exit_code=EXIT_REFUSED,
         )
+    manual_files, _ = discover_pg_only_migrations(repo_root, migrations_dir=migrations_dir)
 
     conn = _open_conn_fail_closed(pg_spec, autocommit=True)
     lock_acquired = False
@@ -3034,7 +3166,9 @@ def cmd_apply(
             afs.ensure_ledger_table(cur)
             ledger = afs.fetch_ledger(cur)
 
-        entries, hard_blockers = _evaluate_plan(ordered, ledger)
+        entries, hard_blockers = _evaluate_plan(ordered, ledger, manual_files=manual_files)
+        _, manual_hard_blockers = _evaluate_manual_pg_only(manual_files, ledger)
+        hard_blockers.extend(manual_hard_blockers)
         if hard_blockers:
             raise PgMigrateError(
                 "plan_blocked",
@@ -3153,6 +3287,8 @@ def cmd_apply(
                         exit_code=EXIT_ERROR,
                     )
             ledger_after = afs.fetch_ledger(cur)
+            manual_entries_after, _ = _evaluate_manual_pg_only(manual_files, ledger_after)
+            manual_pending_after = [e["filename"] for e in manual_entries_after if not e["completed"]]
             must_run_remaining = [
                 mf.ledger_key
                 for mf in ordered
@@ -3172,6 +3308,8 @@ def cmd_apply(
             "skipped": skipped_files,
             "destructive_pending": destructive_pending,
             "must_run": must_run_remaining,
+            "manual_pg_only": manual_entries_after,
+            "manual_pg_only_pending": manual_pending_after,
             "invalid_indexes_count": 0,
             "owner_check": owner_check,
         }
@@ -5097,7 +5235,10 @@ def cmd_apply_destructive(
         with conn.cursor() as cur:
             afs.ensure_ledger_table(cur)
             ledger = afs.fetch_ledger(cur)
-        entries, hard_blockers = _evaluate_plan(ordered, ledger)
+        manual_files, _ = discover_pg_only_migrations(repo_root, migrations_dir=migrations_dir)
+        entries, hard_blockers = _evaluate_plan(ordered, ledger, manual_files=manual_files)
+        _, manual_hard_blockers = _evaluate_manual_pg_only(manual_files, ledger)
+        hard_blockers.extend(manual_hard_blockers)
         if hard_blockers:
             raise PgMigrateError(
                 "plan_blocked",
@@ -5558,7 +5699,181 @@ def render_safe_summary(result: dict[str, Any]) -> str:
         lines.append(f"Not covered by the baseline, still to be run with `apply`: {len(result['must_run'])}")
         for f in result["must_run"]:
             lines.append(f"- `{f}`")
+    if result.get("manual_pg_only"):
+        lines.append("")
+        lines.append("#### Manual `pg_only/` migrations (run via `psql -f`, not auto-applied)")
+        lines.append("")
+        lines.append("| File | Kind | Status | Completed |")
+        lines.append("|---|---|---|---|")
+        for m in result["manual_pg_only"]:
+            completed_str = "yes" if m.get("completed") else "no (manual run required)"
+            lines.append(
+                f"| `{m.get('filename', '')}` | `{m.get('kind', '')}` | `{m.get('plan_action', '')}` | {completed_str} |"
+            )
     return "\n".join(lines) + "\n"
+
+
+def _extract_pg_only_index_targets(sql_text: str) -> list[tuple[str, str]]:
+    """Extract `(schema, index_name)` targets from `CREATE [UNIQUE] INDEX ... ON schema.table` statements."""
+    cleaned = re.sub(r"/\*[\s\S]*?\*/", " ", sql_text)
+    cleaned = re.sub(r"--[^\n]*", "", cleaned)
+    targets: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for match in _PG_ONLY_CREATE_INDEX_RE.finditer(cleaned):
+        idx = match.group("index").strip().lower()
+        schema = (match.group("schema") or "public").strip().lower()
+        pair = (schema, idx)
+        if pair not in seen:
+            seen.add(pair)
+            targets.append(pair)
+    return targets
+
+
+def cmd_register_manual_pg_only(
+    pg_spec: fpc.PgConnSpec,
+    *,
+    repo_root: Path,
+    target_file: str,
+    migrations_dir: Path | None = None,
+    verify_indexes: Sequence[str] | None = None,
+    git_sha: str | None = None,
+    run_id: str | None = None,
+    set_role: str | None = None,
+) -> dict[str, Any]:
+    """CR r5 #3: Register a manually applied `pg_only/` file in `sv_mirror.applied_sql_v1`
+    ONLY after verifying every target index exists AND has `pg_index.indisvalid = true`."""
+    manual_files, static_errors = discover_pg_only_migrations(repo_root, migrations_dir=migrations_dir)
+    if static_errors:
+        raise PgMigrateError(
+            "static_check_failed",
+            f"Static pg_only validation failed: {'; '.join(static_errors)}",
+            exit_code=EXIT_REFUSED,
+        )
+    norm_target = target_file.replace("\\", "/").strip()
+    mf: MigrationFile | None = None
+    for cand in manual_files:
+        if norm_target in (cand.ledger_key, cand.short_key, cand.basename, str(cand.abs_path)):
+            mf = cand
+            break
+    if mf is None:
+        raise PgMigrateError(
+            "manual_pg_only_file_not_found",
+            f"REFUSED: {target_file!r} is not a valid migration under pg_only/",
+            exit_code=EXIT_REFUSED,
+        )
+
+    index_targets: list[tuple[str, str]] = []
+    if verify_indexes:
+        for spec in verify_indexes:
+            if "." not in spec:
+                raise PgMigrateError(
+                    "invalid_verify_index_spec",
+                    f"REFUSED: --verify-index must be schema.index_name, got {spec!r}",
+                    exit_code=EXIT_REFUSED,
+                )
+            sch, idx = spec.split(".", 1)
+            index_targets.append((sch.strip().lower(), idx.strip().lower()))
+    else:
+        index_targets = _extract_pg_only_index_targets(mf.abs_path.read_text(encoding="utf-8"))
+
+    if not index_targets:
+        raise PgMigrateError(
+            "manual_pg_only_no_verifiable_index",
+            f"REFUSED: {mf.ledger_key} has no CREATE INDEX target to verify; pass --verify-index schema.index_name",
+            exit_code=EXIT_REFUSED,
+        )
+
+    conn = _open_conn_fail_closed(pg_spec, autocommit=False)
+    try:
+        _apply_session_role(conn, set_role)
+        verified_indexes: list[dict[str, Any]] = []
+        with conn.cursor() as cur:
+            for schema_name, idx_name in index_targets:
+                cur.execute(
+                    """
+                    SELECT i.indisvalid
+                      FROM pg_catalog.pg_index i
+                      JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid
+                      JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                     WHERE n.nspname = %s
+                       AND c.relname = %s
+                    """,
+                    (schema_name, idx_name),
+                )
+                row = cur.fetchone()
+                if row is None:
+                    conn.rollback()
+                    raise PgMigrateError(
+                        "manual_index_missing",
+                        f"REFUSED: target index {schema_name}.{idx_name} does not exist in PG; run psql -f first",
+                        exit_code=EXIT_REFUSED,
+                    )
+                is_valid = bool(row[0])
+                if not is_valid:
+                    conn.rollback()
+                    raise PgMigrateError(
+                        "manual_index_invalid",
+                        f"REFUSED: target index {schema_name}.{idx_name} has indisvalid=false; rebuild before registering",
+                        exit_code=EXIT_REFUSED,
+                    )
+                verified_indexes.append({"schema": schema_name, "index": idx_name, "indisvalid": True})
+
+            afs.ensure_ledger_table(cur)
+            ledger = afs.fetch_ledger(cur)
+            prev = ledger.get(mf.ledger_key)
+            if prev is not None and prev.get("status") in ("applied", "baseline"):
+                if not afs.ledger_sha_matches(mf.ledger_key, str(prev.get("sha256") or ""), mf.sha256):
+                    conn.rollback()
+                    raise PgMigrateError(
+                        "sha_mismatch_applied",
+                        f"REFUSED: {mf.ledger_key} already recorded with different SHA-256",
+                        exit_code=EXIT_REFUSED,
+                    )
+                conn.rollback()
+                return {
+                    "command": "register-manual",
+                    "status": "REGISTER_MANUAL_ALREADY_APPLIED",
+                    "filename": mf.ledger_key,
+                    "sha256": mf.sha256,
+                    "verified_indexes": verified_indexes,
+                }
+
+            now_iso = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            afs.upsert_ledger_row(
+                cur,
+                filename=mf.ledger_key,
+                sha256=mf.sha256,
+                applied_at=now_iso,
+                status="applied",
+                kind=mf.header.kind,
+                git_sha=git_sha,
+                run_id=run_id,
+                started_at=now_iso,
+                finished_at=now_iso,
+                error_code=None,
+            )
+        conn.commit()
+    except PgMigrateError:
+        raise
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+    return {
+        "command": "register-manual",
+        "status": "REGISTER_MANUAL_OK",
+        "filename": mf.ledger_key,
+        "sha256": mf.sha256,
+        "verified_indexes": verified_indexes,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -5647,6 +5962,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_base.add_argument("--exclusions", type=Path, default=None)
     p_base.add_argument("--run-id", default=None)
     p_base.add_argument("--advisory-wait-sec", type=float, default=DEFAULT_ADVISORY_WAIT_SEC)
+
+    p_reg = sub.add_parser(
+        "register-manual",
+        help="Verify target index(es) exist with indisvalid=true, then record a manual pg_only/ file as applied.",
+    )
+    _add_common(p_reg)
+    p_reg.add_argument("--file", required=True, help="Manual pg_only/ migration file path or short key.")
+    p_reg.add_argument(
+        "--verify-index",
+        action="append",
+        default=None,
+        help="Optional explicit schema.index_name to verify indisvalid=true (repeatable).",
+    )
+    p_reg.add_argument("--git-sha", default=None, help="Git commit SHA recorded in ledger.")
+    p_reg.add_argument("--run-id", default=None, help="Run identifier recorded in ledger.")
 
     return parser
 
@@ -5795,6 +6125,17 @@ def main(argv: list[str] | None = None) -> int:
                     run_id=args.run_id,
                     set_role=args.set_role,
                     advisory_wait_sec=args.advisory_wait_sec,
+                )
+            elif args.command == "register-manual":
+                result = cmd_register_manual_pg_only(
+                    pg_spec,
+                    repo_root=args.repo_root,
+                    target_file=args.file,
+                    migrations_dir=args.migrations_dir,
+                    verify_indexes=args.verify_index,
+                    git_sha=args.git_sha,
+                    run_id=args.run_id,
+                    set_role=args.set_role,
                 )
             else:  # pragma: no cover
                 raise PgMigrateError("unknown_command", f"Unknown command {args.command!r}", exit_code=EXIT_REFUSED)

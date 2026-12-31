@@ -1666,9 +1666,9 @@
       "lock_rationale": null
     },
     {
-      "statement_key": "core:read:55e120e3ecb8e01a",
+      "statement_key": "core:read:1d598f7350bc32ab",
       "file": "scripts/deploy_worker_with_provenance.mjs",
-      "function": "run",
+      "function": "isValidAllocatorForecastIndexPgDef",
       "runtime": "tools_scripts",
       "domain": "core",
       "domains": [
@@ -16084,9 +16084,9 @@
       "lock_rationale": null
     },
     {
-      "statement_key": "learning:read:5ab898da593283c9",
+      "statement_key": "learning:read:edb19d02500eb9db",
       "file": "scripts/deploy_worker_with_provenance.mjs",
-      "function": "run",
+      "function": "isValidAllocatorForecastIndexPgDef",
       "runtime": "tools_scripts",
       "domain": "learning",
       "domains": [
@@ -34201,9 +34201,9 @@
       "lock_rationale": null
     },
     {
-      "statement_key": "market:read:02895cf95db6e2c8",
+      "statement_key": "market:read:70d90bb48dcc8297",
       "file": "scripts/deploy_worker_with_provenance.mjs",
-      "function": "run",
+      "function": "isValidAllocatorForecastIndexPgDef",
       "runtime": "tools_scripts",
       "domain": "market",
       "domains": [
@@ -34223,9 +34223,9 @@
       "lock_rationale": null
     },
     {
-      "statement_key": "market:read:9ec0c516a43e6424",
+      "statement_key": "market:read:f7c5aff5c9d9efd5",
       "file": "scripts/deploy_worker_with_provenance.mjs",
-      "function": "run",
+      "function": "isValidAllocatorForecastIndexPgDef",
       "runtime": "tools_scripts",
       "domain": "market",
       "domains": [
@@ -48302,9 +48302,9 @@
       "lock_rationale": null
     },
     {
-      "statement_key": "ops:read:77d86d8519175484",
+      "statement_key": "ops:read:fff76a47714392e4",
       "file": "scripts/deploy_worker_with_provenance.mjs",
-      "function": "run",
+      "function": "isValidAllocatorForecastIndexPgDef",
       "runtime": "tools_scripts",
       "domain": "ops",
       "domains": [
@@ -48313,7 +48313,7 @@
       "direction": "read",
       "verb": "SELECT",
       "tables": [
-        "scheduler_execution_tickets_v1"
+        "artifact_deletion_claims_v1"
       ],
       "dynamic": false,
       "machine_translatable": "yes",
@@ -48324,9 +48324,9 @@
       "lock_rationale": null
     },
     {
-      "statement_key": "ops:read:f6e4393d0431dcfc",
+      "statement_key": "ops:read:8de76edeb47aa1a7",
       "file": "scripts/deploy_worker_with_provenance.mjs",
-      "function": "run",
+      "function": "runWorkerSchemaPreflight",
       "runtime": "tools_scripts",
       "domain": "ops",
       "domains": [
@@ -48335,7 +48335,7 @@
       "direction": "read",
       "verb": "SELECT",
       "tables": [
-        "artifact_deletion_claims_v1"
+        "scheduler_execution_tickets_v1"
       ],
       "dynamic": false,
       "machine_translatable": "yes",
@@ -64617,9 +64617,9 @@
       "lock_rationale": null
     },
     {
-      "statement_key": "paper:read:f5cd2c6fd871221c",
+      "statement_key": "paper:read:c8c35169fd6dff1e",
       "file": "scripts/deploy_worker_with_provenance.mjs",
-      "function": "run",
+      "function": "isValidAllocatorForecastIndexPgDef",
       "runtime": "tools_scripts",
       "domain": "paper",
       "domains": [
@@ -75169,9 +75169,9 @@
       "lock_rationale": null
     },
     {
-      "statement_key": "system_meta:read:42ff56b35896386b",
+      "statement_key": "system_meta:read:caa9246e10fe84b5",
       "file": "scripts/deploy_worker_with_provenance.mjs",
-      "function": "run",
+      "function": "runWorkerSchemaPreflight",
       "runtime": "tools_scripts",
       "domain": "system_meta",
       "domains": [],

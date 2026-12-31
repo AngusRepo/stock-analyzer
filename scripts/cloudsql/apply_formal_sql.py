@@ -649,7 +649,11 @@ def _ensure_ledger_and_select_only_grant(cur: Any) -> None:
         )
 
     cur.execute(f"REVOKE ALL ON TABLE {q_schema}.{q_table} FROM PUBLIC")
+    # W4 (roles_w4.sql / grants_w4.sql): sv_trade and sv_worker_bg hold zero sv_mirror grants.
+    w4_active = _is_w4_active(cur)
     for role in LEDGER_SELECT_ONLY_ROLES:
+        if w4_active and role in ("sv_trade", "sv_worker_bg"):
+            continue
         cur.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (role,))
         if cur.fetchone() is not None:
             q_role = _q_ident(role)

@@ -1313,6 +1313,110 @@ class TestPgMigrateLivePG16(unittest.TestCase):
                 conn.execute("DROP SCHEMA IF EXISTS sv_mirror CASCADE")
                 conn.execute(f'DROP ROLE IF EXISTS "{canary_user}"')
 
+    def test_9_cr_r5_3_pg_only_manual_visibility_and_register_manual_indisvalid_live(self) -> None:
+        """PR #990 CR r5 #3:
+        - plan / apply / render_safe_summary surface pg_only/ manual files and whether applied.
+        - register-manual refuses when index is missing OR exists with pg_index.indisvalid=false.
+        - register-manual succeeds once index is valid, writing status='applied' to ledger.
+        - Subsequent plan / apply remain PLAN_OK / APPLY_OK with 0 ledger_file_missing_from_repo,
+          and SHA drift on a registered pg_only file is detected."""
+        self._reset_schemas()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            mroot = root / "scripts" / "cloudsql" / "pg_migrations"
+            _write_mig(
+                mroot,
+                "learning",
+                "0001_base_tbl.sql",
+                "-- pg-migrate: kind=additive\n-- pg-migrate: tx=on\n"
+                "CREATE TABLE learning.r5_tbl (id INT PRIMARY KEY, tag TEXT);\n",
+            )
+            manual_sql = (
+                "-- pg-migrate: kind=additive\n"
+                "-- pg-migrate: tx=off\n"
+                "-- pg-migrate: runner=manual_psql\n"
+                "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_r5_tbl_tag ON learning.r5_tbl (tag);\n"
+            )
+            p_manual = _write_mig(mroot, "pg_only", "0001_manual_idx.sql", manual_sql)
+            manual_key = "pg_migrations/pg_only/0001_manual_idx.sql"
+
+            # Apply base table first; apply result must report manual_pg_only pending!
+            r_apply = self._apply(root)
+            self.assertEqual((r_apply["status"], r_apply["applied_count"]), ("APPLY_OK", 1))
+            self.assertEqual(r_apply["manual_pg_only_pending"], [manual_key])
+            self.assertEqual(len(r_apply["manual_pg_only"]), 1)
+            self.assertEqual(r_apply["manual_pg_only"][0]["filename"], manual_key)
+            self.assertEqual(r_apply["manual_pg_only"][0]["plan_action"], "manual_pending")
+            self.assertFalse(r_apply["manual_pg_only"][0]["completed"])
+
+            # Plan and job summary must surface pending manual_pg_only file
+            r_plan_pending = pm.cmd_plan(self.pg_spec, repo_root=root, migrations_dir=mroot)
+            self.assertEqual(r_plan_pending["status"], "PLAN_OK")
+            self.assertEqual(r_plan_pending["manual_pg_only_pending"], [manual_key])
+            md_pending = pm.render_safe_summary(r_plan_pending)
+            self.assertIn(manual_key, md_pending)
+            self.assertIn("manual_pending", md_pending)
+
+            # 1) register-manual BEFORE index exists -> MUST refuse!
+            with self.assertRaises(pm.PgMigrateError) as ctx_missing:
+                pm.cmd_register_manual_pg_only(
+                    self.pg_spec, target_file=manual_key, repo_root=root, migrations_dir=mroot
+                )
+            self.assertEqual(ctx_missing.exception.error_code, "manual_index_missing")
+
+            # 2) Create index, then mark pg_index.indisvalid = false -> MUST STILL refuse!
+            with self.psycopg.connect(self.dsn, autocommit=True) as conn:
+                conn.execute("CREATE INDEX idx_r5_tbl_tag ON learning.r5_tbl (tag)")
+                conn.execute(
+                    "UPDATE pg_index SET indisvalid = false "
+                    "WHERE indexrelid = 'learning.idx_r5_tbl_tag'::regclass"
+                )
+            with self.assertRaises(pm.PgMigrateError) as ctx_invalid:
+                pm.cmd_register_manual_pg_only(
+                    self.pg_spec, target_file=manual_key, repo_root=root, migrations_dir=mroot
+                )
+            self.assertEqual(ctx_invalid.exception.error_code, "manual_index_invalid")
+
+            # 3) Restore indisvalid = true -> register-manual SUCCEEDS!
+            with self.psycopg.connect(self.dsn, autocommit=True) as conn:
+                conn.execute(
+                    "UPDATE pg_index SET indisvalid = true "
+                    "WHERE indexrelid = 'learning.idx_r5_tbl_tag'::regclass"
+                )
+            r_reg = pm.cmd_register_manual_pg_only(
+                self.pg_spec, target_file=manual_key, repo_root=root, migrations_dir=mroot
+            )
+            self.assertEqual(r_reg["status"], "REGISTER_MANUAL_OK")
+            self.assertEqual(r_reg["filename"], manual_key)
+            self.assertEqual(
+                r_reg["verified_indexes"],
+                [{"schema": "learning", "index": "idx_r5_tbl_tag", "indisvalid": True}],
+            )
+
+            # 4) Plan & apply after registration -> PLAN_OK, 0 ledger_file_missing_from_repo, applied in summary!
+            r_plan_done = pm.cmd_plan(self.pg_spec, repo_root=root, migrations_dir=mroot)
+            self.assertEqual(r_plan_done["status"], "PLAN_OK", r_plan_done)
+            self.assertEqual(r_plan_done["blockers"], [])
+            self.assertEqual(r_plan_done["manual_pg_only_pending"], [])
+            self.assertEqual(r_plan_done["manual_pg_only"][0]["plan_action"], "manual_applied")
+            self.assertTrue(r_plan_done["manual_pg_only"][0]["completed"])
+            md_done = pm.render_safe_summary(r_plan_done)
+            self.assertIn(manual_key, md_done)
+            self.assertIn("manual_applied", md_done)
+
+            r_apply_noop = self._apply(root)
+            self.assertEqual((r_apply_noop["status"], r_apply_noop["applied_count"]), ("APPLY_OK", 0))
+            self.assertEqual(r_apply_noop["manual_pg_only_pending"], [])
+
+            # 5) Mutate registered pg_only file -> plan MUST catch SHA drift!
+            p_manual.write_text(manual_sql + "-- drifted\n", encoding="utf-8")
+            r_plan_drift = pm.cmd_plan(self.pg_spec, repo_root=root, migrations_dir=mroot)
+            self.assertEqual(r_plan_drift["status"], "PLAN_BLOCKED")
+            self.assertTrue(
+                any("sha_mismatch_applied" in b and manual_key in b for b in r_plan_drift["blockers"]),
+                r_plan_drift["blockers"],
+            )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

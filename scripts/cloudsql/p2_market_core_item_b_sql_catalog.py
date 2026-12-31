@@ -736,13 +736,13 @@ def load_all_item_b_sql_pairs(repo_root: Path = REPO_ROOT) -> dict[str, ItemBSql
     dw_d1 = _extract_d1_by_inventory_key(dw_file, repo_root)
     dw_pg = extract_ts_constants(dw_file, repo_root)
     dw_specs: tuple[tuple[str, str, str, str], ...] = (
-        ("deploy_preflight.ops_tickets", "ops:read:77d86d8519175484", "ops", "DEPLOY_PREFLIGHT_OPS_TICKETS_PG_SQL"),
-        ("deploy_preflight.core_market_risk_quality", "core:read:55e120e3ecb8e01a", "core", "DEPLOY_PREFLIGHT_CORE_MARKET_RISK_QUALITY_PG_SQL"),
-        ("deploy_preflight.market_regime_revisions", "market:read:9ec0c516a43e6424", "market", "DEPLOY_PREFLIGHT_MARKET_REGIME_REVISIONS_PG_SQL"),
-        ("deploy_preflight.market_momentum_pool_def", "market:read:02895cf95db6e2c8", "market", "DEPLOY_PREFLIGHT_MARKET_MOMENTUM_POOL_DEF_PG_SQL"),
-        ("deploy_preflight.paper_intraday_nav_risk", "paper:read:f5cd2c6fd871221c", "paper", "DEPLOY_PREFLIGHT_PAPER_INTRADAY_NAV_RISK_PG_SQL"),
-        ("deploy_preflight.ops_artifact_deletion_claims", "ops:read:f6e4393d0431dcfc", "ops", "DEPLOY_PREFLIGHT_OPS_ARTIFACT_DELETION_CLAIMS_PG_SQL"),
-        ("deploy_preflight.ops_allocator_index", "system_meta:read:42ff56b35896386b", "ops", "DEPLOY_PREFLIGHT_OPS_ALLOCATOR_INDEX_PG_SQL"),
+        ("deploy_preflight.ops_tickets", "ops:read:8de76edeb47aa1a7", "ops", "DEPLOY_PREFLIGHT_OPS_TICKETS_PG_SQL"),
+        ("deploy_preflight.core_market_risk_quality", "core:read:1d598f7350bc32ab", "core", "DEPLOY_PREFLIGHT_CORE_MARKET_RISK_QUALITY_PG_SQL"),
+        ("deploy_preflight.market_regime_revisions", "market:read:f7c5aff5c9d9efd5", "market", "DEPLOY_PREFLIGHT_MARKET_REGIME_REVISIONS_PG_SQL"),
+        ("deploy_preflight.market_momentum_pool_def", "market:read:70d90bb48dcc8297", "market", "DEPLOY_PREFLIGHT_MARKET_MOMENTUM_POOL_DEF_PG_SQL"),
+        ("deploy_preflight.paper_intraday_nav_risk", "paper:read:c8c35169fd6dff1e", "paper", "DEPLOY_PREFLIGHT_PAPER_INTRADAY_NAV_RISK_PG_SQL"),
+        ("deploy_preflight.ops_artifact_deletion_claims", "ops:read:fff76a47714392e4", "ops", "DEPLOY_PREFLIGHT_OPS_ARTIFACT_DELETION_CLAIMS_PG_SQL"),
+        ("deploy_preflight.ops_allocator_index", "system_meta:read:caa9246e10fe84b5", "ops", "DEPLOY_PREFLIGHT_OPS_ALLOCATOR_INDEX_PG_SQL"),
     )
     for sid, ikey, dom, pg_sym in dw_specs:
         _add(ItemBSqlPair(
@@ -754,7 +754,7 @@ def load_all_item_b_sql_pairs(repo_root: Path = REPO_ROOT) -> dict[str, ItemBSql
             pg_sql=dw_pg[pg_sym],
         ))
     # Split the 3-statement learning S12 cold-table probe verbatim from production string
-    s12_parts = [p.strip() + ";" for p in dw_d1["learning:read:5ab898da593283c9"].split(";") if p.strip()]
+    s12_parts = [p.strip() + ";" for p in dw_d1["learning:read:edb19d02500eb9db"].split(";") if p.strip()]
     if len(s12_parts) != 3:
         raise ValueError(f"Expected 3 semicolon-separated S12 cold probe queries, got {len(s12_parts)}")
     for idx, (sid_sfx, pg_sym) in enumerate((
@@ -764,7 +764,7 @@ def load_all_item_b_sql_pairs(repo_root: Path = REPO_ROOT) -> dict[str, ItemBSql
     )):
         _add(ItemBSqlPair(
             statement_id=f"deploy_preflight.learning_s12_cold_{sid_sfx}",
-            inventory_key="learning:read:5ab898da593283c9",
+            inventory_key="learning:read:edb19d02500eb9db",
             batch="955-tool", domain="learning", domains=("learning",), file=dw_file,
             pg_symbol=pg_sym, direction="read",
             d1_sql=s12_parts[idx],

@@ -704,6 +704,8 @@ jobs:
     if: vars.CD_PG_MIGRATE_ENABLED == 'true' && github.ref == 'refs/heads/main' && needs.plan.outputs.controller == 'true' && needs.plan.outputs.identity == 'reuse' && !(github.event_name == 'workflow_dispatch' && inputs.mode != 'deploy')
     permissions:
       contents: read
+      # GitHub checks every job of the called workflow, skipped ones too: its destructive jobs ask for this.
+      actions: read
       id-token: write
     uses: ./.github/workflows/pg-migrate.yml
     secrets: inherit

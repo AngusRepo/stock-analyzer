@@ -3,13 +3,20 @@
  * the p4 roster, OPB and KV drift reads 900-3600 s).
  * The cache is MONITORING_CACHE (memory + KV, kvCache.ts) when bound, as on workers.dev; otherwise the Cache API.
  * Every response carries generated_at and rows_read (sum of D1 meta.rows_read of the reads behind it). */
+import type { Bindings } from '../types'
+import {
+  buildPgRoutingStatus,
+  runWithDbRouting,
+  type PgClientFactory,
+  type PgSqlRegistryLookup,
+} from '../lib/pgD1Adapter'
 import { authorize } from './auth'
 import { capacityReport } from './capacity'
 import { cicdReport, type CicdIo } from './cicd'
 import { chainAlertsReport, chainHistoryReport, chainStateReport, chainTimelineReport, isoStamp } from './chain'
 import { dataReadinessReport } from './dataReadiness'
 import { dataSourcesReport } from './dataSources'
-import { readOnlyEnv, isIsoDate, twDate, type Memo, type MonitoringEnv } from './env'
+import { readOnlyEnv, withAllowlistedMonitoringKv, isIsoDate, twDate, type Memo, type MonitoringEnv } from './env'
 import { CHAIN_IDS, isChainId, type ChainId } from './judgment/chainCatalog'
 import { evidenceClocksReport } from './evidenceClocks'
 import { ReadLedger, type ExecutedQuery } from './readOnlyD1'
@@ -42,6 +49,8 @@ type Route = {
   params: string[]
   /** Dashboard page (dashboard_design.md) and the indicative /monitoring/... name it replaces. */
   page: string
+  /** False for KV/HTTP-only routes that never query D1 or PG (avoids unnecessary DB routing KV reads). */
+  usesDb?: boolean
   run: (env: MonitoringEnv, nowMs: number, query: Query, io: CicdIo) => Promise<Record<string, unknown>>
 }
 
@@ -133,7 +142,7 @@ export const V6_ROUTES: Record<string, Route> = withStamps(V6_SOURCES)
 
 /** OBS-CICD-1204: GitHub Actions and the units' public provenance, no D1 (cicd.ts, monitoringCicd.test.ts). */
 export const CICD_ROUTES: Record<string, Route> = {
-  '/v1/cicd/status': { ttl: TIMELINE_TTL_S, params: [], page: '② 頁底部署與 CI（線上版本 vs main、CD 結果、等核准、CI gate）',
+  '/v1/cicd/status': { ttl: TIMELINE_TTL_S, params: [], usesDb: false, page: '② 頁底部署與 CI（線上版本 vs main、CD 結果、等核准、CI gate）',
     run: (env, nowMs, _query, io) => cicdReport(env, nowMs, io) },
 }
 
@@ -142,6 +151,7 @@ export const TRADING_CHANNEL_ROUTES: Record<string, Route> = {
   '/v1/trading/channel-health': {
     ttl: STATE_TTL_S,
     params: ['probe'],
+    usesDb: false,
     page: '① 交易通道健康條（shioaji-proxy /health）',
     run: (env, nowMs, query, io) => tradingChannelHealthReport(env, nowMs, io, { forceProbe: probeParam(query) }),
   },
@@ -149,7 +159,7 @@ export const TRADING_CHANNEL_ROUTES: Record<string, Route> = {
 
 export const ROUTES: Record<string, Route> = {
   '/v1/trading-day': {
-    ttl: STATE_TTL_S, params: ['date'], page: '① ② ④ (holiday gating)',
+    ttl: STATE_TTL_S, params: ['date'], usesDb: false, page: '① ② ④ (holiday gating)',
     run: async (env, nowMs, query) => {
       const date = dateParam(query) ?? twDate(nowMs)
       const trading = await isTradingDay(env, date)
@@ -187,6 +197,9 @@ export type MonitoringDeps = {
   /** Route cache (Cache API or kvCache); null disables caching. */
   cache: Pick<Cache, 'match' | 'put'> | null
   onQuery?: (query: ExecutedQuery) => void
+  /** Optional test seams for live PG16 / unit testing of Hyperdrive monitoring path. */
+  pgClientFactory?: PgClientFactory
+  pgSqlRegistry?: PgSqlRegistryLookup
 }
 
 function json(status: number, body: unknown, headers: Record<string, string> = {}): Response {
@@ -238,16 +251,45 @@ export function createMonitoringHandler(deps: MonitoringDeps) {
     const url = new URL(request.url)
     const route = ROUTES[url.pathname]
     if (!route) return json(404, { error: 'not_found', routes: Object.keys(ROUTES) })
+    const pgRouting = buildPgRoutingStatus(env, 'HYPERDRIVE_MONITORING')
     const key = cacheKey(url, route)
     if (deps.cache) {
       const hit = await deps.cache.match(key)
-      if (hit) return served(hit, 'HIT')
+      if (hit) {
+        try {
+          const cachedBody = await hit.clone().json() as Record<string, unknown>
+          if (cachedBody && typeof cachedBody === 'object' && !Array.isArray(cachedBody)) {
+            return served(json(hit.status, { ...cachedBody, pg_routing: pgRouting }), 'HIT')
+          }
+        } catch {
+          // fall through to original cached body
+        }
+        return served(hit, 'HIT')
+      }
     }
     const ledger = new ReadLedger(deps.onQuery)
     let body: Record<string, unknown>
     try {
       const memo = deps.cache ? cacheMemo(deps.cache, url.origin) : undefined
-      body = await route.run({ ...readOnlyEnv(env, ledger), MEMO: memo }, nowMs, url.searchParams, { fetch: deps.fetch })
+      const guardedEnv = withAllowlistedMonitoringKv(env)
+      if (route.usesDb === false) {
+        body = await route.run({ ...guardedEnv, MEMO: memo }, nowMs, url.searchParams, { fetch: deps.fetch })
+      } else {
+        body = await runWithDbRouting(
+          guardedEnv as unknown as Partial<Bindings>,
+          'monitoring:fetch',
+          async () => {
+            const routedEnv = readOnlyEnv({ ...guardedEnv, MEMO: memo }, ledger)
+            return route.run(routedEnv, nowMs, url.searchParams, { fetch: deps.fetch })
+          },
+          {
+            hyperdriveBinding: env.HYPERDRIVE_MONITORING,
+            readOnly: true,
+            clientFactory: deps.pgClientFactory,
+            registry: deps.pgSqlRegistry,
+          },
+        )
+      }
     } catch (error) {
       if (error instanceof BadRequest) return json(400, { error: 'bad_request', detail: error.message })
       console.error(`[monitoring] ${url.pathname} failed:`, error)
@@ -255,7 +297,7 @@ export function createMonitoringHandler(deps: MonitoringDeps) {
     }
     const response = json(200, {
       generated_at: new Date(nowMs).toISOString(), rows_read: ledger.rowsRead, queries: ledger.queries.length,
-      cache_ttl_s: route.ttl, ...body,
+      cache_ttl_s: route.ttl, pg_routing: pgRouting, ...body,
     }, { 'cache-control': `max-age=${route.ttl}` })
     if (deps.cache) {
       const stored = deps.cache.put(key, response.clone())

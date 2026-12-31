@@ -364,6 +364,7 @@ export async function flushPendingRiskAuditBackfill(
       // Keep stored JSON string if unparseable
     }
     try {
+      // routedLockedExecute already opens the PG transaction and takes the per-record advisory lock.
       await routedLockedExecute({
         domain: 'execution',
         db,

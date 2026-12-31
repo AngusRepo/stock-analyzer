@@ -1,5 +1,6 @@
 import type { Bindings } from '../types'
 import { databaseForDataDomain } from './dataDomainRegistry'
+import { advisoryLock, withDomainTransaction } from './pgDomainTransaction'
 import { auditRotcToListedDrift, type RotcToListedAuditReceipt } from './rotcToListedAudit'
 
 export const FINLAB_TAXONOMY_OWNER = 'finlab_taxonomy_tags'
@@ -170,11 +171,18 @@ export async function syncFinLabIndustryProjection(env: Bindings): Promise<{
     .filter(Boolean)
     .sort()
   for (let offset = 0; offset < changed.length; offset += 80) {
-    await coreDb.batch(changed.slice(offset, offset + 80).map((row) =>
-      coreDb.prepare(
-        "UPDATE stocks SET sector=?, updated_at=datetime('now') WHERE symbol=?",
-      ).bind(canonical.get(String(row.symbol)) ?? null, row.symbol),
-    ))
+    const slice = changed.slice(offset, offset + 80)
+    await withDomainTransaction(
+      coreDb,
+      'core',
+      [advisoryLock('core', 'core:stocks:screener_watchlist')],
+      () => coreDb.batch(slice.map((row) =>
+        coreDb.prepare(
+          "UPDATE stocks SET sector=?, updated_at=datetime('now') WHERE symbol=?",
+        ).bind(canonical.get(String(row.symbol)) ?? null, row.symbol),
+      )),
+      { onLockTimeout: 'retry' },
+    )
   }
   if (changed.length) {
     await Promise.all([

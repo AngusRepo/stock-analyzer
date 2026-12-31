@@ -531,7 +531,7 @@ SELECT shadow_id, candidate_registry_id, ga_candidate_id, status,
        source_run_id, source_cadence, last_evidence_business_date
   FROM learning.ga_optimizer_shadow_candidates_v1
  WHERE status = 'ACTIVE'
- ORDER BY created_at ASC, shadow_id ASC
+ ORDER BY created_at ASC NULLS FIRST, shadow_id ASC, legacy_rowid ASC
  LIMIT 1
 """.strip()
 

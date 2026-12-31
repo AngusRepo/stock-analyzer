@@ -27,6 +27,21 @@ jobs:
     name: ${{ matrix.suite }} (${{ matrix.side }})
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_HOST_AUTH_METHOD: trust
+          POSTGRES_DB: sv_test_ci
+          POSTGRES_INITDB_ARGS: --locale=C --encoding=UTF8
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d sv_test_ci"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     strategy:
       fail-fast: false
       matrix:
@@ -125,6 +140,8 @@ jobs:
         env:
           HYGIENE_BASE_SHA: ${{ matrix.suite == 'hygiene' && matrix.side == 'head' && steps.ref.outputs.base || '' }}
           HYGIENE_REQUIRE_DIFF: ${{ matrix.suite == 'hygiene' && matrix.side == 'head' && github.event_name == 'pull_request' && '1' || '' }}
+          PG16_TEST_URL: ${{ (matrix.suite == 'worker' || startsWith(matrix.suite, 'controller')) && 'postgres://postgres@127.0.0.1:5432/sv_test_ci' || '' }}
+          PG988_TEST_DSN: ${{ startsWith(matrix.suite, 'controller') && 'postgres://postgres@127.0.0.1:5432/sv_test_ci' || '' }}
         run: bash .ci-tools/ci/run_suite.sh "${{ matrix.suite }}" "$RUNNER_TEMP/failures.txt"
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -155,6 +172,21 @@ jobs:
     if: always() && needs.suite.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_HOST_AUTH_METHOD: trust
+          POSTGRES_DB: sv_test_ci
+          POSTGRES_INITDB_ARGS: --locale=C --encoding=UTF8
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d sv_test_ci"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     steps:
       # Code under rerun is the head; the rerun tooling comes from github.sha like the suites.
       # Same history as the controller suites: reruns may read older committed sources.
@@ -191,6 +223,9 @@ jobs:
         with:
           python-version: '3.11'
       - name: Rerun them
+        env:
+          PG16_TEST_URL: postgres://postgres@127.0.0.1:5432/sv_test_ci
+          PG988_TEST_DSN: postgres://postgres@127.0.0.1:5432/sv_test_ci
         run: bash .ci-tools/ci/rerun_controller.sh "$RUNNER_TEMP/new.txt" "$RUNNER_TEMP/flaky.txt"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -218,6 +253,9 @@ jobs:
       - name: Check them on base
         if: steps.base.outputs.check == 'true' && (github.event_name == 'pull_request' || github.event_name == 'push')
         working-directory: .base-tree
+        env:
+          PG16_TEST_URL: postgres://postgres@127.0.0.1:5432/sv_test_ci
+          PG988_TEST_DSN: postgres://postgres@127.0.0.1:5432/sv_test_ci
         run: bash ../.ci-tools/ci/rerun_controller.sh --base "$RUNNER_TEMP/stale.txt" "$RUNNER_TEMP/new.txt" "$RUNNER_TEMP/flaky.txt"
       - name: Default stale list
         run: touch "$RUNNER_TEMP/stale.txt"

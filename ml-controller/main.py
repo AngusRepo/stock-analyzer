@@ -22,7 +22,10 @@ from services.json_logging import RootTicketMiddleware, configure_json_logging
 # One JSON object per log line (Cloud Logging jsonPayload); same levels as before (root WARNING).
 configure_json_logging()
 from pg_mirror.hook import install as install_pg_mirror_hook
+from pg_mirror import connect as _pg_connect
+from services.pg_d1_adapter import DbRoutingMiddleware, register_default_pg_connect_fn
 install_pg_mirror_hook(source="controller:ml-controller")
+register_default_pg_connect_fn(_pg_connect.connect)
 from services.modal_client import batch_predict_contract
 from routers import paper_corporate, paired_nav, research_validation, news, deploy_consistency, pg_mirror_ops
 
@@ -68,6 +71,8 @@ def _cors_origins() -> list[str]:
     ]
     return list(dict.fromkeys(origin for origin in defaults if origin))
 
+# Card #988 W1: freeze all 7 domains' KV routing ONCE per HTTP request into ContextVar.
+app.add_middleware(DbRoutingMiddleware)
 # L1 correlation: the Worker's X-Root-Ticket-Id reaches every log line and Cloud Run Job env.
 app.add_middleware(RootTicketMiddleware)
 app.add_middleware(

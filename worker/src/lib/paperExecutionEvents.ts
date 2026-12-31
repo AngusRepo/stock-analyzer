@@ -1,4 +1,5 @@
 import type { Bindings } from '../types'
+import { isMissingTableError } from './d1ErrorClassification'
 import { paperExecutionUUID } from './paperExecutionScope'
 import { paperDomainDatabase } from './paperDomainDatabase'
 import { twToday } from './dateUtils'
@@ -33,10 +34,6 @@ export function normalizePaperExecutionEvent(input: PaperExecutionEventInput): R
     pendingRunId: input.pendingRunId ?? null,
     source: input.source ?? null,
   }
-}
-
-function isMissingTableError(error: unknown): boolean {
-  return /no such table/i.test(String(error))
 }
 
 export async function recordPaperExecutionEvent(

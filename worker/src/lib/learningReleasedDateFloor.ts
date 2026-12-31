@@ -6,6 +6,8 @@
 // No new tables (dataDomainRegistry.ts stays untouched / reuse). Monotonic triggers in
 // learning 0079, learning 0081, and market 0019 forbid lowering markers or writing released dates.
 
+import { isMissingTableError, pgExecutorForDatabase } from './pgD1Adapter'
+
 export const DECISION_LOG_FLOOR_DATASET = 'strategy_decision_log' as const
 export const DECISION_LOG_FLOOR_MARKER_DATASET = 'strategy_decision_log:released_floor' as const
 export const DECISION_LOG_FLOOR_MARKER_PREFIX = 'released-floor:strategy_decision_log:' as const
@@ -108,19 +110,28 @@ export async function loadReleasedDateFloorState(
   const markerDataset = releasedFloorMarkerDataset(datasetId)
   const prefix = releasedFloorMarkerPrefix(datasetId)
   try {
-    // idx_learning_release_dataset_v1 (dataset_id, artifact_id, ...): one index seek.
-    const stmt = db.prepare(`SELECT MAX(artifact_id) AS marker FROM learning_retention_releases_v1 WHERE dataset_id=?`)
-      .bind(markerDataset)
-    const row = typeof stmt.first === 'function'
-      ? await stmt.first<{ marker: string | null }>()
-      : ((await stmt.all<{ marker: string | null }>()).results?.[0] ?? null)
+    const pg = pgExecutorForDatabase(db)
+    let row: { marker: string | null } | null = null
+    if (pg) {
+      const res = await pg.query<{ marker: string | null }>(LOAD_LEARNING_RELEASED_DATE_FLOOR_PG_SQL, [markerDataset])
+      row = res.rows[0] ?? null
+    } else {
+      // idx_learning_release_dataset_v1 (dataset_id, artifact_id, ...): one index seek.
+      const stmt = db.prepare(`SELECT MAX(artifact_id) AS marker FROM learning_retention_releases_v1 WHERE dataset_id=?`)
+        .bind(markerDataset)
+      row = typeof stmt.first === 'function'
+        ? await stmt.first<{ marker: string | null }>()
+        : ((await stmt.all<{ marker: string | null }>()).results?.[0] ?? null)
+    }
     const marker = String(row?.marker ?? '')
     if (!marker) return { floor: null, receiptsTable: true }
     const floor = marker.startsWith(prefix) ? marker.slice(prefix.length) : ''
     if (!ISO_DATE.test(floor)) throw new Error(`retention_date_floor_marker_invalid:${marker.slice(0, 80)}`)
     return { floor, receiptsTable: true }
   } catch (error) {
-    if (/no such table/i.test(error instanceof Error ? error.message : String(error))) return { floor: null, receiptsTable: false }
+    if (isMissingTableError(error) || /no such table/i.test(error instanceof Error ? error.message : String(error))) {
+      return { floor: null, receiptsTable: false }
+    }
     throw error
   }
 }
@@ -133,19 +144,26 @@ export async function loadMarketReleasedDateFloor(
   const markerDataset = releasedFloorMarkerDataset(datasetId)
   const prefix = releasedFloorMarkerPrefix(datasetId)
   try {
-    // idx_market_release_dataset_v1 (dataset_id, artifact_id, ...): one index seek.
-    const stmt = db.prepare(`SELECT MAX(artifact_id) AS marker FROM market_retention_releases_v1 WHERE dataset_id=?`)
-      .bind(markerDataset)
-    const row = typeof stmt.first === 'function'
-      ? await stmt.first<{ marker: string | null }>()
-      : ((await stmt.all<{ marker: string | null }>()).results?.[0] ?? null)
+    const pg = pgExecutorForDatabase(db)
+    let row: { marker: string | null } | null = null
+    if (pg) {
+      const res = await pg.query<{ marker: string | null }>(LOAD_MARKET_RELEASED_DATE_FLOOR_PG_SQL, [markerDataset])
+      row = res.rows[0] ?? null
+    } else {
+      // idx_market_release_dataset_v1 (dataset_id, artifact_id, ...): one index seek.
+      const stmt = db.prepare(`SELECT MAX(artifact_id) AS marker FROM market_retention_releases_v1 WHERE dataset_id=?`)
+        .bind(markerDataset)
+      row = typeof stmt.first === 'function'
+        ? await stmt.first<{ marker: string | null }>()
+        : ((await stmt.all<{ marker: string | null }>()).results?.[0] ?? null)
+    }
     const marker = String(row?.marker ?? '')
     if (!marker) return null
     const floor = marker.startsWith(prefix) ? marker.slice(prefix.length) : ''
     if (!ISO_DATE.test(floor)) throw new Error(`retention_date_floor_marker_invalid:${marker.slice(0, 80)}`)
     return floor
   } catch (error) {
-    if (/no such table/i.test(error instanceof Error ? error.message : String(error))) return null
+    if (isMissingTableError(error) || /no such table/i.test(error instanceof Error ? error.message : String(error))) return null
     throw error
   }
 }

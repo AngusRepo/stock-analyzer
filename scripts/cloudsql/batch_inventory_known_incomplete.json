@@ -3,8 +3,8 @@
   "spec_ref": "output/cloudsql-pg-native-cutover-20261225/SPEC.md",
   "policy": "Monotonic shrink-only allowlist for unmerged/unfinished Wave 8B batches (Card #955 Item C). New statement keys are FORBIDDEN; entries may only be removed via --shrink-allowlist as batches merge, reaching 0 by zero_by.",
   "zero_by": "2027-01-08",
-  "baseline_max_incomplete_statements": 408,
-  "baseline_max_incomplete_batches": 12,
+  "baseline_max_incomplete_statements": 402,
+  "baseline_max_incomplete_batches": 11,
   "incomplete_batches": {
     "954-D1only": {
       "status": "not_started_d1only",
@@ -177,7 +177,6 @@
         "learning:write:5f79ec773dd9a4d4",
         "learning:write:67aee5329220c2d1",
         "learning:write:81c4682f896d05f3",
-        "learning:write:8cc713cc4e183ac9",
         "learning:write:a9e93583f155a7be",
         "learning:write:ac1dff30eef214a1",
         "learning:write:b1725d553c698ac2",
@@ -194,8 +193,6 @@
         "market:read:c6eaa4e307835f4e",
         "market:read:f15a738fe8da893b",
         "multi_domain:read:72106dded37a8aba",
-        "multi_domain:read:e13ea336a0d9a300",
-        "multi_domain:write:7e3f6e3a8141ef7a",
         "ops:read:096266f9f625f68c",
         "ops:read:efbe6932075b8a2e",
         "ops:write:7670f1244c61c972",
@@ -217,14 +214,6 @@
         "system_meta:read:fab75259fe980fa5"
       ]
     },
-    "955-b1": {
-      "status": "pr_open_pending_merge",
-      "pr": "#902",
-      "allowed_statement_keys": [
-        "system_meta:read:afeeaf876fb8b6f8",
-        "system_meta:read:c09f27bbd268167c"
-      ]
-    },
     "955-b2": {
       "status": "pr_open_pending_merge",
       "pr": "#929",
@@ -241,7 +230,6 @@
       "status": "pr_open_pending_merge",
       "pr": "#936",
       "allowed_statement_keys": [
-        "market:write:cd033869041870eb",
         "multi_domain:read:5e7791e7b49c205e",
         "multi_domain:write:ee7ea6e0343c5085"
       ]

@@ -2274,9 +2274,9 @@ export const LATEST_TABLE_MAX_DATE_PG_SQL_BY_TABLE: Record<string, string> = {
 }
 
 export const LATEST_TABLE_COUNT_ON_DATE_PG_SQL_BY_TABLE: Record<string, string> = {
-  stock_prices: 'SELECT COUNT(*)::BIGINT AS count FROM market.stock_prices WHERE date = $1',
-  chip_data: 'SELECT COUNT(*)::BIGINT AS count FROM market.chip_data WHERE date = $1',
-  technical_indicators: 'SELECT COUNT(*)::BIGINT AS count FROM market.technical_indicators WHERE date = $1',
+  stock_prices: 'SELECT COUNT(*) AS count FROM market.stock_prices WHERE date = $1',
+  chip_data: 'SELECT COUNT(*) AS count FROM market.chip_data WHERE date = $1',
+  technical_indicators: 'SELECT COUNT(*) AS count FROM market.technical_indicators WHERE date = $1',
   predictions: 'SELECT COUNT(*)::BIGINT AS count FROM learning.predictions WHERE prediction_date = $1',
 }
 

@@ -653,6 +653,10 @@ COLD_AVAILABLE_PG_SQL = (
 COLD_OBJECT_ROW_PG_SQL = (
     f"SELECT {_COLD_OBJECT_PG_COLUMNS} FROM learning.paired_nav_cold_objects_v1 WHERE snapshot_id = $1"
 )
+COLD_FROZEN_PARTS_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+COLD_FROZEN_PARTS_ADVISORY_LOCK_PG_SQL = (
+    "SELECT pg_advisory_xact_lock(hashtextextended('learning:paired_nav_frozen_parts:' || $1::text, 0))"
+)
 WRITE_COLD_VIEW_INSERT_PG_SQL = (
     "INSERT INTO learning.paired_nav_cold_views_v1 (snapshot_id, part_no, payload_text) "
     "VALUES ($1, $2, $3) ON CONFLICT (snapshot_id, part_no) DO NOTHING"

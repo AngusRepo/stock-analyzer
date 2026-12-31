@@ -1,4 +1,5 @@
 import type { Bindings } from '../types'
+import { shadowDatabaseForDataDomain } from './dataDomainRegistry'
 
 export const PIT_RESIDUAL_SHADOW_APPLICATION_MODE = 'shadow_pre_l2_candidate_rank_feature_only' as const
 export const PIT_RESIDUAL_SHADOW_WEIGHT = 0.10 as const
@@ -63,10 +64,11 @@ function unitInterval(value: unknown): number | null {
 }
 
 export function requireLearningShadowDatabase(
-  env: Pick<Bindings, 'LEARNING_DB'>,
+  env: Partial<Bindings>,
 ): D1Database {
-  if (!env.LEARNING_DB) throw new Error('pit_residual_learning_db_binding_required')
-  return env.LEARNING_DB
+  const db = shadowDatabaseForDataDomain(env, 'learning')
+  if (!db) throw new Error('pit_residual_learning_db_binding_required')
+  return db
 }
 
 export async function loadPitResidualShadowSnapshot(

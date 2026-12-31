@@ -13,6 +13,7 @@ import type { Bindings } from '../types'
 import { macdHistogramLast } from './technicalSignalMath'
 import { CANONICAL_SELECTION_ADJUSTMENT_SOURCE } from './canonicalSelectionLabels'
 import { databaseForDataDomain } from './dataDomainRegistry'
+import { advisoryLock, isPgRetryableLockError, withDomainTransaction } from './pgDomainTransaction'
 import { syncFinLabIndustryProjection } from './finlabTaxonomy'
 import {
   buildPitResidualCounterfactuals,
@@ -974,7 +975,7 @@ ON CONFLICT (artifact_id) DO UPDATE SET
   created_at = to_char(CURRENT_TIMESTAMP AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')`
 
 export const STRATEGY_REDUNDANCY_CANONICAL_HEAD_PG_SQL =
-  'SELECT run_id FROM ops.canonical_run_heads WHERE logical_run_key = $1 LIMIT 1'
+  'SELECT run_id FROM ops.canonical_run_heads WHERE logical_run_key = $1 ORDER BY logical_run_key ASC LIMIT 1'
 
 export const STRATEGY_REDUNDANCY_MATRIX_RUN_PG_SQL = `SELECT mr.producer_run_id, mr.status, mr.strategy_count, mr.expected_cell_count,
        mr.persisted_cell_count, mr.strategy_registry_checksum, mr.labeler_version,
@@ -1143,6 +1144,10 @@ ON CONFLICT (run_id) DO UPDATE SET
   metadata = EXCLUDED.metadata,
   debug_log = EXCLUDED.debug_log`
 
+export const SCREENER_FUNNEL_ITEMS_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+export const SCREENER_FUNNEL_ITEMS_ADVISORY_LOCK_PG_SQL =
+  "SELECT pg_advisory_xact_lock(hashtextextended('ops:screener_funnel_items:' || $1::text || ':' || $2::text, 0))"
+
 export const SCREENER_FUNNEL_ITEMS_INSERT_PG_SQL = `INSERT INTO ops.screener_funnel_items
   (run_id, date, symbol, name, stage, decision, reason_code, score_before, score_after, rank, evidence)
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`
@@ -1303,17 +1308,8 @@ ON CONFLICT (date, sector) DO UPDATE SET
   momentum = EXCLUDED.momentum,
   top_stocks = EXCLUDED.top_stocks`
 
-export const SCREENER_INDUSTRY_MAPPING_PG_SQL = `SELECT symbol, tag
-  FROM (
-    SELECT symbol, tag,
-           ROW_NUMBER() OVER (
-             PARTITION BY symbol ORDER BY sv_compat.sqlite_date(as_of_date) DESC NULLS LAST, tag ASC
-           ) AS rn
-      FROM market.finlab_taxonomy_tags
-     WHERE tag_type = 'industry' AND source = 'finlab.security_categories'
-  ) AS ranked
- WHERE rn = 1
- ORDER BY symbol ASC`
+export const SCREENER_INDUSTRY_MAPPING_PG_SQL =
+  "SELECT symbol, tag FROM (SELECT symbol, tag, ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY sv_compat.sqlite_date(as_of_date) DESC NULLS LAST, tag ASC) AS rn FROM market.finlab_taxonomy_tags WHERE tag_type = 'industry' AND source = 'finlab.security_categories') AS ranked WHERE rn = 1 ORDER BY symbol ASC"
 
 export const SCREENER_MARKET_LATEST_PRICE_DATE_PG_SQL =
   'SELECT MAX(date) AS d FROM market.stock_prices WHERE date <= $1'
@@ -1573,6 +1569,49 @@ export function selectScreenerFunnelItemsForPersistence(items: ScreenerFunnelIte
       return persistedItems
 }
 
+export async function persistScreenerFunnelItems(
+  opsDb: D1Database,
+  input: { runId: string; date: string },
+  persistedItems: ScreenerFunnelItemInput[],
+): Promise<void> {
+  const itemsByStage = new Map<string, ScreenerFunnelItemInput[]>()
+  for (const item of persistedItems) {
+    const list = itemsByStage.get(item.stage)
+    if (list) list.push(item)
+    else itemsByStage.set(item.stage, [item])
+  }
+  for (const stage of [...itemsByStage.keys()].sort()) {
+    const stageItems = itemsByStage.get(stage) ?? []
+    for (let i = 0; i < stageItems.length; i += 50) {
+      const slice = stageItems.slice(i, i + 50)
+      await withDomainTransaction(
+        opsDb,
+        'ops',
+        [advisoryLock('ops', `ops:screener_funnel_items:${input.runId}:${stage}`)],
+        () => opsDb.batch(slice.map((item) =>
+          opsDb.prepare(`
+                INSERT INTO screener_funnel_items
+                  (run_id, date, symbol, name, stage, decision, reason_code, score_before, score_after, rank, evidence)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+              `).bind(
+            input.runId,
+            input.date,
+            item.symbol,
+            item.name ?? null,
+            item.stage,
+            item.decision,
+            item.reasonCode,
+            item.scoreBefore ?? null,
+            item.scoreAfter ?? null,
+            item.rank ?? null,
+            JSON.stringify(item.evidence ?? {}),
+          ),
+        )),
+      )
+    }
+  }
+}
+
 async function writeScreenerFunnel(
   env: Bindings,
   input: {
@@ -1724,28 +1763,7 @@ async function writeScreenerFunnel(
 
     if (input.items.length) {
       const persistedItems = selectScreenerFunnelItemsForPersistence(input.items)
-      const batch = persistedItems.map((item) =>
-        opsDb.prepare(`
-          INSERT INTO screener_funnel_items
-            (run_id, date, symbol, name, stage, decision, reason_code, score_before, score_after, rank, evidence)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `).bind(
-          input.runId,
-          input.date,
-          item.symbol,
-          item.name ?? null,
-          item.stage,
-          item.decision,
-          item.reasonCode,
-          item.scoreBefore ?? null,
-          item.scoreAfter ?? null,
-          item.rank ?? null,
-          JSON.stringify(item.evidence ?? {}),
-        )
-      )
-      for (let i = 0; i < batch.length; i += 50) {
-        await opsDb.batch(batch.slice(i, i + 50))
-      }
+      await persistScreenerFunnelItems(opsDb, input, persistedItems)
     }
 
     await persistSelectionEvidenceV4(learningDb, {
@@ -1825,38 +1843,46 @@ async function writeScreenerFunnel(
   }
 }
 
+// Bounded tx chunking for daily_recommendations seed prune: max 200 symbols per tx, <= 5s lock_timeout.
+export const SCREENER_PRUNE_TX_MAX_ROWS = 200
+
 export async function pruneScreenerSeedRows(
   db: D1Database,
   date: string,
   symbols: string[],
 ): Promise<number> {
   const keep = new Set(symbols.map(symbol => String(symbol || '').trim()).filter(Boolean))
+  const lock = advisoryLock('core', `core:daily_recommendations:date:${date}`)
   if (!keep.size) {
-    const result = await db.prepare('DELETE FROM daily_recommendations WHERE date = ?').bind(date).run()
-    assertScreenerSeedWriteResults([result], 1)
-    return Number(result.meta?.changes ?? result.meta?.rows_written ?? 0)
+    return withDomainTransaction(db, 'core', [lock], async () => {
+      const result = await db.prepare('DELETE FROM daily_recommendations WHERE date = ?').bind(date).run()
+      assertScreenerSeedWriteResults([result], 1)
+      return Number(result.meta?.changes ?? result.meta?.rows_written ?? 0)
+    })
   }
 
-  const response = await db.prepare(
-    'SELECT symbol FROM daily_recommendations WHERE date = ?',
-  ).bind(date).all<{ symbol: string }>()
-  if (!response.success || !Array.isArray(response.results)) throw new Error('screener_seed_prune_read_failed')
-  const stale = response.results
-    .map(row => String(row.symbol || '').trim())
-    .filter(symbol => symbol && !keep.has(symbol))
-  let deleted = 0
-  for (const chunk of chunkArray(stale, D1_IN_CHUNK_SIZE)) {
-    const batch = chunk.map(symbol => db.prepare(
-      'DELETE FROM daily_recommendations WHERE date = ? AND symbol = ?',
-    ).bind(date, symbol))
-    const batchResults = await db.batch(batch)
-    assertScreenerSeedWriteResults(batchResults, batch.length)
-    deleted += batchResults.reduce(
-      (sum, result) => sum + Number(result.meta?.changes ?? result.meta?.rows_written ?? 0),
-      0,
-    )
-  }
-  return deleted
+  return withDomainTransaction(db, 'core', [lock], async () => {
+    const response = await db.prepare(
+      'SELECT symbol FROM daily_recommendations WHERE date = ?',
+    ).bind(date).all<{ symbol: string }>()
+    if (!response.success || !Array.isArray(response.results)) throw new Error('screener_seed_prune_read_failed')
+    const stale = response.results
+      .map(row => String(row.symbol || '').trim())
+      .filter(symbol => symbol && !keep.has(symbol))
+    let deleted = 0
+    for (const chunk of chunkArray(stale, D1_IN_CHUNK_SIZE)) {
+      const batch = chunk.map(symbol => db.prepare(
+        'DELETE FROM daily_recommendations WHERE date = ? AND symbol = ?',
+      ).bind(date, symbol))
+      const batchResults = await db.batch(batch)
+      assertScreenerSeedWriteResults(batchResults, batch.length)
+      deleted += batchResults.reduce(
+        (sum, result) => sum + Number(result.meta?.changes ?? result.meta?.rows_written ?? 0),
+        0,
+      )
+    }
+    return deleted
+  })
 }
 
 /** Clamp value to [min, max] */
@@ -3655,36 +3681,41 @@ function scoreCreditLendingPressure(
 export async function updateScreenerWatchlist(db: D1Database, candidates: ScreenerCandidate[], tpexSymbolSet: Set<string>,
   hasOwnerIndustry: (symbol: string) => boolean): Promise<void> {
   const candidateSymbols = candidates.map(c => c.symbol)
+  // Bounded atomic watchlist rotation (~<= 100 symbols total, batched in 40/50 chunks, <= 5s lock_timeout).
+  await withDomainTransaction(
+    db,
+    'core',
+    [advisoryLock('core', 'core:stocks:screener_watchlist')],
+    async () => {
+      // ── Step 1: 停用上一輪的非 pinned screener 股票 ─────────────────────────
+      // source='screener' 且非 pinned → 全部先停用，再由 Step 2 重新啟用本輪候選
+      // pinned=1（使用者手動加的）永遠不被 screener 輪換影響
+      if (!candidates.length) {
+        await db.prepare("UPDATE stocks SET in_current_watchlist=0 WHERE source='screener' AND COALESCE(pinned,0)=0").run()
+        return
+      }
 
-  // ── Step 1: 停用上一輪的非 pinned screener 股票 ─────────────────────────
-  // source='screener' 且非 pinned → 全部先停用，再由 Step 2 重新啟用本輪候選
-  // pinned=1（使用者手動加的）永遠不被 screener 輪換影響
-  if (!candidates.length) {
-    await db.prepare("UPDATE stocks SET in_current_watchlist=0 WHERE source='screener' AND COALESCE(pinned,0)=0").run()
-    return
-  }
+      const keep = new Set(candidateSymbols)
+      const { results: currentRows } = await db.prepare(
+        "SELECT symbol FROM stocks WHERE source='screener' AND COALESCE(pinned,0)=0 AND in_current_watchlist=1",
+      ).all<{ symbol: string }>()
+      const staleSymbols = (currentRows ?? [])
+        .map(row => String(row.symbol || '').trim())
+        .filter(symbol => symbol && !keep.has(symbol))
+      for (const chunk of chunkArray(staleSymbols, D1_IN_CHUNK_SIZE)) {
+        const batch = chunk.map(symbol => db.prepare(
+          "UPDATE stocks SET in_current_watchlist=0 WHERE source='screener' AND COALESCE(pinned,0)=0 AND symbol=?",
+        ).bind(symbol))
+        await db.batch(batch)
+      }
 
-  const keep = new Set(candidateSymbols)
-  const { results: currentRows } = await db.prepare(
-    "SELECT symbol FROM stocks WHERE source='screener' AND COALESCE(pinned,0)=0 AND in_current_watchlist=1",
-  ).all<{ symbol: string }>()
-  const staleSymbols = (currentRows ?? [])
-    .map(row => String(row.symbol || '').trim())
-    .filter(symbol => symbol && !keep.has(symbol))
-  for (const chunk of chunkArray(staleSymbols, D1_IN_CHUNK_SIZE)) {
-    const batch = chunk.map(symbol => db.prepare(
-      "UPDATE stocks SET in_current_watchlist=0 WHERE source='screener' AND COALESCE(pinned,0)=0 AND symbol=?",
-    ).bind(symbol))
-    await db.batch(batch)
-  }
-
-  // ── Step 2: Upsert 候選股票 ────────────────────────────────────────────
-  // pinned 股票：只更新 in_current_watchlist=1、sector，不動 source
-  // 非 pinned 股票：source 設為 screener，下一輪可被正確輪換
-  const batch = candidates.map(c => {
-    // 根據資料來源判斷市場：TPEX API 來的是 OTC，其餘為 TWSE
-    const market = tpexSymbolSet.has(c.symbol) ? 'OTC' : 'TWSE'
-    return db.prepare(`
+      // ── Step 2: Upsert 候選股票 ────────────────────────────────────────────
+      // pinned 股票：只更新 in_current_watchlist=1、sector，不動 source
+      // 非 pinned 股票：source 設為 screener，下一輪可被正確輪換
+      const batch = candidates.map(c => {
+        // 根據資料來源判斷市場：TPEX API 來的是 OTC，其餘為 TWSE
+        const market = tpexSymbolSet.has(c.symbol) ? 'OTC' : 'TWSE'
+        return db.prepare(`
       INSERT INTO stocks (symbol, name, market, sector, in_current_watchlist, source)
       VALUES (?, ?, ?, ?, 1, 'screener')
       ON CONFLICT(symbol) DO UPDATE SET
@@ -3694,12 +3725,15 @@ export async function updateScreenerWatchlist(db: D1Database, candidates: Screen
         sector=COALESCE(excluded.sector, stocks.sector),
         updated_at=datetime('now')
     `).bind(c.symbol, c.name, market, hasOwnerIndustry(c.symbol) ? c.sector : null)
-  })
+      })
 
-  const BATCH_SIZE = 50
-  for (let i = 0; i < batch.length; i += BATCH_SIZE) {
-    await db.batch(batch.slice(i, i + BATCH_SIZE))
-  }
+      const BATCH_SIZE = 50
+      for (let i = 0; i < batch.length; i += BATCH_SIZE) {
+        await db.batch(batch.slice(i, i + BATCH_SIZE))
+      }
+    },
+    { onLockTimeout: 'retry' },
+  )
 }
 
 async function storeSectorHeat(
@@ -5915,6 +5949,7 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
       (symbol) => Boolean(taxonomyProfiles.get(symbol)?.industry || industryMap.get(symbol)))
   } catch (e) {
     console.error('[Screener v2] Watchlist update failed:', e)
+    if (isPgRetryableLockError(e)) throw e // PG lock timeout after retries: never continue with yesterday's watchlist
   }
 
   // ── #15 Selection frequency tag (dannyquant_tw 啟發, 2026-04-21) ──────────
@@ -6020,23 +6055,37 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
       )
     })
     recBatch.push(...emergingRecBatch)
-    await writeScreenerSeedBatches(databaseForDataDomain(env, 'core'), recBatch)
-
+    const coreDb = databaseForDataDomain(env, 'core')
     const seedSymbols = [
       ...finalCandidates.map(c => c.symbol),
       ...emergingResearchCandidates.map(c => c.symbol),
     ].map(s => String(s || '').trim()).filter(Boolean)
-    await pruneScreenerSeedRows(databaseForDataDomain(env, 'core'), endDate, seedSymbols)
+    await withDomainTransaction(
+      coreDb,
+      'core',
+      [advisoryLock('core', `core:daily_recommendations:date:${endDate}`)],
+      async () => {
+        await writeScreenerSeedBatches(coreDb, recBatch)
+        await pruneScreenerSeedRows(coreDb, endDate, seedSymbols)
+      },
+    )
 
     // 保證所有候選都 in_current_watchlist=1（防止 updateScreenerWatchlist batch 失敗的邊界情況）
     if (finalCandidates.length > 0) {
-      for (const chunk of chunkArray(finalCandidates.map(c => c.symbol), D1_IN_CHUNK_SIZE)) {
-        const ph = chunk.map(() => '?').join(',')
-        const watchlistResult = await databaseForDataDomain(env, 'core').prepare(
-          `UPDATE stocks SET in_current_watchlist=1 WHERE symbol IN (${ph})`
-        ).bind(...chunk).run()
-        assertScreenerSeedWriteResults([watchlistResult], 1)
-      }
+      await withDomainTransaction(
+        coreDb,
+        'core',
+        [advisoryLock('core', 'core:stocks:screener_watchlist')],
+        async () => {
+          for (const chunk of chunkArray(finalCandidates.map(c => c.symbol), D1_IN_CHUNK_SIZE)) {
+            const ph = chunk.map(() => '?').join(',')
+            const watchlistResult = await coreDb.prepare(
+              `UPDATE stocks SET in_current_watchlist=1 WHERE symbol IN (${ph})`
+            ).bind(...chunk).run()
+            assertScreenerSeedWriteResults([watchlistResult], 1)
+          }
+        },
+      )
     }
 
     debugLog.push(

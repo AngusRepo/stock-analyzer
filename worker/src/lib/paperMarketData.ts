@@ -1,4 +1,5 @@
 import { paperExecutionNow, paperExecutionDate } from './paperExecutionScope'
+import { DEFAULT_SELL_LOCK_MAX_RETRIES, paperAccountHeadLock, withDomainTransaction } from './pgDomainTransaction'
 import { getExitMultiplier, getExitOrder, type MarketRegime } from './dynamicExitPriority'
 import { readCurrentRegimeFamily } from './marketRegimeState'
 
@@ -84,14 +85,22 @@ export async function recordSellSettlement(
   const { getSettlementDate } = await import('./dateUtils')
   const todayStr = new Date(paperExecutionNow() + 8 * 3600_000).toISOString().slice(0, 10)
   const settleDate = await getSettlementDate(todayStr, kv)
-  const lastOrder = await db.prepare(
-    "SELECT id FROM paper_orders WHERE account_id=? AND symbol=? AND side='sell' ORDER BY id DESC LIMIT 1",
-  ).bind(accountId, symbol).first<{ id: number }>()
+  return withDomainTransaction(
+    db,
+    'paper',
+    [paperAccountHeadLock(accountId)],
+    async () => {
+      const lastOrder = await db.prepare(
+        "SELECT id FROM paper_orders WHERE account_id=? AND symbol=? AND side='sell' ORDER BY id DESC LIMIT 1",
+      ).bind(accountId, symbol).first<{ id: number }>()
 
-  await db.prepare(
-    "INSERT INTO paper_settlements (account_id, order_id, symbol, side, amount, trade_date, settlement_date) VALUES (?, ?, ?, 'sell', ?, ?, ?)",
-  ).bind(accountId, lastOrder?.id ?? 0, symbol, proceeds, todayStr, settleDate).run()
-  return lastOrder?.id ?? null
+      await db.prepare(
+        "INSERT INTO paper_settlements (account_id, order_id, symbol, side, amount, trade_date, settlement_date) VALUES (?, ?, ?, 'sell', ?, ?, ?)",
+      ).bind(accountId, lastOrder?.id ?? 0, symbol, proceeds, todayStr, settleDate).run()
+      return lastOrder?.id ?? null
+    },
+    { onLockTimeout: 'retry', maxRetries: DEFAULT_SELL_LOCK_MAX_RETRIES },
+  )
 }
 
 export type DayTradeExitIntentKind = 'risk_stop' | 'take_profit' | 'model_exit' | 'time_stop' | 'forced_close'
@@ -205,6 +214,16 @@ export const LOG_REGIME_SHADOW_INSERT_PG_SQL = `
 INSERT INTO paper.exit_shadow_log
   (ts, date, caller, symbol, regime, actual_action, actual_reason, hypothetical_order, hypothetical_mult)
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+`.trim()
+
+export const RECORD_SELL_SETTLEMENT_LAST_ORDER_PG_SQL = `
+SELECT id
+  FROM paper.paper_orders
+ WHERE account_id = $1
+   AND symbol = $2
+   AND side = 'sell'
+ ORDER BY id DESC
+ LIMIT 1
 `.trim()
 
 export const RECORD_SELL_SETTLEMENT_LAST_ORDER_FOR_SHARE_PG_SQL = `

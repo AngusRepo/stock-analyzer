@@ -5,6 +5,7 @@ import * as path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
 import { databaseForDataDomain, shadowDatabaseForDataDomain } from './dataDomainRegistry'
+import { runWithDbRouting } from './pgD1Adapter'
 import {
   buildRowImageReturningSql,
   classifyD1ErrorMessage,
@@ -5019,5 +5020,82 @@ test('Card #961 #4: strategy_decision_log row_image UPDATE includes date in RETU
   } finally {
     await recorder.finishInvocation()
     rawSqlite.close()
+  }
+})
+
+test('Card #1044 SA #1: learningMirrorRecorder outbox writer stays pinned to OPS D1 when ops routes to pg_only', async () => {
+  const opsSqlite = new DatabaseSync(':memory:')
+  const migrationSql = fs.readFileSync(
+    path.resolve(path.dirname(new URL(import.meta.url).pathname), '../../domain-migrations/ops/0036_pg_mirror_outbox.sql'),
+    'utf8',
+  )
+  opsSqlite.exec(migrationSql)
+  const opsD1 = createSqliteD1(opsSqlite)
+  const kvStore = new Map<string, string>([
+    ['db:routing:strict', 'true'],
+    ['db:routing:v1:core', JSON.stringify({ mode: 'd1_only' })],
+    ['db:routing:v1:market', JSON.stringify({ mode: 'd1_only' })],
+    ['db:routing:v1:learning', JSON.stringify({ mode: 'dual_write_read_d1' })],
+    ['db:routing:v1:ops', JSON.stringify({ mode: 'pg_only' })],
+    ['db:routing:v1:execution', JSON.stringify({ mode: 'd1_only' })],
+    ['db:routing:v1:paper', JSON.stringify({ mode: 'd1_only' })],
+    ['db:routing:v1:research', JSON.stringify({ mode: 'd1_only' })],
+  ])
+  const kv = {
+    get: async (k: string) => kvStore.get(k) ?? null,
+    put: async (k: string, v: string) => { kvStore.set(k, v) },
+    delete: async (k: string) => { kvStore.delete(k) },
+  } as unknown as KVNamespace
+  let pgOpens = 0
+  const env: any = {
+    KV: kv,
+    OPS_DB: opsD1,
+    HYPERDRIVE: { connectionString: 'postgres://unused:unused@127.0.0.1:5432/unused' },
+    MULTI_D1_ACTIVE_DOMAINS: 'ops,learning',
+    MULTI_D1_STRICT: 'true',
+    ML_CONTROLLER_URL: 'https://controller.invalid',
+    PG_MIRROR_HMAC_KEY: 'test-key-sa1-outbox-d1-pin',
+  }
+  try {
+    await runWithDbRouting(
+      env,
+      'test:sa1-mirror-outbox',
+      async () => {
+        assert.notEqual(databaseForDataDomain(env, 'ops'), opsD1)
+        const sink = createWorkerHttpMirrorSink({
+          env,
+          source: 'worker',
+          fetchImpl: async () => new Response('down', { status: 503 }),
+          retryDelayMs: 0,
+          sleep: async () => {},
+          breaker: new MirrorCircuitBreaker(3, 60_000),
+          logger: { warn: () => {}, error: () => {} },
+        })
+        const res = await sink.sendFlush(
+          {
+            flush_id: 'flush:worker:20261230:sa1pin01',
+            domain: 'learning',
+            source: 'worker',
+            entries: [{ seq: 1, type: 'sql', sql: 'INSERT INTO predictions (id) VALUES (?)', params: [1], tables: ['predictions'] }],
+            tables: ['predictions'],
+          },
+          { tables: ['predictions'], useBudgetMarker: false },
+        )
+        assert.equal(res.ok, false)
+      },
+      {
+        clientFactory: async () => {
+          pgOpens += 1
+          throw new Error('PG must NEVER be opened for pg_mirror_outbox_v1 writes')
+        },
+      },
+    )
+    assert.equal(pgOpens, 0, 'ops=pg_only must NEVER open a PG connection when writing pg_mirror_outbox_v1')
+    const rows = opsSqlite.prepare('SELECT flush_id, state, error_class FROM pg_mirror_outbox_v1').all() as any[]
+    assert.equal(rows.length, 1)
+    assert.equal(rows[0].flush_id, 'flush:worker:20261230:sa1pin01')
+    assert.equal(rows[0].state, 'pending')
+  } finally {
+    opsSqlite.close()
   }
 })

@@ -100,8 +100,18 @@ class TestS10PgMigrationsLive(unittest.TestCase):
         pg_dir = REPO_ROOT / slw.DEFAULT_PG_MIGRATIONS_REL
         committed_pg = sorted(pg_dir.glob("*.sql")) if pg_dir.is_dir() else []
 
+        tx_off_files = [
+            f for f in committed_pg if "-- pg-migrate: tx=off" in f.read_text(encoding="utf-8")
+        ]
+        tx_on_files = [f for f in committed_pg if f not in tx_off_files]
+
+        if tx_off_files:
+            with psycopg.connect(self.dsn, autocommit=True) as aconn:
+                for sql_file in tx_off_files:
+                    aconn.execute(sql_file.read_text(encoding="utf-8"))
+
         with psycopg.connect(self.dsn, autocommit=False) as conn:
-            for sql_file in committed_pg:
+            for sql_file in tx_on_files:
                 conn.execute(sql_file.read_text(encoding="utf-8"))
             # Also verify a synthetic Q4 additive migration + trigger function with search_path applies cleanly
             conn.execute(

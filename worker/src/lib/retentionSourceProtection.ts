@@ -85,7 +85,7 @@ export const EXECUTION_INTENT_ELIGIBILITY = `broker_execution_intents.status IN 
   AND NOT EXISTS (SELECT 1 FROM broker_execution_legs l WHERE l.intent_id=broker_execution_intents.intent_id)
   AND NOT EXISTS (SELECT 1 FROM broker_execution_events e WHERE e.intent_id=broker_execution_intents.intent_id)`
 
-// Card #957 (P4 paper Batch 2, CR r2 F3): PG-native retention protection predicates (additive only; D1 runtime untouched).
+// Card #957 (P4 paper Batch 2) + Card #798 PR-B: PG-native retention protection predicates (D1 untouched).
 export function recentMarketRowsPg(table: string, key: string, count = 500): string {
   recentMarketRows(table, key, count)
   return ({
@@ -166,3 +166,25 @@ export function pendingBuyItemsEligibilityPg(cutoffDate: string): string {
     pgSql: `EXISTS (SELECT 1 FROM paper.pending_buy_runs r WHERE r.id = paper.pending_buy_items.run_id AND r.trade_date < '${cutoffDate}')`,
   }).pgSql
 }
+
+// Card #798 PR-B: PG-native drain-overlay eligibility predicates for gated learning & paper datasets.
+export const DATASET_SNAPSHOT_ELIGIBILITY_PG = ({
+  pgSql: `learning.dataset_snapshots.status IN ('ready', 'failed', 'expired') AND (
+  (learning.dataset_snapshots.access_tier = 'report' AND learning.dataset_snapshots.primary_store = 'r2'
+    AND learning.dataset_snapshots.kind ILIKE '%!_run!_report' ESCAPE '!')
+  OR (learning.dataset_snapshots.access_tier = 'serving' AND learning.dataset_snapshots.primary_store = 'd1'
+    AND learning.dataset_snapshots.kind ILIKE '%!_hot!_window' ESCAPE '!'))`,
+}).pgSql
+
+export const STRATEGY_CANDIDATE_CONTEXTS_ELIGIBILITY_PG = ({
+  pgSql: `NOT EXISTS (SELECT 1 FROM learning.strategy_decision_log d WHERE d.context_id = learning.strategy_candidate_contexts.context_id)`,
+}).pgSql
+
+export const PENDING_BUY_RUNS_ELIGIBILITY_PG = ({
+  pgSql: `NOT EXISTS (SELECT 1 FROM paper.pending_buy_items i WHERE i.run_id = paper.pending_buy_runs.id)
+  AND NOT EXISTS (SELECT 1 FROM paper.pending_buy_filter_audit a WHERE a.run_id = paper.pending_buy_runs.id)`,
+}).pgSql
+
+export const EXIT_SHADOW_LOG_ELIGIBILITY_PG = ({
+  pgSql: `NOT EXISTS (SELECT 1 FROM paper.paper_positions p WHERE p.symbol = paper.exit_shadow_log.symbol AND p.shares > 0)`,
+}).pgSql

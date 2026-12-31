@@ -91,6 +91,14 @@ class DomainRoutingDecision:
     release_ref: str | None = None
 
 
+# `release_ref` of a decision that did not come from a KV value (key missing, or KV unreadable before cutover).
+ROUTING_DEFAULT_REF = "routing_default"
+
+
+def is_routing_default(decision: DomainRoutingDecision) -> bool:
+    return decision.release_ref == ROUTING_DEFAULT_REF
+
+
 @dataclass(frozen=True)
 class DualSql:
     """Explicit checked-in pair of D1 (SQLite) and PG-native SQL statements."""
@@ -317,10 +325,16 @@ def freeze_flow_routing(
     `services.kv_client.get(key, strict=True)`. Fails closed if any requested
     domain's config is missing, unreadable, or invalid.
     """
+    # One request / job, one decision: reuse what the enclosing scope already read from KV.
+    enclosing = _FLOW_ROUTING_CTX.get() if kv_reader is None else None
     decisions: dict[str, DomainRoutingDecision] = {}
     for raw_dom in domains:
         norm = _assert_valid_domain(raw_dom)
         if norm in decisions:
+            continue
+        frozen = enclosing.domains.get(norm) if enclosing is not None else None
+        if frozen is not None and not is_routing_default(frozen):
+            decisions[norm] = frozen
             continue
         decisions[norm] = resolve_domain_routing_from_kv(norm, kv_reader)
     return FlowRoutingContext(
@@ -431,13 +445,28 @@ def flow_routing_scope(ctx: FlowRoutingContext) -> Iterator[FlowRoutingContext]:
         _FLOW_ROUTING_CTX.reset(token)
 
 
+def bind_flow_routing(fn: Callable[..., Any]) -> Callable[..., Any]:
+    """Carry the caller's frozen routing into pool threads (a ContextVar is not inherited there)."""
+    ctx = _FLOW_ROUTING_CTX.get()
+    if ctx is None:
+        return fn
+
+    def _bound(*args: Any, **kwargs: Any) -> Any:
+        with flow_routing_scope(ctx):
+            return fn(*args, **kwargs)
+
+    return _bound
+
+
 def flow_routing_dependency(domains: Sequence[str]):
     """Build a FastAPI dependency that freezes `domains` once per request into `flow_routing_scope`."""
     frozen_domains = tuple(_assert_valid_domain(dom) for dom in domains)
 
     async def _freeze_request_routing():
         existing = _FLOW_ROUTING_CTX.get()
-        if existing is not None and all(dom in existing.domains for dom in frozen_domains):
+        if existing is not None and all(
+            dom in existing.domains and not is_routing_default(existing.domains[dom]) for dom in frozen_domains
+        ):
             yield existing
             return
         ctx = await freeze_flow_routing_async(frozen_domains)
@@ -734,6 +763,14 @@ class PsycopgPgTransport:
         self._connect_fn = connect_fn
         self._domain = _assert_valid_domain(domain)
 
+    @staticmethod
+    def _active_domain_tx() -> Any:
+        try:
+            from services.pg_d1_adapter import _ACTIVE_PG_TX
+        except Exception:
+            return None
+        return _ACTIVE_PG_TX.get()
+
     @contextlib.contextmanager
     def _acquire_conn(self) -> Iterator[Any]:
         if self._conn is not None:
@@ -772,6 +809,18 @@ class PsycopgPgTransport:
         statement_id: str = "",
     ) -> list[dict[str, Any]]:
         timeout_ms = max(1, int(timeout * 1000))
+        active_tx = self._active_domain_tx()
+        if active_tx is not None:
+            if active_tx.aborted:
+                raise PgExecutionError("pg_tx_aborted", self._domain, statement_id)
+            try:
+                with self._open_raw_cursor(active_tx.conn) as cur:
+                    cur.execute(f"SET LOCAL statement_timeout = {timeout_ms}")
+                    cur.execute(sql, tuple(params) if params else None)
+                    return self._cursor_rows(cur)
+            except Exception as exc:
+                active_tx.aborted = True
+                raise PgExecutionError(_classify_pg_error_code(exc), self._domain, statement_id) from None
         with self._acquire_conn() as conn:
             try:
                 with self._open_raw_cursor(conn) as cur:
@@ -796,6 +845,20 @@ class PsycopgPgTransport:
         statement_id: str = "",
     ) -> dict[str, Any]:
         timeout_ms = max(1, int(timeout * 1000))
+        active_tx = self._active_domain_tx()
+        if active_tx is not None:
+            if active_tx.aborted:
+                raise PgExecutionError("pg_tx_aborted", self._domain, statement_id)
+            try:
+                with self._open_raw_cursor(active_tx.conn) as cur:
+                    cur.execute(f"SET LOCAL statement_timeout = {timeout_ms}")
+                    cur.execute(sql, tuple(params) if params else None)
+                    rows = self._cursor_rows(cur)
+                    changes = max(0, int(cur.rowcount or 0))
+                return {"success": True, "meta": {"changes": changes}, "results": rows}
+            except Exception as exc:
+                active_tx.aborted = True
+                raise PgExecutionError(_classify_pg_error_code(exc), self._domain, statement_id) from None
         with self._acquire_conn() as conn:
             try:
                 with self._open_raw_cursor(conn) as cur:
@@ -840,6 +903,27 @@ class PsycopgPgTransport:
             }
         timeout_ms = max(1, int(timeout * 1000))
         changes_total = 0
+        active_tx = self._active_domain_tx()
+        if active_tx is not None:
+            if active_tx.aborted:
+                raise PgExecutionError("pg_tx_aborted", self._domain, statement_id)
+            try:
+                with self._open_raw_cursor(active_tx.conn) as cur:
+                    cur.execute(f"SET LOCAL statement_timeout = {timeout_ms}")
+                    for sql, params in statements:
+                        cur.execute(sql, tuple(params) if params else None)
+                        if cur.rowcount and cur.rowcount > 0:
+                            changes_total += int(cur.rowcount)
+                return {
+                    "total": len(statements),
+                    "success_count": len(statements),
+                    "error_count": 0,
+                    "changes_total": changes_total,
+                    "atomic": True,
+                }
+            except Exception as exc:
+                active_tx.aborted = True
+                raise PgExecutionError(_classify_pg_error_code(exc), self._domain, statement_id) from None
         with self._acquire_conn() as conn:
             try:
                 with self._open_raw_cursor(conn) as cur:

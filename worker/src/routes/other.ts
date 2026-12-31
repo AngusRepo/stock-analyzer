@@ -218,6 +218,7 @@ async function buildMarketRiskFallback(env: Bindings, reason: string) {
 
 import type { Bindings, Variables } from '../types'
 import { databaseForDataDomain } from '../lib/dataDomainRegistry'
+import { advisoryLock, withDomainTransaction } from '../lib/pgDomainTransaction'
 import { optionalLegacyDatabase } from '../lib/legacyDatabase'
 import { PIT_FACTOR_MAX_SYMBOLS, loadPitFactorFlowMap } from '../lib/pitFactorFlowMap'
 import { authMiddleware, adminMiddleware, requireAdminOrServiceToken } from '../lib/auth'
@@ -2494,22 +2495,30 @@ alerts.post('/', async (c) => {
   const userId = c.get('userId')
   const { stockId, ruleType, threshold } = await c.req.json()
 
-  const count = await databaseForDataDomain(c.env, 'core').prepare(
-    'SELECT COUNT(*) as cnt FROM alert_rules WHERE user_id=? AND is_active=1'
-  ).bind(userId).first<{ cnt: number }>()
-  if ((count?.cnt ?? 0) >= 20) return c.json({ error: '最多設定 20 個警報' }, 400)
+  const outcome = await withDomainTransaction(
+    c.env,
+    'core',
+    [advisoryLock('core', `core:alert_rules:user:${userId}`)],
+    async () => {
+      const count = await databaseForDataDomain(c.env, 'core').prepare(
+        'SELECT COUNT(*) as cnt FROM alert_rules WHERE user_id=? AND is_active=1'
+      ).bind(userId).first<{ cnt: number }>()
+      if ((count?.cnt ?? 0) >= 20) return { limitExceeded: true as const }
 
-  await databaseForDataDomain(c.env, 'core').prepare(
-    'INSERT INTO alert_rules (user_id, stock_id, rule_type, threshold) VALUES (?,?,?,?)'
-  ).bind(userId, stockId, ruleType, threshold ?? null).run()
+      await databaseForDataDomain(c.env, 'core').prepare(
+        'INSERT INTO alert_rules (user_id, stock_id, rule_type, threshold) VALUES (?,?,?,?)'
+      ).bind(userId, stockId, ruleType, threshold ?? null).run()
+      return { limitExceeded: false as const }
+    },
+  )
+  if (outcome.limitExceeded) return c.json({ error: '最多設定 20 個警報' }, 400)
   return c.json({ success: true }, 201)
 })
 
 alerts.delete('/:id', async (c) => {
-  const userId = c.get('userId')
-  await databaseForDataDomain(c.env, 'core').prepare(
-    'UPDATE alert_rules SET is_active=0 WHERE id=? AND user_id=?'
-  ).bind(parseInt(c.req.param('id')), userId).run()
+  const userId = c.get('userId'), id = parseInt(c.req.param('id'))
+  await withDomainTransaction(c.env, 'core', [advisoryLock('core', `core:alert_rules:user:${userId}`)], () =>
+    databaseForDataDomain(c.env, 'core').prepare('UPDATE alert_rules SET is_active=0 WHERE id=? AND user_id=?').bind(id, userId).run())
   return c.json({ success: true })
 })
 
@@ -5687,7 +5696,7 @@ export const OTHER_DAILY_REC_COUNT_FOR_DATE_PG_SQL = `
 export const OTHER_DAILY_REC_PREV_DATE_PG_SQL = `
   SELECT date
     FROM core.daily_recommendations
-   WHERE date < $1 AND ${FINAL_RECOMMENDATION_WHERE_PG}
+   WHERE date < $1 AND signal IS NOT NULL AND confidence IS NOT NULL AND score_components ILIKE '%score_v2%'
    ORDER BY date DESC
    LIMIT 1
 `

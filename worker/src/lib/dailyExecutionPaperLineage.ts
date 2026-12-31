@@ -2,7 +2,7 @@ import type { Bindings } from '../types'
 import { paperAccountId } from './paperExecutionScope'
 import { writeEvidenceArtifact, type EvidenceArtifactManifest } from './artifactLifecycle'
 import {
-  activeDataDomains, databaseForDataDomain, MULTI_D1_STRICT_ROUTING_READY,
+  activeDataDomains, databaseForDataDomain, MULTI_D1_STRICT_ROUTING_READY, shadowDatabaseForDataDomain,
 } from './dataDomainRegistry'
 import {
   freezeFlowRouting,
@@ -90,6 +90,8 @@ export async function writeDailyExecutionPaperClosureArtifacts(
 ): Promise<DailyExecutionPaperClosureResult> {
   const executionRouting = flowRouting ?? await freezeFlowRouting(env, ['execution'])
   const activeDomains = [...activeDataDomains(env)].sort()
+  const executionDb = shadowDatabaseForDataDomain(env, 'execution') ?? undefined
+  const paperDb = shadowDatabaseForDataDomain(env, 'paper') ?? undefined
   const canonicalPaperDb = databaseForDataDomain(env, 'paper')
   const [
     splitBrokerIntents,
@@ -98,10 +100,10 @@ export async function writeDailyExecutionPaperClosureArtifacts(
     splitPaperEvents,
     snapshot,
   ] = await Promise.all([
-    countExecutionRows(env.EXECUTION_DB, EXECUTION_LINEAGE_INTENTS_COUNT_SQL, executionRouting, businessDate),
-    countExecutionRows(env.EXECUTION_DB, EXECUTION_LINEAGE_EVENTS_COUNT_SQL, executionRouting, businessDate, businessDate),
-    countRows(env.PAPER_DB, 'SELECT COUNT(*) count FROM paper_orders WHERE date(created_at)=date(?)', businessDate),
-    countRows(env.PAPER_DB, 'SELECT COUNT(*) count FROM paper_execution_events WHERE trade_date=?', businessDate),
+    countExecutionRows(executionDb, EXECUTION_LINEAGE_INTENTS_COUNT_SQL, executionRouting, businessDate),
+    countExecutionRows(executionDb, EXECUTION_LINEAGE_EVENTS_COUNT_SQL, executionRouting, businessDate, businessDate),
+    countRows(paperDb, 'SELECT COUNT(*) count FROM paper_orders WHERE date(created_at)=date(?)', businessDate),
+    countRows(paperDb, 'SELECT COUNT(*) count FROM paper_execution_events WHERE trade_date=?', businessDate),
     paperSnapshot(canonicalPaperDb, businessDate),
   ])
   // The legacy DB is a frozen rollback copy that receives no post-cutover
@@ -223,6 +225,7 @@ export const DAILY_LINEAGE_PAPER_SNAPSHOT_COUNT_PG_SQL =
 
 export const DAILY_LINEAGE_OPS_CLOSURE_ARTIFACTS_PG_SQL =
   'SELECT domain, status, checksum_verified_at, ' +
-  'ROW_NUMBER() OVER (PARTITION BY domain ORDER BY created_at DESC, artifact_id DESC) AS ordinal ' +
+  'ROW_NUMBER() OVER (PARTITION BY domain ORDER BY created_at DESC, artifact_id DESC)::bigint AS ordinal ' +
   'FROM ops.run_artifacts ' +
-  "WHERE business_date = $1 AND domain IN ('execution_daily_closure', 'paper_daily_closure')"
+  "WHERE business_date = $1 AND domain IN ('execution_daily_closure', 'paper_daily_closure') " +
+  'ORDER BY domain ASC, created_at DESC, artifact_id DESC'

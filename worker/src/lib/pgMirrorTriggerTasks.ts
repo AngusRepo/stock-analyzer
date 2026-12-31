@@ -8,7 +8,7 @@
  *   NEVER with shared `X-Controller-Token`.
  * - SECURITY_REVIEW §10-7 / SPEC §3.6 & §4.2:
  *   `pg-mirror-catchup` drains KV `pg_mirror:lost:*` markers into ops D1 `pg_mirror_outbox_v1`
- *   (`kind='table_dirty'`, `error_class='kv_lost'`) via `databaseForDataDomain(env, 'ops')`
+ *   (`kind='table_dirty'`, `error_class='kv_lost'`) via `d1MirrorOutboxDatabase(env)` (D1-pinned, SPEC §8.1 #6)
  *   BEFORE deleting each KV marker and calling controller `/internal/pg-mirror/learning/catchup`.
  * - SPEC §11-2, §11-3, §12-2, §12-3 (CR r2 G2):
  *   `pg-mirror-parity` runs segmented under the fixed 300s Scheduler `attemptDeadline`
@@ -25,7 +25,7 @@
  */
 
 import type { Bindings } from '../types'
-import { databaseForDataDomain } from './dataDomainRegistry'
+import { d1MirrorOutboxDatabase } from './dataDomainRegistry'
 import { opsCorrelationHeaders } from './opsRuntimeScope'
 import {
   buildPgMirrorRequestHeaders,
@@ -400,7 +400,12 @@ export async function drainKvLostMarkersToOutbox(
 ): Promise<KvLostDrainResult> {
   const maxKeys = Math.max(1, Math.min(options.maxKeys ?? DEFAULT_MAX_KV_LOST_KEYS_PER_RUN, 2000))
   const fallbackUtc = options.nowUtc ?? formatUtcTimestamp()
-  const opsDb = databaseForDataDomain(env as Bindings, 'ops')
+  // SPEC §8.1 #6 / Card #1044 SA #1: pg_mirror_outbox_v1 stays on OPS D1 permanently,
+  // even when `ops` routes to PostgreSQL (`pg_only`). Never route through PgD1Adapter.
+  const opsDb = d1MirrorOutboxDatabase(env as Partial<Bindings>)
+  if (!opsDb) {
+    throw new Error('data_domain_binding_missing:ops')
+  }
 
   let scanned = 0
   let converted = 0

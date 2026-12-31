@@ -62,7 +62,7 @@ export function buildPaperEtfBenchmarkPgSql(dateCount: number, stockCount: numbe
 export function buildPaperEtfBenchmarkIdentitiesPgSql(symbolCount: number): string {
   if (symbolCount < 1) throw new Error('symbolCount must be >= 1')
   const placeholders = Array.from({ length: symbolCount }, (_, idx) => `$${idx + 1}`).join(',')
-  return `SELECT id, symbol FROM core.stocks WHERE symbol IN (${placeholders})`
+  return `SELECT id, symbol FROM core.stocks WHERE symbol IN (${placeholders}) ORDER BY id ASC`
 }
 
 // Closure lookups. holiday:YYYY-MM-DD is the only source that also records ad-hoc closures (the

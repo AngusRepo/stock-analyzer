@@ -13,6 +13,7 @@ import {
 } from './retentionRunLedger'
 import { databaseForDataDomain, databaseForTable } from './dataDomainRegistry'
 import { markRowImageStatement } from './learningMirrorRecorder'
+import { PgD1Adapter } from './pgD1Adapter'
 
 export const AUDIT_JSON_ARCHIVE_KIND = 'd1_audit_json_archive'
 const AUDIT_JSON_RETENTION_POLICY_ID = 'audit_json_r2_v1'
@@ -139,7 +140,7 @@ export type AuditJsonArchiveRunResult = {
     planned_reclaimed_blob_bytes?: number
     schema_histogram?: Record<string, number>
     d1_size_before?: number | null
-    d1_size_after?: number | null
+    d1_size_after?: number | null; source_engine?: 'd1' | 'pg'; routing_revision?: string; rowid_moved?: boolean
   }>
   total_archived_rows: number
   total_scrubbed_rows: number
@@ -796,12 +797,26 @@ export function buildAuditJsonCompareAndSwap(
   }
 }
 
-async function scrubArchivedRows(
+export async function scrubArchivedRows(
   db: D1Database, target: AuditJsonTargetConfig, rows: Record<string, unknown>[],
   cutoffDate: string, pointerFor: (row: Record<string, unknown>, blobColumn: string) => unknown,
+  options: { ownerContext?: RetentionOwnerContext; forceMoveRowid?: boolean } = {},
 ): Promise<number> {
   if (!rows.length) return 0
+  // G6 single-owner check — SPEC v2 §5 #1-#2: re-read live KV BEFORE entering the scrub transaction.
+  if (options.ownerContext) {
+    await verifyRetentionOwnerBeforeTransaction(db, options.ownerContext)
+  } else {
+    assertRetentionHandleAllowedForScope(db, AUDIT_JSON_PG_DOMAIN_BY_TABLE[target.table])
+  }
+  const pg = pgExecutorForDatabase(db)
+  if (pg) {
+    return scrubArchivedRowsPg(pg, target, rows, cutoffDate, pointerFor, options)
+  }
   if (target.mode === 'rewrite_move_seq') {
+    if (db instanceof PgD1Adapter) {
+      throw new Error(`audit_json_rewrite_move_seq_d1_only:${target.id}`)
+    }
     // C-1 (design.md §1.3): advance sqlite_sequence by rows.length first, then move each row
     // to (seq - rows.length + 1 + ord) with CAS scrub in one atomic D1 batch, then verify seq === MAX(id).
     const perStatement = 20
@@ -858,6 +873,7 @@ async function scrubArchivedRows(
 }
 
 async function d1SizeAfter(db: D1Database): Promise<number | null> {
+  if (isPgD1Database(db)) return null
   // Observational only: a probe failure must not fail an attempt whose CAS
   // already committed. D1 reports authoritative database bytes in result meta.
   try {
@@ -873,10 +889,16 @@ async function refV2RowidMap(
   db: D1Database, target: AuditJsonTargetConfig, rows: Record<string, unknown>[],
 ): Promise<Record<string, unknown>> {
   try {
-    const { results } = await db.prepare(`SELECT ${target.keyColumn} row_key, rowid new_rowid FROM ${target.table}
+    const pg = pgExecutorForDatabase(db)
+    const results = pg
+      ? (await pg.query<{ row_key: unknown; new_rowid: number }>(
+        buildAuditJsonRefV2RowidMapPgSql(target.id),
+        [JSON.stringify(rows.map((row) => row[target.keyColumn]))],
+      )).rows
+      : ((await db.prepare(`SELECT ${target.keyColumn} row_key, rowid new_rowid FROM ${target.table}
       WHERE ${target.keyColumn} IN (SELECT value FROM json_each(?))`)
-      .bind(JSON.stringify(rows.map(row => row[target.keyColumn]))).all<{ row_key: unknown; new_rowid: number }>()
-    const moved = new Map((results ?? []).map(row => [String(row.row_key), Number(row.new_rowid)]))
+        .bind(JSON.stringify(rows.map(row => row[target.keyColumn]))).all<{ row_key: unknown; new_rowid: number }>()).results ?? [])
+    const moved = new Map(results.map(row => [String(row.row_key), Number(row.new_rowid)]))
     // Old rowid -> new rowid per key; the old side is in the R2 pre-image (__rowid).
     const pairs = rows.map(row => [String(row[target.keyColumn]), Number(row.__rowid), moved.get(String(row[target.keyColumn])) ?? null])
     const newRowids = pairs.filter(pair => typeof pair[2] === 'number' && pair[2] !== pair[1]).map(pair => pair[2] as number)
@@ -932,7 +954,21 @@ export async function buildAuditJsonRetentionPlan(
 
   for (const target of targets) {
     const targetDb = databaseForTable(env, target.table)
-    const row = await targetDb.prepare(`
+    const targetPg = pgExecutorForDatabase(targetDb)
+    const planBinds = [
+      ...archiveableBinds(target, minBlobBytes),
+      ...archiveableBinds(target, minBlobBytes),
+      cutoffDate,
+    ]
+    const row = targetPg
+      ? ((await targetPg.query<{
+        cold_rows?: number
+        archiveable_rows?: number
+        min_date?: string | null
+        max_date?: string | null
+        archiveable_blob_bytes?: number
+      }>(buildAuditJsonRetentionPlanPgSql(target.id), planBinds)).rows[0] ?? null)
+      : await targetDb.prepare(`
       SELECT COUNT(*) AS cold_rows,
              SUM(CASE WHEN ${archiveableWhere(target)} THEN 1 ELSE 0 END) AS archiveable_rows,
              MIN(${target.dateColumn}) AS min_date,
@@ -942,11 +978,7 @@ export async function buildAuditJsonRetentionPlan(
        WHERE ${target.dateColumn} IS NOT NULL
          AND ${target.dateColumn} < ?
          AND (${retentionEligibilityWhere(target)})
-    `).bind(
-      ...archiveableBinds(target, minBlobBytes),
-      ...archiveableBinds(target, minBlobBytes),
-      cutoffDate,
-    ).first<{
+    `).bind(...planBinds).first<{
       cold_rows?: number
       archiveable_rows?: number
       min_date?: string | null
@@ -1070,16 +1102,24 @@ export async function runAuditJsonArchiveRetention(
       ? isoDateOffset(businessDate, -target.hotDays)
       : runCutoffDate
     const targetDb = databaseForTable(env, target.table)
+    const targetIsPg = isPgD1Database(targetDb)
+    // G6 single-owner guard (SPEC v2 §5 #1-#2): read domain routing ONCE at round start.
+    const roundOwner = await readRetentionOwnerAtRoundStart(env, AUDIT_JSON_PG_DOMAIN_BY_TABLE[target.table], targetDb)
+    const ownerFields = retentionReceiptOwnerFields(roundOwner)
     const cursor = dryRun
       ? null
       : await loadRetentionCursor(opsDb, AUDIT_JSON_RETENTION_POLICY_ID, target.id)
-    let candidates = await loadCandidateRows(targetDb, target, cutoffDate, limitPerTable, minBlobBytes, cursor)
+    let candidates = targetIsPg
+      ? await loadCandidateRowsPg(targetDb, target, cutoffDate, limitPerTable, minBlobBytes, cursor)
+      : await loadCandidateRows(targetDb, target, cutoffDate, limitPerTable, minBlobBytes, cursor)
     let rows = candidates.rows
     // Keyset cursors are only a scan accelerator. Rows can become eligible after
     // the cursor passed them (for example after evidence migration or parity
     // protection is lifted), so a tail miss must re-check the head once.
     if (!dryRun && rows.length === 0 && cursor?.backlog_remaining && cursor.cursor_date) {
-      candidates = await loadCandidateRows(targetDb, target, cutoffDate, limitPerTable, minBlobBytes, null)
+      candidates = targetIsPg
+        ? await loadCandidateRowsPg(targetDb, target, cutoffDate, limitPerTable, minBlobBytes, null)
+        : await loadCandidateRows(targetDb, target, cutoffDate, limitPerTable, minBlobBytes, null)
       rows = candidates.rows
     }
     const archivedBlobBytes = rows.reduce((sum, row) => sum + rowBlobBytes(row, target), 0)
@@ -1087,6 +1127,7 @@ export async function runAuditJsonArchiveRetention(
       result.tables.push({
         target: target.id,
         table: target.table,
+        ...ownerFields,
         candidate_rows: rows.length,
         archived_rows: 0,
         scrubbed_rows: 0,
@@ -1098,8 +1139,8 @@ export async function runAuditJsonArchiveRetention(
         cursor_date: cursor?.cursor_date ?? null,
         cursor_key: cursor?.cursor_key ?? null,
         backlog_remaining: candidates.hasMore,
-        ...(refV2 ? { cutoff_date: cutoffDate, ...(dryRun ? refV2PlanStats(target, rows) : {}) } : {}),
-      })
+        ...(refV2 ? { cutoff_date: cutoffDate, ...(targetIsPg ? { rowid_moved: false } : {}), ...(dryRun ? refV2PlanStats(target, rows) : {}) } : {}),
+      } as AuditJsonArchiveRunResult['tables'][number])
       if (!dryRun) {
         await checkpointRetentionItem(opsDb, {
           runId,
@@ -1109,7 +1150,7 @@ export async function runAuditJsonArchiveRetention(
           scannedRows: 0,
           backlogRemaining: false,
           cycleComplete: true,
-          evidence: { cutoff_date: cutoffDate, reason: 'no_more_eligible_rows' },
+          evidence: { cutoff_date: cutoffDate, reason: 'no_more_eligible_rows', ...ownerFields },
         })
       }
       continue
@@ -1120,7 +1161,7 @@ export async function runAuditJsonArchiveRetention(
     try {
       // Checked before any R2/manifest write: the rowid move is only collision-free
       // when every statement of the attempt lands in one atomic db.batch.
-      if (refV2 && Math.ceil(rows.length / auditJsonRowsPerUpdateStatement(target.blobColumns.length)) > REF_V2_MAX_STATEMENTS_PER_ATTEMPT) {
+      if (!targetIsPg && refV2 && Math.ceil(rows.length / auditJsonRowsPerUpdateStatement(target.blobColumns.length)) > REF_V2_MAX_STATEMENTS_PER_ATTEMPT) {
         throw new Error('ref_v2_batch_not_atomic')
       }
       const chunkId = cleanRunPart(`${rows[0]?.[target.keyColumn] ?? 'start'}-${rows[rows.length - 1]?.[target.keyColumn] ?? 'end'}`)
@@ -1144,7 +1185,7 @@ export async function runAuditJsonArchiveRetention(
         business_date: businessDate,
         retention_days: retentionDays,
         cutoff_date: cutoffDate,
-        ...(refV2 ? { hot_days: target.hotDays, rowid_moved: true } : {}),
+        ...(refV2 ? { hot_days: target.hotDays, rowid_moved: !targetIsPg } : {}),
         archived_at: archivedAt,
         row_count: rows.length,
         blob_bytes: archivedBlobBytes,
@@ -1184,7 +1225,7 @@ export async function runAuditJsonArchiveRetention(
         // Advance past an unprofitable page without creating another archive,
         // manifest or source UPDATE. A later scan may re-evaluate changed rows.
         result.tables.push({
-          target: target.id, table: target.table, candidate_rows: rows.length,
+          target: target.id, table: target.table, ...ownerFields, candidate_rows: rows.length,
           archived_rows: 0, scrubbed_rows: 0, archived_blob_bytes: 0,
           reclaimed_blob_bytes: 0, skipped_no_savings_rows: skippedNoSavingsRows,
           r2_key: null, snapshot_id: null, checksum: null, status: 'skipped',
@@ -1199,7 +1240,7 @@ export async function runAuditJsonArchiveRetention(
           cursorDate: String(lastRow?.[target.dateColumn] ?? '') || null,
           cursorKey: lastRow?.[target.keyColumn] as string | number | null,
           backlogRemaining, cycleComplete: !backlogRemaining,
-          evidence: { cutoff_date: cutoffDate, reason: 'no_safe_storage_saving', skipped_no_savings_rows: skippedNoSavingsRows },
+          evidence: { cutoff_date: cutoffDate, reason: 'no_safe_storage_saving', skipped_no_savings_rows: skippedNoSavingsRows, ...ownerFields },
         })
         continue
       }
@@ -1258,8 +1299,10 @@ export async function runAuditJsonArchiveRetention(
           archived_blob_bytes: archivedBlobBytes,
           planned_reclaimed_blob_bytes: reclaimedBlobBytes,
           skipped_no_savings_rows: skippedNoSavingsRows,
-          retention_action: refV2 ? 'compact_json_columns_to_ref_v2_and_move_rowid' : 'scrub_json_columns_to_r2_pointer',
-          ...(refV2 ? { ref_v2_schema: AUDIT_JSON_REF_V2_SCHEMA, hot_days: target.hotDays, rowid_moved: true } : {}),
+          retention_action: refV2
+            ? (targetIsPg ? 'compact_json_columns_to_ref_v2_in_place' : 'compact_json_columns_to_ref_v2_and_move_rowid')
+            : 'scrub_json_columns_to_r2_pointer',
+          ...(refV2 ? { ref_v2_schema: AUDIT_JSON_REF_V2_SCHEMA, hot_days: target.hotDays, rowid_moved: !targetIsPg } : {}),
           minimum_cold_days: 3650,
           retain_until: new Date(Date.parse(archivedAt) + 3650 * 86400_000).toISOString(),
           readback_verified_at: new Date().toISOString(),
@@ -1276,21 +1319,25 @@ export async function runAuditJsonArchiveRetention(
         d1_size_before: sizeBefore,
         d1_size_after: await d1SizeAfter(targetDb),
         scrub_ms: Date.now() - scrubStartedAt,
+        ...(targetIsPg ? { rowid_moved: false } : {}),
         ...(await refV2RowidMap(targetDb, target, rowsToScrub)),
       })
       let scrubbed: number
       try {
         scrubbed = await scrubArchivedRows(targetDb, target, rowsToScrub, cutoffDate,
-          (row, blobColumn) => compacted.get(row)![blobColumn])
+          (row, blobColumn) => compacted.get(row)![blobColumn],
+          { ownerContext: { env, roundOwner } })
       } catch (error) {
         // A CAS miss commits the rows that still matched before it throws; keep their receipt.
-        if (refV2) partialScrubEvidence = await sizeReceipt()
+        if (refV2 && !targetIsPg) partialScrubEvidence = await sizeReceipt()
         throw error
       }
       const refV2Evidence = refV2 ? await sizeReceipt() : null
       result.tables.push({
         target: target.id,
         table: target.table,
+        ...ownerFields,
+        ...(targetIsPg ? { rowid_moved: false } : {}),
         candidate_rows: rows.length,
         archived_rows: rows.length,
         scrubbed_rows: scrubbed,
@@ -1309,7 +1356,7 @@ export async function runAuditJsonArchiveRetention(
           d1_size_before: refV2Evidence.d1_size_before,
           d1_size_after: refV2Evidence.d1_size_after,
         } : {}),
-      })
+      } as AuditJsonArchiveRunResult['tables'][number])
       result.total_archived_rows += rows.length
       result.total_scrubbed_rows += scrubbed
       result.total_archived_blob_bytes += archivedBlobBytes
@@ -1329,6 +1376,8 @@ export async function runAuditJsonArchiveRetention(
         cycleComplete: !backlogRemaining,
         evidence: { snapshot_id: snapshotId, r2_key: r2Key, checksum, cutoff_date: cutoffDate,
           reclaimed_blob_bytes: reclaimedBlobBytes, skipped_no_savings_rows: skippedNoSavingsRows,
+          ...ownerFields,
+          ...(targetIsPg ? { rowid_moved: false } : {}),
           ...(refV2Evidence ?? {}) },
       })
     } catch (error) {
@@ -1400,35 +1449,25 @@ export function isAuditJsonArchiveTarget(value: string): value is AuditJsonArchi
   return TARGET_BY_ID.has(value as AuditJsonArchiveTargetId)
 }
 
-// Card #955 Batch 955-b3 (Phase 1 PG-native SQL — additive, not wired into live execution).
-// Shared writers across the 6 archived tables:
-//   - learning.strategy_decision_log: auditJsonArchive.ts, strategyLearning.ts, strategyNeutralRelabel.ts,
-//     legacyStrategyEvidenceMigration.ts, legacyHotDataRetirement.ts, retentionExactRows.ts,
-//     ml-controller/services/retention_archive.py, tools/validate_formal137_repair_roadmap.py
-//   - ops.screener_funnel_items: auditJsonArchive.ts, marketScreener.ts, artifactLifecycle.ts,
-//     pitResidualFunnelEnrichment.ts, datasetSnapshots.ts, legacyHotDataRetirement.ts,
-//     retentionExactRows.ts, ml-controller/services/retention_archive.py,
-//     ml-controller/services/recommendation_service.py, tools/screener_funnel_universe_backfill.ts,
-//     tools/screener_l05_receipt_backfill.ts
-//   - paper.paper_execution_events: auditJsonArchive.ts, paperExecutionEvents.ts, l4EntryContinuation.ts,
-//     paperCorporateActions.ts, paperCorporateOpeningBasis.ts, paperExitTasks.ts, paperWorkerTasks.ts,
-//     retentionExactRows.ts, ml-controller/services/retention_archive.py
-//   - paper.pending_buy_items: auditJsonArchive.ts, pendingBuyStore.ts, retentionExactRows.ts,
-//     ml-controller/services/retention_archive.py
-//   - paper.pending_buy_filter_audit: auditJsonArchive.ts, pendingBuyOrchestrator.ts, retentionExactRows.ts,
-//     ml-controller/services/retention_archive.py
-//   - core.daily_recommendations: auditJsonArchive.ts, marketScreener.ts, screenerSeedQuality.ts,
-//     ml-controller/services/recommendation_service.py, ml-controller/services/native_paper_state.py,
-//     ml-controller/services/screener_core_replay.py
-// SQLite-only `sqlite_sequence` compaction (`rewrite_move_seq` UPDATE/SELECT in `scrubArchivedRows`)
-// and SQLite-only `ref_v2_move` `rowid = MAX(rowid)+1+ord` (`moveRowid: true`) are NOT translated to PG:
-// PG MVCC reclaims space via VACUUM without mutating PK `id` or `legacy_rowid` (mutating `legacy_rowid`
-// ahead of PG's IDENTITY sequence causes `UniqueViolation` on subsequent inserts; tracked in
-// `DESIGN_CHANGE_REQUIRED_STATEMENTS` / `DESIGN_CHANGE_REQUIRED_VARIANTS`). PG uses in-place CAS for
-// `strategy_decision_log_ref_v2` and throws fail-closed if `moveRowid: true` or `moveAutoincrementSeqOffset` is passed.
-export const AUDIT_JSON_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
-export const AUDIT_JSON_ARCHIVE_ADVISORY_LOCK_PG_SQL =
-  "SELECT pg_advisory_xact_lock(hashtextextended('audit_json_archive:' || $1::text, 0))"
+// Card #955 Batch 955-b3 (PR #936 r3) + Card #798 PR-B: PG-native audit-json SQL builders
+// (uses `length(...)` matching partial indexes + unnamed queries; G5 removes `sqlite_sequence`
+// and `moveRowid` in PG mode via in-place CAS with `rowid_moved: false`).
+import { isPgD1Database, pgExecutorForDatabase } from './pgD1Adapter'
+import {
+  assertRetentionHandleAllowedForScope,
+  readRetentionOwnerAtRoundStart,
+  retentionReceiptOwnerFields,
+  verifyRetentionOwnerBeforeTransaction,
+  type RetentionOwnerContext,
+} from './retentionOwnerGuard'
+
+export const AUDIT_JSON_LOCK_TIMEOUT_PG_SQL = ({
+  pgSql: "SET LOCAL lock_timeout = '5s'",
+}).pgSql
+
+export const AUDIT_JSON_ARCHIVE_ADVISORY_LOCK_PG_SQL = ({
+  pgSql: "SELECT pg_advisory_xact_lock(hashtextextended('audit_json_archive:' || $1::text, 0))",
+}).pgSql
 
 const AUDIT_JSON_PG_DOMAIN_BY_TABLE: Record<AuditJsonArchiveTable, 'core' | 'learning' | 'ops' | 'paper'> = {
   strategy_decision_log: 'learning',
@@ -1722,4 +1761,79 @@ export function buildAuditJsonCompareAndSwapPgSql(
         AND ${target.dateColumn} < $2 AND (${auditJsonRetentionEligibilityWherePg(target)})
         AND EXISTS (SELECT 1 FROM backed_up b WHERE ${keyMatch} AND ${same})`,
   }).pgSql
+}
+
+async function loadCandidateRowsPg(
+  db: D1Database,
+  target: AuditJsonTargetConfig,
+  cutoffDate: string,
+  limit: number,
+  minBlobBytes: number,
+  cursor: RetentionCursor | null,
+): Promise<{ rows: Record<string, unknown>[]; hasMore: boolean }> {
+  const pg = pgExecutorForDatabase(db)
+  if (!pg) throw new Error('audit_json_pg_executor_missing')
+  const hasCur = Boolean(cursor?.cursor_date && cursor.cursor_key != null)
+  const curBinds = hasCur
+    ? [cursor!.cursor_date, cursor!.cursor_date, cursor!.cursor_date, cursor!.cursor_key]
+    : []
+  const querySql = buildAuditJsonCandidateQueryPgSql(target.id, hasCur, minBlobBytes)
+  const queryBinds = [cutoffDate, ...archiveableBinds(target, minBlobBytes), ...curBinds, limit]
+  const res = await pg.query<Record<string, unknown>>(querySql, queryBinds)
+  const rows = res.rows
+  const last = rows.at(-1)
+  const nextCursor = last
+    ? ({ ...cursor, cursor_date: String(last[target.dateColumn]), cursor_key: String(last[target.keyColumn]) } as RetentionCursor)
+    : cursor
+  const hasNextCur = Boolean(nextCursor?.cursor_date && nextCursor.cursor_key != null)
+  const nextCurBinds = hasNextCur
+    ? [nextCursor!.cursor_date, nextCursor!.cursor_date, nextCursor!.cursor_date, nextCursor!.cursor_key]
+    : []
+  const probeSql = buildAuditJsonPendingProbePgSql(target.id, hasNextCur, minBlobBytes)
+  const probeBinds = [cutoffDate, ...archiveableBinds(target, minBlobBytes), ...nextCurBinds]
+  const probeRes = await pg.query(probeSql, probeBinds)
+  const hasMore = probeRes.rows.length > 0
+  if (!rows.length && hasMore) throw new Error(`audit_json_row_requires_large_object_path:${target.id}`)
+  return { rows, hasMore }
+}
+
+async function scrubArchivedRowsPg(
+  pg: NonNullable<ReturnType<typeof pgExecutorForDatabase>>,
+  target: AuditJsonTargetConfig,
+  rows: Record<string, unknown>[],
+  cutoffDate: string,
+  pointerFor: (row: Record<string, unknown>, blobColumn: string) => unknown,
+  options: { forceMoveRowid?: boolean } = {},
+): Promise<number> {
+  // G5 (SPEC v2 §3 G5 & §7 PR-B): in PG mode NEVER touch sqlite_sequence and NEVER move rowid/legacy_rowid!
+  // Passing moveRowid explicitly in PG mode MUST throw fail-closed.
+  if (options.forceMoveRowid === true) {
+    throw new Error('audit_json_pg_move_rowid_unsupported_use_in_place_cas')
+  }
+  if (typeof pg.transaction !== 'function') {
+    throw new Error('audit_json_pg_transaction_unavailable')
+  }
+  const perStatement = auditJsonRowsPerUpdateStatement(target.blobColumns.length)
+  const rowLockSql = buildAuditJsonCompareAndSwapRowLockPgSql(target.id)
+  let changed = 0
+  await pg.transaction(async (tx) => {
+    await tx.execute(AUDIT_JSON_LOCK_TIMEOUT_PG_SQL, [])
+    await tx.query(AUDIT_JSON_ARCHIVE_ADVISORY_LOCK_PG_SQL, [target.table])
+    for (let i = 0; i < rows.length; i += perStatement) {
+      const slice = rows.slice(i, i + perStatement)
+      const includeNullKey = slice.some((row) => row[target.keyColumn] == null)
+      const rowsJson = JSON.stringify(slice.map((row) => ({
+        original: Object.fromEntries(target.selectedColumns.map((column) => [column, row[column] ?? null])),
+        pointers: Object.fromEntries(target.blobColumns.map((column) => [column, pointerFor(row, column)])),
+      })))
+      await tx.query(rowLockSql, [rowsJson])
+      const updateSql = buildAuditJsonCompareAndSwapPgSql(target.id, { includeNullKey })
+      const res = await tx.execute(updateSql, [rowsJson, cutoffDate])
+      changed += Number(res.rowCount ?? 0)
+    }
+    if (changed !== rows.length) {
+      throw new Error('audit_json_source_changed_before_scrub')
+    }
+  })
+  return changed
 }

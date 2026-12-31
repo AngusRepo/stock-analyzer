@@ -1,0 +1,331 @@
+{
+  "spec_ref": "stockvision-board#1028",
+  "exemptions": {
+    "learning:write:003e06b80e812e66": {
+      "where": "worker/src/lib/selectionReferenceEvidence.ts persistSelectionEvidenceV4",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:00cc01bd139b4c01": {
+      "where": "worker/src/lib/strategyLearningCutoverContinuity.ts repairStrategyLearningCutoverContinuity",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:01d496080c307a7e": {
+      "where": "ml-controller/services/paired_nav_sequential_state.py nominate_allocation",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:0a1ae60d952a9fa0": {
+      "where": "worker/src/lib/strategyProductionPolicyStore.ts prepareStrategyProductionPolicyWrite",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:0a86f96aafabf334": {
+      "where": "worker/src/lib/selectionReferenceEvidence.ts persistSelectionEvidenceV4",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:0b539c208f26c8ad": {
+      "where": "ml-controller/services/paired_nav_journal.py materialize_pair",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:0b701b75fef01f1b": {
+      "where": "ml-controller/services/_predictions_schema.py <module>",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:0db65616e1f63120": {
+      "where": "worker/src/lib/selectionReferenceEvidence.ts persistSelectionEvidenceV4",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:14d273ef0c9cac62": {
+      "where": "worker/src/lib/strategyMarginalEdgeV4.ts persistStrategyMarginalEdgeV4",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:1b587618ae5471ad": {
+      "where": "ml-controller/services/expected_return_candidate_forward_evaluator.py _persist_candidate_gate_state",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:1bc8b752a2ba747a": {
+      "where": "ml-controller/services/paired_nav_sequential_state.py persist",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:1cac6875e18d5d63": {
+      "where": "worker/src/lib/selectionReferenceEvidence.ts persistSelectionEvidenceV4",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:1dbe00122435b7e6": {
+      "where": "worker/src/lib/strategyRouteBackfillEligibility.ts auditStrategyRouteBackfillEligibility",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:2034e4335ea9ac92": {
+      "where": "worker/src/lib/selectionReferenceEvidence.ts replaceSelectionEvidenceV4ForRelabel",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:2538d3737ca8700b": {
+      "where": "worker/src/lib/parameterCandidateRegistry.ts recordParameterCandidateEvidence",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:2a31198018b0b999": {
+      "where": "worker/src/lib/selectionReferenceEvidence.ts persistSelectionEvidenceV4",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:4818c874305e9a6a": {
+      "where": "worker/src/lib/selectionReferenceEvidence.ts persistSelectionEvidenceV4",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:49ba2613f500c31e": {
+      "where": "ml-controller/services/retention_prediction_projection.py read_latest_prediction_projection",
+      "owner": "不適用",
+      "reason": "寫的是記憶體或暫存 SQLite，不會連 PG"
+    },
+    "learning:write:4bf4ac9cffe9af58": {
+      "where": "worker/src/lib/allocatorEvDailyLifecycle.ts recordAllocatorEvLifecycle",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:4f4e97caf03f714a": {
+      "where": "worker/src/lib/strategyRouteCalibration.ts refreshStrategyRouteCalibration",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:58f5ab68d9e58908": {
+      "where": "worker/src/lib/selectionReferenceEvidence.ts persistSelectionEvidenceV4",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:59374cbd579477a2": {
+      "where": "worker/src/lib/strategyRouteBackfillEligibility.ts auditStrategyRouteBackfillEligibility",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:59ce581eef6924c0": {
+      "where": "worker/src/lib/selectionReferenceEvidence.ts replaceSelectionEvidenceV4ForRelabel",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:59ff889899c26ef3": {
+      "where": "ml-controller/services/recommendation_service.py prune_predictions_outside_universe",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:5d75199604edb336": {
+      "where": "worker/src/lib/selectionReferenceEvidence.ts persistSelectionEvidenceV4",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:605ad1a6bce9a6ba": {
+      "where": "worker/src/lib/strategyMarginalEdgeV4.ts persistStrategyMarginalEdgeV4",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:6828038d83a6dee3": {
+      "where": "worker/src/lib/selectionReferenceEvidence.ts persistSelectionEvidenceV4",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:6829dda4b912aebe": {
+      "where": "worker/src/lib/gaProductionShadow.ts enrollGaProductionShadowCandidate",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:68a5f4449211e1a1": {
+      "where": "worker/src/lib/selectionReferenceEvidence.ts replaceSelectionEvidenceV4ForRelabel",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:6a700d0872d0f88d": {
+      "where": "ml-controller/services/recommendation_service.py prune_predictions_outside_universe",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:704238d136c2db6c": {
+      "where": "worker/src/lib/selectionReferenceEvidence.ts persistSelectionEvidenceV4",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:714dc090017337fb": {
+      "where": "ml-controller/services/retention_prediction_projection.py flush",
+      "owner": "不適用",
+      "reason": "寫的是記憶體或暫存 SQLite，不會連 PG"
+    },
+    "learning:write:736b9ce1e6dcab4b": {
+      "where": "worker/src/lib/strategyLabelMatrixRunSummary.ts matrixRunSummaryRefreshSql",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:844180c253746c12": {
+      "where": "worker/src/lib/strategyLearning.ts materializeStrategyDecisionDailyStats",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:860e0814e4db2bce": {
+      "where": "worker/src/lib/selectionReferenceEvidence.ts persistSelectionEvidenceV4",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:8e51704bc531ac54": {
+      "where": "worker/src/lib/strategyMetricSnapshots.ts publishMetricSnapshot",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:8e5f0105176c850a": {
+      "where": "ml-controller/services/paired_nav_journal.py freeze_snapshot",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:923c1b16b4db18ef": {
+      "where": "ml-controller/services/l4_oof_lifecycle.py persist_base_index",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:929ff26124eb6ff3": {
+      "where": "worker/src/lib/retentionS12ReplayRelease.ts replayReleaseStatements",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:9a270716a1b85271": {
+      "where": "ml-controller/services/_predictions_schema.py <module>",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:9e5bce04100ed35c": {
+      "where": "ml-controller/services/active8_oof_cohort_materializer.py persist_oof_cohort",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:a7ff8d5dae93b236": {
+      "where": "worker/src/lib/strategyLearning.ts strategyDecisionGridRepairUpsertSql",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:a8de1d16cd5e1841": {
+      "where": "worker/src/lib/selectionReferenceEvidence.ts replaceSelectionEvidenceV4ForRelabel",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:b69de55e0ac34c32": {
+      "where": "worker/src/lib/selectionReferenceEvidence.ts replaceSelectionEvidenceV4ForRelabel",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:b823bab2ee2d1d5a": {
+      "where": "worker/src/lib/selectionReferenceEvidence.ts persistSelectionEvidenceV4",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:ba1752849c989250": {
+      "where": "worker/src/lib/selectionReferenceEvidence.ts persistSelectionEvidenceV4",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:be62a945f9b345d1": {
+      "where": "worker/src/lib/strategyLearning.ts refreshStrategyRewardLedger",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:bfd330dd56da0a43": {
+      "where": "worker/src/lib/strategyLabelMatrixRunSummary.ts MATRIX_RUN_SUMMARY_CLEAR_SQL",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:bff0b6ef4fae9141": {
+      "where": "worker/src/lib/selectionReferenceEvidence.ts replaceSelectionEvidenceV4ForRelabel",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:c397e6f87baceb0f": {
+      "where": "worker/src/lib/selectionReferenceEvidence.ts replaceSelectionEvidenceV4ForRelabel",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:d8186c05fdef1a58": {
+      "where": "worker/src/lib/strategyMultiHorizonOutcomes.ts retireRejectedOutcomes",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:dc205e10b2fe24a9": {
+      "where": "worker/src/lib/selectionReferenceEvidence.ts replaceSelectionEvidenceV4ForRelabel",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:dffd8ac2379126be": {
+      "where": "worker/src/lib/strategyEvidenceMetrics.ts metricWriteStatements",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:e23ee6fbbd05c18c": {
+      "where": "worker/src/lib/strategyLearning.ts seedDefaultStrategySpecRegistry",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:eb5bdc06dba857e0": {
+      "where": "ml-controller/services/allocator_ev_feature_snapshot_backfill.py _snapshot_staging_statement",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:eb5cb27d82315967": {
+      "where": "ml-controller/services/ga_production_shadow_service.py _persist_evidence",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:edf9dade93cc1716": {
+      "where": "worker/src/lib/selectionReferenceEvidence.ts replaceSelectionEvidenceV4ForRelabel",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:f3344643dc43fe92": {
+      "where": "worker/src/lib/strategyMultiHorizonOutcomes.ts persistOutcomes",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:f9eb0c50db79dea9": {
+      "where": "worker/src/lib/strategyLearning.ts persistStrategyDecisionRows",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:fd04235fa4a2ca54": {
+      "where": "worker/src/lib/strategyMarginalEdgeV4.ts persistStrategyMarginalEdgeV4",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "market:write:78bc931f769b7488": {
+      "where": "tools/materialize_external_evidence_once.py upsert_external",
+      "owner": "card #1027",
+      "reason": "外部證據尚未改走共用連線"
+    },
+    "multi_domain:write:01a6353097434f11": {
+      "where": "ml-controller/services/retention_archive.py restore_archives",
+      "owner": "不適用",
+      "reason": "寫的是記憶體或暫存 SQLite，不會連 PG"
+    },
+    "multi_domain:write:3f2d1dc924838cef": {
+      "where": "ml-controller/services/retention_archive.py insert_history_projection_row",
+      "owner": "不適用",
+      "reason": "寫的是記憶體或暫存 SQLite，不會連 PG"
+    },
+    "paper:write:c3994fec621b8215": {
+      "where": "worker/src/lib/paperOrderIntent.ts l4BuySettlementStatements",
+      "owner": "card #1009",
+      "reason": "Paper 交易路徑尚未接鎖"
+    },
+    "paper:write:e20e4b350109d9bb": {
+      "where": "worker/src/lib/paperOrderIntent.ts l4BuySettlementStatements",
+      "owner": "card #1009",
+      "reason": "Paper 交易路徑尚未接鎖"
+    }
+  },
+  "pg_native_writes_not_audited": []
+}

@@ -1,9 +1,16 @@
+import { advisoryLock, withDomainTransaction } from './pgDomainTransaction'
+
 /**
  * Settle only dispatch acknowledgements waiting on this exact daily owner.
  * Stage receipts remain the business authority; this never dispatches work.
  */
 export async function settlePremarketReadinessTickets(db: D1Database, date: string): Promise<void> {
-  await db.prepare(`UPDATE scheduler_execution_tickets_v1 AS ticket
+  await withDomainTransaction(
+    db,
+    'ops',
+    [advisoryLock('ops', `ops:premarket_readiness_settle:${date}`)],
+    async () => {
+      await db.prepare(`UPDATE scheduler_execution_tickets_v1 AS ticket
     SET status='success',status_authority='durable_queue',
         last_summary='status=success premarket_event_chain publication_and_health_complete',
         last_error=NULL,completed_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP,
@@ -32,6 +39,8 @@ export async function settlePremarketReadinessTickets(db: D1Database, date: stri
           AND julianday(allocation.updated_at)<=julianday(publication.updated_at)
           AND julianday(ticket.updated_at)<=MAX(julianday(publication.updated_at),julianday(health.updated_at))
       )`).bind(`${date}:premarket-v3`,date,`${date}:premarket-v3`).run()
+    },
+  )
 }
 
 // Card #956 (P3 ops 956-b2): Additive PG-native SQL constants & standalone advisory lock

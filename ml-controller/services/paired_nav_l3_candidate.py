@@ -357,7 +357,7 @@ LOAD_CANDIDATE_ENSEMBLES_PG_SQL = (
     "validation_json, archive_uri, state, production_effect, created_at, updated_at "
     "FROM learning.active8_ensemble_artifacts_v1 "
     "WHERE state = 'candidate' AND production_effect = 0 "
-    "AND sv_compat.julianday(created_at) <= sv_compat.julianday($1) "
+    "AND sv_compat.julianday(created_at) <= sv_compat.julianday($1::text) "
     "AND knowledge_cutoff_date <= $2 "
     "ORDER BY created_at ASC, artifact_id ASC"
 )

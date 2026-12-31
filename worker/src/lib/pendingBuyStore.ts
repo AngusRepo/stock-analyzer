@@ -1,7 +1,9 @@
-import { paperExecutionDate } from './paperExecutionScope'
+import { paperAccountId, paperExecutionDate } from './paperExecutionScope'
 import type { Bindings } from '../types'
 import { databaseForDataDomain, databaseForTable } from './dataDomainRegistry'
+import { isMissingColumnError, isMissingTableError } from './d1ErrorClassification'
 import { paperDomainDatabase } from './paperDomainDatabase'
+import { paperAccountHeadLock, withDomainTransaction } from './pgDomainTransaction'
 import {
   appendPendingBuyExecutionNote,
   applyPendingBuyExecutionEvents,
@@ -173,14 +175,6 @@ const PENDING_BUY_BASE_COLUMNS = `
 const PENDING_BUY_COLUMNS_WITH_TURNS = `${PENDING_BUY_BASE_COLUMNS}, debate_turns_json`
 const debateTurnsColumnCache = new WeakMap<D1Database, boolean>()
 
-function isMissingTableError(error: unknown): boolean {
-  return /no such table/i.test(String(error))
-}
-
-function isMissingColumnError(error: unknown): boolean {
-  return /no such column/i.test(String(error))
-}
-
 function toWatchPointsJson(points: string[] | null | undefined): string {
   return JSON.stringify(Array.isArray(points) ? points : [])
 }
@@ -250,13 +244,14 @@ function normalizePendingBuyScoreProjections(pendingBuys: PendingBuy[]): Pending
 async function hasDebateTurnsColumn(db: D1Database): Promise<boolean> {
   const cached = debateTurnsColumnCache.get(db)
   if (cached != null) return cached
-  try {
-    const { results } = await db.prepare('PRAGMA table_info(pending_buy_items)').all<{ name: string }>()
-    debateTurnsColumnCache.set(db, (results ?? []).some((row) => row.name === 'debate_turns_json'))
-  } catch {
-    debateTurnsColumnCache.set(db, false)
+  const { results } = await db.prepare('PRAGMA table_info(pending_buy_items)').all<{ name: string }>()
+  const rows = results ?? []
+  if (rows.length === 0) {
+    throw new Error('pending_buy_items_schema_probe_empty')
   }
-  return debateTurnsColumnCache.get(db)!
+  const present = hasDebateTurnsColumnInRows(rows)
+  debateTurnsColumnCache.set(db, present)
+  return present
 }
 
 function mapItemRow(row: PendingBuyItemRow): PendingBuy {
@@ -802,7 +797,14 @@ export async function replacePendingBuyState(
     ...(params.meta ?? {}),
   }
   let runId: number | null = null
-  try {
+  const txResult = await withDomainTransaction(
+    env,
+    'paper',
+    [paperAccountHeadLock(paperAccountId())],
+    async () => {
+    // Probe before the first write: D1 has no wrapping transaction, so a failure after the run INSERT
+    // would leave a 'ready' run with zero items that every retry preserves as today's decision.
+    const withTurns = await hasDebateTurnsColumn(pendingBuyDatabase(env))
     const current = await pendingBuyDatabase(env).prepare(
       `SELECT id,source_reco_date,status,debate_status,candidate_count,error_message
        FROM pending_buy_runs WHERE trade_date=? AND status!='superseded' ORDER BY id DESC LIMIT 1`
@@ -811,16 +813,13 @@ export async function replacePendingBuyState(
       && (current.source_reco_date ?? null) === (params.sourceRecoDate ?? null)
       && (current.error_message ?? null) === (params.errorMessage ?? null)
       && current.candidate_count === pendingBuys.length) {
-      const withTurns = await hasDebateTurnsColumn(pendingBuyDatabase(env))
       const rows = await pendingBuyDatabase(env).prepare(
         `SELECT ${withTurns ? PENDING_BUY_COLUMNS_WITH_TURNS : PENDING_BUY_BASE_COLUMNS}
          FROM pending_buy_items WHERE run_id=? ORDER BY symbol`
       ).bind(current.id).all<PendingBuyItemRow>()
       if (pendingBuyPersistedContent((rows.results ?? []).map(mapItemRow), debateStatus, withTurns)
         === pendingBuyPersistedContent(pendingBuys, debateStatus, withTurns)) {
-        // Reconcile KV even after a previous post-D1 KV failure; keep the durable run ID.
-        await syncKvSnapshot(env, params.tradeDate, kvPendingBuys, { ...baseMeta, run_id: current.id })
-        return current.id
+        return { runId: current.id, unchanged: true }
       }
     }
     await pendingBuyDatabase(env).prepare(
@@ -848,7 +847,6 @@ export async function replacePendingBuyState(
     if (!runId) {
       throw new Error(`pending_buy_runs insert did not return id for ${params.tradeDate}`)
     }
-    const withDebateTurns = runId != null ? await hasDebateTurnsColumn(pendingBuyDatabase(env)) : false
     if (runId != null && pendingBuys.length > 0) {
       for (const item of pendingBuys) {
         const baseValues = [
@@ -877,7 +875,7 @@ export async function replacePendingBuyState(
           item.retry_count ?? 0,
         ]
         try {
-          if (withDebateTurns) {
+          if (withTurns) {
             await pendingBuyDatabase(env).prepare(
               `INSERT INTO pending_buy_items
                 (run_id, symbol, name, signal, confidence, ml_entry_price, ml_stop_loss, ml_target1, ml_target2,
@@ -898,7 +896,7 @@ export async function replacePendingBuyState(
             ).bind(...baseValues).run()
           }
         } catch (error) {
-          if (!withDebateTurns || !isMissingColumnError(error)) throw error
+          if (!withTurns || !isMissingColumnError(error)) throw error
           debateTurnsColumnCache.set(pendingBuyDatabase(env), false)
           await pendingBuyDatabase(env).prepare(
             `INSERT INTO pending_buy_items
@@ -919,8 +917,15 @@ export async function replacePendingBuyState(
         )
       }
     }
-  } catch (error) {
-    throw error
+    return { runId, unchanged: false }
+    },
+    { onLockTimeout: 'fail_fast' },
+  )
+  runId = txResult.runId
+  if (txResult.unchanged && runId != null) {
+    // Reconcile KV even after a previous post-D1 KV failure; keep the durable run ID.
+    await syncKvSnapshot(env, params.tradeDate, kvPendingBuys, { ...baseMeta, run_id: runId })
+    return runId
   }
 
   const meta = runId != null ? { ...baseMeta, run_id: runId } : baseMeta

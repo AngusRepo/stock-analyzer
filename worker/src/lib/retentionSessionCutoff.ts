@@ -1,6 +1,8 @@
 // Card #631 PR-1 (design.md §0.3): resolve trading-session retention cutoffs from market_trading_sessions.
 // No cross-DB JOIN: Worker queries market DB once and binds the returned ISO date into each domain's SQL.
 
+import { pgExecutorForDatabase } from './pgD1Adapter'
+
 const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/
 
 /**
@@ -28,10 +30,13 @@ export async function resolveSessionCutoffDate(
   if (!Number.isSafeInteger(sessions) || sessions < 1) {
     throw new Error(`retention_session_cutoff_count_invalid:${sessions}`)
   }
-  const row = await marketDb
-    .prepare(SESSION_CUTOFF_SQL)
-    .bind(businessDate, sessions - 1)
-    .first<{ session_date: string | null }>()
+  const pg = pgExecutorForDatabase(marketDb)
+  const row = pg
+    ? ((await pg.query<{ session_date: string | null }>(SESSION_CUTOFF_PG_SQL, [businessDate, sessions - 1])).rows[0] ?? null)
+    : await marketDb
+      .prepare(SESSION_CUTOFF_SQL)
+      .bind(businessDate, sessions - 1)
+      .first<{ session_date: string | null }>()
   if (!row) {
     return null
   }
@@ -43,8 +48,7 @@ export async function resolveSessionCutoffDate(
 }
 
 // ---------------------------------------------------------------------------
-// PG-native SQL constants (Card #955 Batch `955-b4`, Phase 1 — additive only;
-// NOT wired into live execution).
+// PG-native SQL constants (Card #955 Batch `955-b4`; wired by PR #984).
 // ---------------------------------------------------------------------------
 
 export const SESSION_CUTOFF_PG_SQL =

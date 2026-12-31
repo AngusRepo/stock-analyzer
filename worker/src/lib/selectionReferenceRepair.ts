@@ -610,7 +610,7 @@ export function buildRepairIdentityStocksPgSql(symbolCount: number): string {
     throw new Error(`selection_reference_identity_repair_invalid_symbol_count:${symbolCount}`)
   }
   const placeholders = Array.from({ length: symbolCount }, (_, i) => `$${i + 1}`).join(',')
-  return `SELECT id, symbol FROM core.stocks WHERE symbol IN (${placeholders})`
+  return `SELECT id, symbol FROM core.stocks WHERE symbol IN (${placeholders}) ORDER BY id ASC`
 }
 
 export const REPAIR_IDENTITY_INSERT_RUN_PG_SQL = `

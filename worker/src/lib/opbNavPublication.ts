@@ -13,6 +13,7 @@ import { readPairedNavSnapshotRaw } from './pairedNavSnapshotRead'
  */
 import { verifyNavPromotionEvidence, originalNavComparisonContext, navJournalFrontierGuard } from './pairedNavPromotionEvidence'
 import { verifyNavCurrentContext, verifyNavFormalBaseline, navPointerCompareAndSwapGuard, type NavCurrentConfigReader } from './pairedNavPromotionContext'
+import { learningChampionPromotionLocks, withDomainTransaction } from './pgDomainTransaction'
 import { invalidateConfigCache, setTradingConfig, validateTradingConfig } from './tradingConfig'
 import { preserveStrategyGovernanceFromRaw } from './strategyGovernanceConfig'
 import { hydrateExpectedReturnConfigFromPointers } from './expectedReturnServingRegistry'
@@ -235,10 +236,18 @@ export async function commitOpbNavChampion(db: D1Database, input: OpbNavIdentity
       source,evidence_grade,evidence_json) VALUES(?,?,?,?,CURRENT_TIMESTAMP,'model_champion_history','exact',?)`)
       .bind(`opb-nav:${input.artifactChecksum}:${proof.decisionChecksum}`, OWNER, row.version, input.artifactId, evidence),
   ]
-  const result = await db.batch(statements)
-  if (result.length !== statements.length || result.some(r => r.success !== true)) fail('commit_batch_incomplete')
-  const receipt = await readOpbNavCommitReceipt(db, input)
-  if (!receipt || receipt.payload_checksum !== await hash(evidence)) fail('commit_readback_mismatch')
+  const receipt = await withDomainTransaction(
+    db,
+    'learning',
+    learningChampionPromotionLocks(['allocator_ev_fusion', 'l4_alpha_ev', OWNER]),
+    async () => {
+      const result = await db.batch(statements)
+      if (result.length !== statements.length || result.some(r => r.success !== true)) fail('commit_batch_incomplete')
+      const readback = await readOpbNavCommitReceipt(db, input)
+      if (!readback || readback.payload_checksum !== await hash(evidence)) fail('commit_readback_mismatch')
+      return readback
+    },
+  )
   return receipt
 }
 
@@ -435,17 +444,17 @@ export const OPB_NAV_SERVING_EV_FENCE_PG_SQL = `
   SELECT '['
     || '[' || COALESCE((
          SELECT string_agg(
-           '[' || COALESCE(to_json(p.model_name)::TEXT, 'null')
-           || ',' || COALESCE(to_json(p.champion_version)::TEXT, 'null')
-           || ',' || COALESCE(to_json(p.champion_artifact_id)::TEXT, 'null')
-           || ',' || COALESCE(to_json(r.state)::TEXT, 'null')
-           || ',' || COALESCE(to_json(r.checksum)::TEXT, 'null')
-           || ',' || COALESCE(to_json(r.version)::TEXT, 'null')
-           || ',' || COALESCE(to_json(x.artifact_json)::TEXT, 'null')
-           || ',' || COALESCE(to_json(x.payload_checksum)::TEXT, 'null')
-           || ',' || COALESCE(to_json(x.source_artifact_checksum)::TEXT, 'null')
-           || ',' || COALESCE(to_json(s.owner_state)::TEXT, 'null')
-           || ',' || COALESCE(to_json(s.champion_artifact_id)::TEXT, 'null') || ']',
+           '[' || COALESCE(to_json(p.model_name)::text, 'null')
+           || ',' || COALESCE(to_json(p.champion_version)::text, 'null')
+           || ',' || COALESCE(to_json(p.champion_artifact_id)::text, 'null')
+           || ',' || COALESCE(to_json(r.state)::text, 'null')
+           || ',' || COALESCE(to_json(r.checksum)::text, 'null')
+           || ',' || COALESCE(to_json(r.version)::text, 'null')
+           || ',' || COALESCE(to_json(x.artifact_json)::text, 'null')
+           || ',' || COALESCE(to_json(x.payload_checksum)::text, 'null')
+           || ',' || COALESCE(to_json(x.source_artifact_checksum)::text, 'null')
+           || ',' || COALESCE(to_json(s.owner_state)::text, 'null')
+           || ',' || COALESCE(to_json(s.champion_artifact_id)::text, 'null') || ']',
            ',' ORDER BY p.model_name ASC
          )
            FROM learning.model_champion_pointers p
@@ -457,12 +466,12 @@ export const OPB_NAV_SERVING_EV_FENCE_PG_SQL = `
     || ','
     || '[' || COALESCE((
          SELECT string_agg(
-           '[' || COALESCE(to_json(model_name)::TEXT, 'null')
-           || ',' || COALESCE(to_json(artifact_id)::TEXT, 'null')
-           || ',' || COALESCE(to_json(model_fingerprint)::TEXT, 'null')
-           || ',' || COALESCE(to_json(model_version)::TEXT, 'null')
-           || ',' || COALESCE(to_json(state)::TEXT, 'null') || ']',
-           ','
+           '[' || COALESCE(to_json(model_name)::text, 'null')
+           || ',' || COALESCE(to_json(artifact_id)::text, 'null')
+           || ',' || COALESCE(to_json(model_fingerprint)::text, 'null')
+           || ',' || COALESCE(to_json(model_version)::text, 'null')
+           || ',' || COALESCE(to_json(state)::text, 'null') || ']',
+           ',' ORDER BY model_name ASC
          )
            FROM learning.expected_return_forward_guard_state
           WHERE model_name = 'allocator_ev_fusion'

@@ -81,6 +81,8 @@ COPY output/feature_universe_triage/feature_registry_local_closure_20260617.json
 COPY output/feature_universe_triage/formal137_pairwise_similarity_long_20260617.csv /app/output/feature_universe_triage/formal137_pairwise_similarity_long_20260617.csv
 COPY worker/migration_strategy_mining_ledger_2026_06_18.sql /app/worker/migration_strategy_mining_ledger_2026_06_18.sql
 COPY worker/domain-schemas/learning.sql /app/worker/domain-schemas/learning.sql
+# services/native_paper_bootstrap.py builds the private SQLite schema from these files when a domain is on Cloud SQL.
+COPY worker/domain-schemas/*.sql /app/worker/domain-schemas/
 COPY scripts/cloudsql/learning_writer_inventory.json /app/scripts/cloudsql/learning_writer_inventory.json
 COPY scripts/cloudsql/catchup_keyrange_overrides.json /app/scripts/cloudsql/catchup_keyrange_overrides.json
 RUN mkdir -p /app/tools

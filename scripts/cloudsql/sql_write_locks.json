@@ -1752,12 +1752,6 @@
       "rationale": "Single-row idempotent upsert keyed on UNIQUE(stock_id, date) via ON CONFLICT (stock_id, date) DO UPDATE."
     },
     {
-      "file": "worker/src/lib/localMaintenance.ts",
-      "sql_contains": "INSERT OR REPLACE INTO factor_scores (feature, ic_mean, ic_std, icir, ic_trend, effective, updated_at)",
-      "lock": "single_row",
-      "rationale": "Dead legacy schema-mismatched write (DESIGN_CHANGE_REQUIRED; market.factor_scores schema has (stock_id, date, momentum1m, ...) not (feature, ic_mean, ...), swallowed by .catch(() => {}) in D1 and never executed on PG16)."
-    },
-    {
       "file": "worker/src/lib/marketScreener.ts",
       "sql_contains": "-- Daily sector evidence must belong to this decision session",
       "lock": "single_row",
@@ -1856,8 +1850,15 @@
     {
       "file": "worker/src/lib/marketScreener.ts",
       "sql_contains": "INSERT INTO screener_funnel_items",
-      "lock": "single_row",
-      "rationale": "Append-only funnel item insert with surrogate PRIMARY KEY id; inspects no other rows."
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:screener_funnel_items:' || $1::text || ':' || $2::text, 0))",
+      "rationale": "Card #1044: unified with recommendation_service.py and pitResidualFunnelEnrichment.ts on ops:screener_funnel_items:<run_id>:<date> advisory lock.",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('ops:screener_funnel_items:' || $1::text || ':' || $2::text, 0))",
+        "SCREENER_FUNNEL_ITEMS_LOCK_TIMEOUT_PG_SQL",
+        "SCREENER_FUNNEL_ITEMS_ADVISORY_LOCK_PG_SQL"
+      ]
     },
     {
       "file": "worker/src/lib/marketScreener.ts",
@@ -1964,16 +1965,16 @@
     {
       "file": "worker/src/lib/pitResidualFunnelEnrichment.ts",
       "sql_contains": "INSERT INTO screener_funnel_items (",
-      "lock": "pg_advisory_xact_lock(hashtextextended('ops:pit_residual_funnel_enrichment:' || $1::text, 0))",
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:screener_funnel_items:' || $1::text || ':' || $2::text, 0))",
       "lock_timeout": "SET LOCAL lock_timeout = '5s'",
       "code_lock_markers": [
         "SET LOCAL lock_timeout = '5s'",
-        "pg_advisory_xact_lock(hashtextextended('ops:pit_residual_funnel_enrichment:' || $1::text, 0))",
+        "pg_advisory_xact_lock(hashtextextended('ops:screener_funnel_items:' || $1::text || ':' || $2::text, 0))",
         "PIT_RESIDUAL_FUNNEL_LOCK_TIMEOUT_PG_SQL",
-        "PIT_RESIDUAL_FUNNEL_LOCK_PG_SQL",
+        "PIT_RESIDUAL_FUNNEL_INSERT_ADVISORY_LOCK_PG_SQL",
         "PIT_RESIDUAL_FUNNEL_ITEMS_ROW_LOCK_PG_SQL"
       ],
-      "rationale": "Card #956 956-b4 (SPEC #2-#4 locking symmetry): paired in same PG transaction with deleteResidualFunnelItems under ops:pit_residual_funnel_enrichment:<run_id> advisory lock + FOR UPDATE row lock."
+      "rationale": "Card #1044: unified INSERT advisory lock with marketScreener.ts and recommendation_service.py on ops:screener_funnel_items:<run_id>:<date> (DELETE still takes ops:pit_residual_funnel_enrichment:<run_id>)."
     },
     {
       "file": "ml-controller/routers/retrain_trigger.py",
@@ -3912,7 +3913,12 @@
         "EXPECTED_RETURN_UNIFIED_LOCK_ACTIVE8_BUNDLE_PG_SQL",
         "EXPECTED_RETURN_UNIFIED_LOCK_OWNER_PG_SQL",
         "EXPECTED_RETURN_UNIFIED_LOCK_ACTIVE8_POINTER_FOR_SHARE_PG_SQL",
-        "EXPECTED_RETURN_UNIFIED_LOCK_CHAMPION_POINTERS_FOR_SHARE_PG_SQL"
+        "EXPECTED_RETURN_UNIFIED_LOCK_CHAMPION_POINTERS_FOR_SHARE_PG_SQL",
+        "EXPECTED_RETURN_SERVING_LOCK_TIMEOUT_PG_SQL",
+        "EXPECTED_RETURN_SERVING_LOCK_OWNER_PG_SQL",
+        "EXPECTED_RETURN_SERVING_LOCK_ACTIVE8_BUNDLE_PG_SQL",
+        "EXPECTED_RETURN_SERVING_LOCK_ACTIVE8_POINTER_FOR_SHARE_PG_SQL",
+        "EXPECTED_RETURN_SERVING_LOCK_CHAMPION_POINTERS_FOR_SHARE_PG_SQL"
       ],
       "rationale": "Card #954 closure Item 2 (954-ng-2): unified champion promotion lock order (aligned with PR #951 r2 and pairedNavPromotionContext.ts SSOT) for expectedReturnServingRegistry.ts."
     },
@@ -3946,7 +3952,11 @@
         "EXPECTED_RETURN_UNIFIED_LOCK_ACTIVE8_BUNDLE_PG_SQL",
         "EXPECTED_RETURN_UNIFIED_LOCK_OWNER_PG_SQL",
         "EXPECTED_RETURN_UNIFIED_LOCK_ACTIVE8_POINTER_FOR_SHARE_PG_SQL",
-        "EXPECTED_RETURN_UNIFIED_LOCK_CHAMPION_POINTERS_FOR_SHARE_PG_SQL"
+        "EXPECTED_RETURN_UNIFIED_LOCK_CHAMPION_POINTERS_FOR_SHARE_PG_SQL",
+        "EXPECTED_RETURN_SERVING_LOCK_OWNER_PG_SQL",
+        "EXPECTED_RETURN_SERVING_LOCK_ACTIVE8_BUNDLE_PG_SQL",
+        "EXPECTED_RETURN_SERVING_LOCK_ACTIVE8_POINTER_FOR_SHARE_PG_SQL",
+        "EXPECTED_RETURN_SERVING_LOCK_CHAMPION_POINTERS_FOR_SHARE_PG_SQL"
       ],
       "rationale": "Card #954 closure Item 2 (954-ng-2): same promotion transaction as `INSERT INTO expected_return_artifact_payloads`; every write of the transaction carries the unified lock (first lock active8_bundle_promotion)."
     },
@@ -3963,7 +3973,11 @@
         "EXPECTED_RETURN_UNIFIED_LOCK_ACTIVE8_BUNDLE_PG_SQL",
         "EXPECTED_RETURN_UNIFIED_LOCK_OWNER_PG_SQL",
         "EXPECTED_RETURN_UNIFIED_LOCK_ACTIVE8_POINTER_FOR_SHARE_PG_SQL",
-        "EXPECTED_RETURN_UNIFIED_LOCK_CHAMPION_POINTERS_FOR_SHARE_PG_SQL"
+        "EXPECTED_RETURN_UNIFIED_LOCK_CHAMPION_POINTERS_FOR_SHARE_PG_SQL",
+        "EXPECTED_RETURN_SERVING_LOCK_OWNER_PG_SQL",
+        "EXPECTED_RETURN_SERVING_LOCK_ACTIVE8_BUNDLE_PG_SQL",
+        "EXPECTED_RETURN_SERVING_LOCK_ACTIVE8_POINTER_FOR_SHARE_PG_SQL",
+        "EXPECTED_RETURN_SERVING_LOCK_CHAMPION_POINTERS_FOR_SHARE_PG_SQL"
       ],
       "rationale": "Card #954 closure Item 2 (954-ng-2): same promotion transaction as `INSERT INTO expected_return_artifact_payloads`; every write of the transaction carries the unified lock (first lock active8_bundle_promotion)."
     },
@@ -3997,7 +4011,11 @@
         "EXPECTED_RETURN_UNIFIED_LOCK_ACTIVE8_BUNDLE_PG_SQL",
         "EXPECTED_RETURN_UNIFIED_LOCK_OWNER_PG_SQL",
         "EXPECTED_RETURN_UNIFIED_LOCK_ACTIVE8_POINTER_FOR_SHARE_PG_SQL",
-        "EXPECTED_RETURN_UNIFIED_LOCK_CHAMPION_POINTERS_FOR_SHARE_PG_SQL"
+        "EXPECTED_RETURN_UNIFIED_LOCK_CHAMPION_POINTERS_FOR_SHARE_PG_SQL",
+        "EXPECTED_RETURN_SERVING_LOCK_OWNER_PG_SQL",
+        "EXPECTED_RETURN_SERVING_LOCK_ACTIVE8_BUNDLE_PG_SQL",
+        "EXPECTED_RETURN_SERVING_LOCK_ACTIVE8_POINTER_FOR_SHARE_PG_SQL",
+        "EXPECTED_RETURN_SERVING_LOCK_CHAMPION_POINTERS_FOR_SHARE_PG_SQL"
       ],
       "rationale": "Card #954 closure Item 2 (954-ng-2): same promotion transaction as `INSERT INTO expected_return_artifact_payloads`; every write of the transaction carries the unified lock (first lock active8_bundle_promotion)."
     },
@@ -4370,6 +4388,87 @@
       "rationale": "Card #955 Item D: append-only manual prediction INSERT into learning.predictions with surrogate PK id, model_name='Ensemble', and prediction_date=NULL; empirically proven in 2-conn PG16 (both orderings) to be completely disjoint from prediction_date-scoped and existing-id-scoped writers (retentionExactRows.ts, recommendation_service.py, learning_write_outbox.py, verify_service.py) with zero overwrite, lost update, or deadlock."
     },
     {
+      "file": "ml-controller/routers/config_pool.py",
+      "sql_contains": "UPDATE parameter_candidate_registry SET status = ?",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:parameter_candidate:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:parameter_candidate:' || $1::text, 0))",
+        "CONFIG_POOL_CANDIDATE_LOCK_TIMEOUT_PG_SQL",
+        "CONFIG_POOL_CANDIDATE_ADVISORY_LOCK_PG_SQL"
+      ],
+      "rationale": "Card #1044 (C06): aligned with parameterCandidateRegistry.ts advisory lock on learning:parameter_candidate:<candidate_id>."
+    },
+    {
+      "file": "worker/src/lib/strategyLearning.ts",
+      "sql_contains": "INSERT OR IGNORE INTO strategy_candidate_contexts",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:strategy_decision_grid_repair:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:strategy_decision_grid_repair:' || $1::text, 0))",
+        "STRATEGY_CANDIDATE_CONTEXTS_LOCK_TIMEOUT_PG_SQL",
+        "STRATEGY_CANDIDATE_CONTEXTS_ADVISORY_LOCK_PG_SQL"
+      ],
+      "rationale": "Card #1044 (C08): aligned with legacyStrategyEvidenceMigration.ts advisory lock on learning:strategy_decision_grid_repair:<key>."
+    },
+    {
+      "file": "ml-controller/services/paired_nav_cold.py",
+      "sql_contains": "INSERT INTO paired_nav_cold_views_v1",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:paired_nav_frozen_parts:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:paired_nav_frozen_parts:' || $1::text, 0))",
+        "COLD_FROZEN_PARTS_LOCK_TIMEOUT_PG_SQL",
+        "COLD_FROZEN_PARTS_ADVISORY_LOCK_PG_SQL"
+      ],
+      "rationale": "Card #1044 (C17): aligned with learning_write_outbox.py advisory lock on learning:paired_nav_frozen_parts:<snapshot_id>."
+    },
+    {
+      "file": "ml-controller/services/paired_nav_cold.py",
+      "sql_contains": "INSERT INTO paired_nav_cold_objects_v1",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:paired_nav_frozen_parts:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:paired_nav_frozen_parts:' || $1::text, 0))",
+        "COLD_FROZEN_PARTS_LOCK_TIMEOUT_PG_SQL",
+        "COLD_FROZEN_PARTS_ADVISORY_LOCK_PG_SQL"
+      ],
+      "rationale": "Card #1044 (C18): aligned with learning_write_outbox.py advisory lock on learning:paired_nav_frozen_parts:<snapshot_id>."
+    },
+    {
+      "file": "worker/src/lib/screenerSeedQuality.ts",
+      "sql_contains": "DELETE FROM daily_recommendations WHERE date = ?",
+      "lock": "pg_advisory_xact_lock(hashtextextended('core:daily_recommendations:date:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('core:daily_recommendations:date:' || $1::text, 0))",
+        "SCREENER_SEED_PRUNE_LOCK_TIMEOUT_PG_SQL",
+        "SCREENER_SEED_PRUNE_ADVISORY_LOCK_PG_SQL"
+      ],
+      "rationale": "Card #1044 (C21): aligned with marketScreener.ts advisory lock on core:daily_recommendations:date:<date>."
+    },
+    {
+      "file": "ml-controller/services/recommendation_service.py",
+      "sql_contains": "DELETE FROM predictions WHERE prediction_date = ?",
+      "lock": "pg_advisory_xact_lock(hashtextextended('retention_exact_delete:' || $1::text || ':' || $2::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('retention_exact_delete:' || $1::text || ':' || $2::text, 0))",
+        "RECOMMENDATION_LOCK_TIMEOUT_PG_SQL",
+        "RECOMMENDATION_PREDICTIONS_ADVISORY_LOCK_PG_SQL",
+        "RECOMMENDATION_PREDICTIONS_ROW_LOCK_PG_SQL",
+        "PRUNE_PREDICTIONS_BY_DATE_PG_SQL",
+        "build_prune_predictions_by_stock_ids_pg_sql"
+      ],
+      "rationale": "Card #1044 (C36): matches runtime-expanded prediction_date column name for recommendation_service.py prune DELETE; aligned with learning_write_outbox.py."
+    },
+    {
       "file": "worker/src/lib/updateOrchestrator.ts",
       "sql_contains": "COALESCE((SELECT MAX(period) FROM financials WHERE stock_id=? AND period LIKE '%Q%'), ?)",
       "lock": "pg_advisory_xact_lock(hashtextextended('market:financials:' || $1::text, 0))",
@@ -4599,6 +4698,55 @@
       "sql_contains": "INSERT INTO canonical_regime_context_daily",
       "lock": "single_row",
       "rationale": "Single-row PK(date, dataset, field, category, source) upsert on market.canonical_regime_context_daily; inspects no other rows."
+    },
+    {
+      "file": "worker/src/lib/retentionSourceRelease.ts",
+      "sql_contains": "INSERT INTO meta_shadow_cold_stats_v1",
+      "lock": "SELECT pg_advisory_xact_lock(hashtextextended('retention_exact_delete:' || $1::text || ':' || $2::text, 0))",
+      "row_lock": "SELECT legacy_rowid FROM learning.meta_shadow_decisions WHERE legacy_rowid IN (SELECT value::bigint FROM jsonb_array_elements_text($1::text::jsonb) AS t(value)) ORDER BY legacy_rowid ASC FOR UPDATE",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "RETENTION_SOURCE_RELEASE_LOCK_TIMEOUT_PG_SQL",
+        "RETENTION_SOURCE_RELEASE_ADVISORY_LOCK_PG_SQL",
+        "RETENTION_META_SHADOW_COLD_STATS_ROW_LOCK_PG_SQL",
+        "META_SHADOW_COLD_STATS_UPSERT_PG_SQL"
+      ],
+      "rationale": "Multi-row aggregate INSERT ... SELECT FROM meta_shadow_decisions ON CONFLICT (policy_id) DO UPDATE into learning.meta_shadow_cold_stats_v1 inside the retention release transaction; aligned byte-for-byte with PR #927 retentionExactRows.ts and PR #937 retentionPredictionColdStats.ts via retention_exact_delete:'learning':'meta_shadow_decisions' advisory lock (5s lock_timeout) + standalone ORDER BY legacy_rowid ASC FOR UPDATE row lock."
+    },
+    {
+      "file": "worker/src/lib/retentionSourceRelease.ts",
+      "sql_contains": "INSERT INTO ${table}(artifact_id,checksum,dataset_id,row_count)",
+      "lock": "SELECT pg_advisory_xact_lock(hashtextextended('retention_exact_delete:' || $1::text || ':' || $2::text, 0))",
+      "row_lock": "SELECT <id|legacy_rowid> FROM <domain>.<table> WHERE <key> IN (SELECT (j.value ->> '__cursor_key')::bigint FROM jsonb_array_elements($1::text::jsonb) AS j(value)) ORDER BY <key> ASC FOR UPDATE",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "RETENTION_SOURCE_RELEASE_LOCK_TIMEOUT_PG_SQL",
+        "RETENTION_SOURCE_RELEASE_ADVISORY_LOCK_PG_SQL",
+        "PG_SOURCE_RELEASE_ROW_LOCK_SQL_BY_TARGET",
+        "PG_SOURCE_RELEASE_TABLE_LOCK_SQL_BY_TARGET",
+        "PG_SOURCE_RELEASE_FLOOR_GUARD_SHARE_SQL_BY_DOMAIN",
+        "buildRetentionSourceReleaseTableLockPg",
+        "buildRetentionSourceReleaseRowLockPg",
+        "buildRetentionSourceReleaseVerifyPg",
+        "buildAtomicDeleteAndReleaseReceiptPg",
+        "FOR UPDATE",
+        "FOR SHARE"
+      ],
+      "rationale": "Atomic retention delete + release receipt in ONE statement (WITH del AS (DELETE ... RETURNING 1) INSERT INTO <domain>.<domain>_retention_releases_v1 (...) SELECT ..., CASE WHEN (SELECT COUNT(*) FROM del) = $6::bigint THEN $6::bigint ELSE -1 END); serialized per (domain, table) via standalone pg_advisory_xact_lock (5s lock_timeout, aligned byte-for-byte with PR #927 retentionExactRows.ts) + static fixed-allowlist ascending <key> FOR UPDATE row lock (43 PG retention-eligible tables; execution.broker_execution_*, research.strategy_mining_runs, core.* excluded fail-closed) + static FOR SHARE floor guard + column-by-column compare before delete."
+    },
+    {
+      "file": "ml-controller/services/pbo_audit_store.py",
+      "sql_contains": "INSERT OR REPLACE INTO pbo_results",
+      "lock": "single_row",
+      "rationale": "Card #1034: persist_pbo_audit executes a single atomic ON CONFLICT (run_date, source) DO UPDATE upsert on research.pbo_results with no prior SELECT or read-modify-write."
+    },
+    {
+      "file": "ml-controller/services/pbo_audit_store.py",
+      "sql_contains": "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) ON CONFLICT (run_date, source) DO UPDATE SET n_partitions = EXCLUDED.n_partitions",
+      "lock": "single_row",
+      "rationale": "Card #1034: PG-native DualSql counterpart of persist_pbo_audit; single atomic ON CONFLICT (run_date, source) DO UPDATE upsert on research.pbo_results with no prior SELECT or read-modify-write."
     }
   ]
 }

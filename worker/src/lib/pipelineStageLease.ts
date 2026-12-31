@@ -1,5 +1,6 @@
 import type { Bindings } from '../types'
 import { databaseForDataDomain } from './dataDomainRegistry'
+import { advisoryLock, withDomainTransaction } from './pgDomainTransaction'
 
 export type PipelineStageStatus = 'queued' | 'running' | 'waiting' | 'success' | 'error'
 
@@ -188,8 +189,12 @@ export async function failPipelineExecutionDispatch(
   db: D1Database,
   input: { businessDate: string; attemptId: string; error: string },
 ): Promise<boolean> {
-  const [closed] = await db.batch<{ status: PipelineStageStatus }>([
-    db.prepare(`
+  const [closed] = await withDomainTransaction(
+    db,
+    'ops',
+    [advisoryLock('ops', `ops:pipeline_execution_stage:${input.businessDate}`)],
+    () => db.batch<{ status: PipelineStageStatus }>([
+      db.prepare(`
     UPDATE pipeline_stage_runs
        SET status='error', last_error=?, lease_owner=NULL, lease_expires_at=NULL,
            completed_at=CURRENT_TIMESTAMP, updated_at=CURRENT_TIMESTAMP
@@ -197,13 +202,14 @@ export async function failPipelineExecutionDispatch(
        AND canonical_run_id=? AND status='running' AND lease_owner=?
     RETURNING status
   `).bind(
-      input.error.slice(0, 1000),
-      input.businessDate,
-      input.attemptId,
-      input.attemptId,
-    ),
-    closePipelineExecutionChildRows(db, { businessDate: input.businessDate, canonicalRunId: input.attemptId, status: 'error' }),
-  ])
+        input.error.slice(0, 1000),
+        input.businessDate,
+        input.attemptId,
+        input.attemptId,
+      ),
+      closePipelineExecutionChildRows(db, { businessDate: input.businessDate, canonicalRunId: input.attemptId, status: 'error' }),
+    ]),
+  )
   return Boolean(closed?.results?.[0])
 }
 
@@ -215,8 +221,12 @@ export async function expirePremarketWaitingExecution(
   db: D1Database,
   input: { businessDate: string; canonicalRunId: string; error: string },
 ): Promise<boolean> {
-  const [closed] = await db.batch<{ status: PipelineStageStatus }>([
-    db.prepare(`
+  const [closed] = await withDomainTransaction(
+    db,
+    'ops',
+    [advisoryLock('ops', `ops:pipeline_execution_stage:${input.businessDate}`)],
+    () => db.batch<{ status: PipelineStageStatus }>([
+      db.prepare(`
     UPDATE pipeline_stage_runs
        SET status='error', last_error=?, lease_owner=NULL, lease_expires_at=NULL,
            completed_at=CURRENT_TIMESTAMP, updated_at=CURRENT_TIMESTAMP
@@ -224,8 +234,9 @@ export async function expirePremarketWaitingExecution(
        AND canonical_run_id=? AND status='waiting' AND last_error='awaiting_premarket'
     RETURNING status
   `).bind(input.error.slice(0, 1000), input.businessDate, input.canonicalRunId),
-    closePipelineExecutionChildRows(db, { businessDate: input.businessDate, canonicalRunId: input.canonicalRunId, status: 'error' }),
-  ])
+      closePipelineExecutionChildRows(db, { businessDate: input.businessDate, canonicalRunId: input.canonicalRunId, status: 'error' }),
+    ]),
+  )
   return Boolean(closed?.results?.[0])
 }
 
@@ -253,8 +264,12 @@ export async function acceptPipelineExecutionCallback(
     error?: string | null
   },
 ): Promise<PipelineStageRow | null> {
-  const [accepted] = await db.batch<PipelineStageRow>([
-    db.prepare(`
+  const [accepted] = await withDomainTransaction(
+    db,
+    'ops',
+    [advisoryLock('ops', `ops:pipeline_execution_stage:${input.businessDate}`)],
+    () => db.batch<PipelineStageRow>([
+      db.prepare(`
     UPDATE pipeline_stage_runs
        SET status=?, last_error=?, lease_owner=NULL, lease_expires_at=NULL,
            completed_at=CURRENT_TIMESTAMP, updated_at=CURRENT_TIMESTAMP
@@ -265,14 +280,15 @@ export async function acceptPipelineExecutionCallback(
               processed_count, expected_count, persisted_count, attempt_count,
               lease_owner, lease_expires_at
   `).bind(
-      input.status,
-      input.error?.slice(0, 1000) ?? null,
-      input.businessDate,
-      input.runId,
-      input.status,
-    ),
-    closePipelineExecutionChildRows(db, { businessDate: input.businessDate, canonicalRunId: input.runId, status: input.status }),
-  ])
+        input.status,
+        input.error?.slice(0, 1000) ?? null,
+        input.businessDate,
+        input.runId,
+        input.status,
+      ),
+      closePipelineExecutionChildRows(db, { businessDate: input.businessDate, canonicalRunId: input.runId, status: input.status }),
+    ]),
+  )
   return accepted?.results?.[0] ?? null
 }
 
@@ -425,6 +441,10 @@ export async function enqueuePipelineStage(
   const noForeignLiveStrategyLearningBindings = input.stage === 'post_verify_chain'
     ? [input.businessDate, input.runId]
     : []
+  const locks = input.stage === 'post_verify_chain'
+    ? [advisoryLock('ops', `ops:strategy_learning_stage:${input.businessDate}`)]
+    : []
+  return withDomainTransaction(db, 'ops', locks, async () => {
   // A callback/queue continuation with an expected owner is not authorized to
   // create a missing stage. The canonical producer must establish it first.
   if (!expectedCanonicalRunId) {
@@ -540,6 +560,7 @@ export async function enqueuePipelineStage(
   `).bind(input.businessDate, input.stage).first<PipelineStageRow>()
   if (!row) throw new Error(`pipeline_stage_state_missing:${input.businessDate}:${input.stage}`)
   return { shouldEnqueue: false, row }
+  })
 }
 
 
@@ -616,6 +637,10 @@ export async function enqueuePipelineStageAuthorized(
   const noForeignLiveStrategyLearningBindings = input.stage === 'post_verify_chain'
     ? [input.businessDate, input.runId]
     : []
+  const locks = input.stage === 'post_verify_chain'
+    ? [advisoryLock('ops', `ops:strategy_learning_stage:${input.businessDate}`)]
+    : []
+  return withDomainTransaction(db, 'ops', locks, async () => {
   const inserted = await db.prepare(`
     INSERT INTO pipeline_stage_runs (
       business_date, stage, canonical_run_id, status, queued_at, updated_at
@@ -689,6 +714,7 @@ export async function enqueuePipelineStageAuthorized(
     )
   }
   return { shouldEnqueue: false, row }
+  })
 }
 
 export async function claimPipelineStage(

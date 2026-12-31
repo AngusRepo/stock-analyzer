@@ -42,16 +42,13 @@ export async function readScreenerCoreBeforeWrite(db: D1Database, runDate: strin
     knowledge_scope: 'observed_before_seed_write_not_historical_asof' as const }
 }
 
-// PG-native SQL constants (Card #955 P2 Phase 1 — not wired into live execution)
+// PG-native SQL constants (Card #955 P2 Phase 1 + Card #1047 system-table synthesis)
 //
-// NOTE (Card #955 CR r1 F2 — `design_change_required`, deferred to Card #955 Batch 2):
-// The two `system_meta` reads above (`sqlite_master` table DDL and `sqlite_sequence`
-// autoincrement seq for `daily_recommendations`) are consumed by
-// `ml-controller/services/screener_core_replay.py` to rebuild an in-memory SQLite table
-// and replay writes. PG catalog output lacks SQLite PK/UNIQUE/DEFAULT syntax and PG
-// sequences advance on ON CONFLICT updates, so those 2 statements are NOT migrated to PG
-// SQL here; Card #955 Batch 2 will redesign `screener_core_replay.py` to load fixed
-// SQLite DDL from `worker/domain-schemas/core.sql` and compare replay state without `id`.
+// NOTE (Card #1047 — supersedes Card #955 CR r1 F2 `design_change_required`):
+// Both `system_meta` reads above (`sqlite_master` DDL and `sqlite_sequence` autoincrement
+// seq for `daily_recommendations`) are migrated to PG-native catalog/sequence queries below
+// (`SCREENER_CORE_BEFORE_SCHEMA_PG_SQL`, `SCREENER_CORE_BEFORE_SEQUENCE_PG_SQL`), registered in
+// `scripts/cloudsql/p_card1047_sql_catalog.py` and verified end-to-end against `screener_core_replay.py`.
 
 export function buildScreenerCoreBeforeStocksPgSql(symbolCount: number): string {
   const count = Math.max(0, Math.floor(Number(symbolCount) || 0))
@@ -77,3 +74,43 @@ export function buildScreenerCoreBeforeDailyRecsPgSql(symbolCount: number): stri
     `FROM core.daily_recommendations WHERE date = $1 AND symbol IN (${placeholders})`
   )
 }
+
+/** Card #1047 (cloudsql-migration): PG-native equivalents for sqlite_master / sqlite_sequence pre-write capture. */
+export const SCREENER_CORE_BEFORE_SCHEMA_PG_SQL = `SELECT
+  'CREATE TABLE ' || quote_ident(c.table_name) || ' (' ||
+  string_agg(
+    quote_ident(c.column_name) || ' ' ||
+    CASE
+      WHEN c.column_name = 'id' THEN 'INTEGER PRIMARY KEY AUTOINCREMENT'
+      WHEN c.data_type IN ('bigint', 'integer', 'smallint') THEN 'INTEGER'
+      WHEN c.data_type IN ('double precision', 'real', 'numeric') THEN 'REAL'
+      WHEN c.data_type = 'bytea' THEN 'BLOB'
+      ELSE 'TEXT'
+    END ||
+    CASE WHEN c.column_name <> 'id' AND c.is_nullable = 'NO' THEN ' NOT NULL' ELSE '' END ||
+    CASE
+      WHEN c.column_name <> 'id' AND c.column_default IS NOT NULL AND c.column_default NOT LIKE 'nextval(%' THEN
+        ' DEFAULT ' ||
+        CASE
+          WHEN c.column_default LIKE 'to_char(%statement_timestamp()%' THEN '(datetime(''now''))'
+          ELSE regexp_replace(c.column_default, '::[a-z_ ]+', '', 'g')
+        END
+      ELSE ''
+    END,
+    ', ' ORDER BY c.ordinal_position
+  ) || ', UNIQUE(date, stock_id))' AS sql
+FROM information_schema.columns c
+WHERE c.table_schema = 'core'
+  AND c.table_name = 'daily_recommendations'
+  AND c.column_name <> 'legacy_rowid'
+GROUP BY c.table_name`
+
+export const SCREENER_CORE_BEFORE_SEQUENCE_PG_SQL = `SELECT GREATEST(
+  COALESCE(
+    (SELECT last_value FROM pg_catalog.pg_sequences
+      WHERE schemaname = 'core' AND sequencename = 'daily_recommendations_id_seq'),
+    0
+  ),
+  COALESCE((SELECT MAX(id) FROM core.daily_recommendations), 0)
+)::bigint AS seq`
+

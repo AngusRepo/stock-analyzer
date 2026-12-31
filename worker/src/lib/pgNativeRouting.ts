@@ -19,7 +19,7 @@
  */
 
 import type { Bindings } from '../types'
-import { DATA_DOMAINS, type DataDomain } from './dataDomainRegistry'
+import type { DataDomain } from './dataDomainRegistry'
 import { scopedPaperAccountId } from './paperExecutionScope'
 
 export const PG_NATIVE_ROUTING_KEY_PREFIX = 'db:routing:v1:'
@@ -96,6 +96,18 @@ export function setDefaultPgExecutorResolver(resolver: PgExecutorResolver | null
   _defaultPgExecutorResolver = resolver
 }
 
+/** Supplied by `pgD1Adapter.ts`: the decisions and the one PG connection frozen by `runWithDbRouting`. */
+export interface ScopedRoutingBridge {
+  decision(domain: DataDomain): DomainRoutingDecision | null
+  executor(domain: DataDomain): PgQueryExecutor | null
+}
+
+let _scopedRoutingBridge: ScopedRoutingBridge | null = null
+
+export function setScopedRoutingBridge(bridge: ScopedRoutingBridge | null): void {
+  _scopedRoutingBridge = bridge
+}
+
 export interface DualSqlSpec {
   readonly id?: string
   readonly d1Sql: string
@@ -168,7 +180,7 @@ export class PgExecutionError extends Error {
   }
 }
 
-const VALID_DOMAIN_SET = new Set<string>(DATA_DOMAINS)
+const VALID_DOMAIN_SET = new Set<string>(['core', 'market', 'learning', 'ops', 'execution', 'paper', 'research'])
 
 const MODE_TO_ENGINE: Readonly<Record<RawDomainRoutingMode, DbEngine>> = Object.freeze({
   d1: 'd1',
@@ -238,14 +250,19 @@ export async function resolveDomainRouting(
   domain: DataDomain,
 ): Promise<DomainRoutingDecision> {
   assertValidDomain(domain)
+  // One invocation, one decision: reuse what `runWithDbRouting` already read from KV.
+  const scoped = _scopedRoutingBridge?.decision(domain)
+  if (scoped) return scoped
   const kv = env?.KV
   if (!kv || typeof kv.get !== 'function') {
     throw new DomainRoutingConfigError('routing_kv_binding_missing', domain)
   }
 
+  // Same rule as `runWithDbRouting`: one failed KV read must not halt buying.
+  const key = pgNativeRoutingKvKey(domain)
   let raw: string | null = null
   try {
-    raw = await kv.get(pgNativeRoutingKvKey(domain), 'text')
+    raw = await Promise.resolve(kv.get(key, 'text')).catch(() => kv.get(key, 'text'))
   } catch {
     throw new DomainRoutingConfigError('routing_config_unreadable', domain)
   }
@@ -297,6 +314,7 @@ function buildFrozenContext(
       const executor = executorSnapshot[domain]
         ?? resolver?.(domain)
         ?? _defaultPgExecutorResolver?.(domain)
+        ?? _scopedRoutingBridge?.executor(domain)
         ?? null
       if (!executor) {
         throw new PgTransportUnavailableError('pg_transport_not_configured', domain)

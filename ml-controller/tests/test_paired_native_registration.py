@@ -115,6 +115,7 @@ def test_registration_freezes_original_serializer_states_and_retry_does_not_read
         assert execution['session_date'] == '2026-09-08'
         assert execution['initial_account']['nav'] == 100000
         assert execution['initial_state_checksums']['baseline'] == execution['initial_state_checksums']['candidate']
+        assert 'domain_schema_checksums' not in execution
         def forbidden(key):
             raise AssertionError('Registered retry must not rebootstrap changed live state')
         kwargs['kv_read'] = forbidden
@@ -217,5 +218,36 @@ def test_next_day_registration_carries_both_verified_native_accounts_not_formal_
                 check.executescript(state['state_sql'])
                 assert check.execute('SELECT cash FROM paper_accounts WHERE id=2').fetchone()[0] == 92000
                 assert check.execute('SELECT total_value FROM paper_daily_snapshots WHERE account_id=2').fetchone()[0] == 99000
+    finally:
+        source.close()
+
+
+def test_registration_persists_pg_domain_schema_checksums_in_receipt(native_runner, monkeypatch):
+    from services import paired_native_registration as registration
+    source, query_source = source_fixture()
+    db = DB()
+    try:
+        config = {'trading_config': {'fees': {'commission': .001425, 'minCommission': 20,
+                   'tax': .003, 'dayTradeTax': .0015}}, 'risk_config': {'system': {'killSwitch': True}}}
+        recommendations = state_fixture()['recommendations']
+        packet = {'pair_id': 'pg-schema-receipt-test', 'owner': 'l4_alpha_ev', 'candidate_checksum': 'c' * 64,
+            'baseline_checksum': 'b' * 64, 'configuration': config, 'configuration_checksum': digest(config),
+            'baseline': {'recommendations': recommendations}, 'candidate': {'recommendations': recommendations}}
+        freeze_model_context(db, packet)
+        seal = freeze_snapshot(signal_date='2026-09-07', source_run_id='allocation-pg-receipt',
+            snapshot_kind='allocation_pair', content=packet, query=db.query, writer=db.writer, now=NOW)
+        original = registration.capture_native_bootstrap
+        expected_checksums = {'core': '1' * 64, 'market': '2' * 64, 'paper': '3' * 64}
+        monkeypatch.setattr(
+            registration, 'capture_native_bootstrap',
+            lambda **kw: {**original(**kw), 'domain_schema_checksums': expected_checksums},
+        )
+        owners = native_runtime_manifest(native_runner)['tables']
+        result = register_allocation_pair(snapshot_id=seal['snapshot_id'], query=db.query, writer=db.writer,
+            domain_queries={domain: query_source for domain in set(owners.values())}, kv_read=calendar,
+            objects=ImmutableNativeObjects(Bucket()), account_id=1, variables={},
+            kv_read_policy={'source': ['holiday:'], 'private': ['paper:']}, runner=native_runner, now=NOW)
+        execution = read_snapshot(db.query, result['snapshot_id'])['payload']['content']
+        assert execution['domain_schema_checksums'] == expected_checksums
     finally:
         source.close()

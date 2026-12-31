@@ -1,5 +1,6 @@
 import { R33_MONTHLY_PROMOTION_DESIGN_DISABLED } from './designDisabledSteps'
 import { databaseForDataDomain } from './dataDomainRegistry'
+import { advisoryLock, withDomainTransaction } from './pgDomainTransaction'
 import navReviewPolicy from '../../../ml-controller/services/paired_nav_review_policy.json'
 import { buildStrategyReadinessWeights, strategyWeightEvidenceReady,
   STRATEGY_WEIGHT_MIN_SAMPLES, STRATEGY_WEIGHT_MIN_MATURE_DATES } from './strategyWeightReadiness'
@@ -1934,8 +1935,10 @@ export async function persistStrategyDecisionRows(
       } as StrategyDecisionLogRow & { context_id: string; evidence_artifact_id: string }
     })
   }
+  const floorLock = advisoryLock('learning', 'learning:decision_log_released_floor')
   for (let i = 0; i < contextStatements.length; i += STRATEGY_LEARNING_D1_BATCH_SIZE) {
-    await db.batch(contextStatements.slice(i, i + STRATEGY_LEARNING_D1_BATCH_SIZE))
+    const chunk = contextStatements.slice(i, i + STRATEGY_LEARNING_D1_BATCH_SIZE)
+    await withDomainTransaction(db, 'learning', [floorLock], () => db.batch(chunk))
   }
   const statements = persistedRows.map((row) => db.prepare(`
     INSERT INTO strategy_decision_log (
@@ -1984,7 +1987,7 @@ export async function persistStrategyDecisionRows(
   let persisted = 0
   for (let i = 0; i < statements.length; i += STRATEGY_LEARNING_D1_BATCH_SIZE) {
     const chunk = statements.slice(i, i + STRATEGY_LEARNING_D1_BATCH_SIZE)
-    await db.batch(chunk)
+    await withDomainTransaction(db, 'learning', [floorLock], () => db.batch(chunk))
     persisted += chunk.length
   }
   return persisted
@@ -3183,44 +3186,48 @@ export async function repairHistoricalStrategyDecisionGrid(
   }
   // An identical retry must not rewrite the full grid and every index. Compare
   // all persisted payload/lineage fields; created_at changes only with the row.
+  // Bounded per-segment PG tx (STRATEGY_DECISION_GRID_REPAIR_SYMBOLS_PER_STATEMENT symbols/tx, <= 5s lock_timeout).
+  const gridRepairLock = advisoryLock('learning', `learning:strategy_decision_grid_repair:${options.date}`)
   let persistedRows = 0
   for (let offset = 0; offset < symbols.length; offset += STRATEGY_DECISION_GRID_REPAIR_SYMBOLS_PER_STATEMENT) {
     const segment = symbols.slice(offset, offset + STRATEGY_DECISION_GRID_REPAIR_SYMBOLS_PER_STATEMENT)
-    const projection = repairScope === 'mismatched_symbols'
-      ? await markRowImageStatement(
-        db.prepare(
-          strategyDecisionGridRepairUpsertSql({ kind: 'in', count: segment.length }),
-        ).bind(options.date, options.canonicalProducerRunId, ...segment),
-        {
-          op: 'insert',
-          table: 'strategy_decision_log',
-          pk: ['decision_id'],
-          conflictKeys: ['date', 'symbol', 'strategy_id', 'strategy_version'],
-          columns: [
-            'decision_id', 'date', 'symbol', 'name', 'strategy_id', 'strategy_version',
-            'strategy_status', 'alpha_bucket', 'matched', 'match_score', 'reason_code',
-            'context_json', 'evidence_json', 'created_at', 'context_id', 'evidence_artifact_id',
-            'evaluable', 'unavailable_reason', 'evaluation_contract_version', 'evaluability_status',
-          ],
-        },
-      ).run()
-      : await markRowImageStatement(
-        db.prepare(
-          strategyDecisionGridRepairUpsertSql({ kind: 'between' }),
-        ).bind(options.date, options.canonicalProducerRunId, segment[0], segment[segment.length - 1]),
-        {
-          op: 'insert',
-          table: 'strategy_decision_log',
-          pk: ['decision_id'],
-          conflictKeys: ['date', 'symbol', 'strategy_id', 'strategy_version'],
-          columns: [
-            'decision_id', 'date', 'symbol', 'name', 'strategy_id', 'strategy_version',
-            'strategy_status', 'alpha_bucket', 'matched', 'match_score', 'reason_code',
-            'context_json', 'evidence_json', 'created_at', 'context_id', 'evidence_artifact_id',
-            'evaluable', 'unavailable_reason', 'evaluation_contract_version', 'evaluability_status',
-          ],
-        },
-      ).run()
+    const projection = await withDomainTransaction(db, 'learning', [gridRepairLock], () => (
+      repairScope === 'mismatched_symbols'
+        ? markRowImageStatement(
+          db.prepare(
+            strategyDecisionGridRepairUpsertSql({ kind: 'in', count: segment.length }),
+          ).bind(options.date, options.canonicalProducerRunId, ...segment),
+          {
+            op: 'insert',
+            table: 'strategy_decision_log',
+            pk: ['decision_id'],
+            conflictKeys: ['date', 'symbol', 'strategy_id', 'strategy_version'],
+            columns: [
+              'decision_id', 'date', 'symbol', 'name', 'strategy_id', 'strategy_version',
+              'strategy_status', 'alpha_bucket', 'matched', 'match_score', 'reason_code',
+              'context_json', 'evidence_json', 'created_at', 'context_id', 'evidence_artifact_id',
+              'evaluable', 'unavailable_reason', 'evaluation_contract_version', 'evaluability_status',
+            ],
+          },
+        ).run()
+        : markRowImageStatement(
+          db.prepare(
+            strategyDecisionGridRepairUpsertSql({ kind: 'between' }),
+          ).bind(options.date, options.canonicalProducerRunId, segment[0], segment[segment.length - 1]),
+          {
+            op: 'insert',
+            table: 'strategy_decision_log',
+            pk: ['decision_id'],
+            conflictKeys: ['date', 'symbol', 'strategy_id', 'strategy_version'],
+            columns: [
+              'decision_id', 'date', 'symbol', 'name', 'strategy_id', 'strategy_version',
+              'strategy_status', 'alpha_bucket', 'matched', 'match_score', 'reason_code',
+              'context_json', 'evidence_json', 'created_at', 'context_id', 'evidence_artifact_id',
+              'evaluable', 'unavailable_reason', 'evaluation_contract_version', 'evaluability_status',
+            ],
+          },
+        ).run()
+    ))
     persistedRows += Number(projection?.meta?.changes ?? 0)
   }
   const decisionRowsAfter = await countCanonicalHardGateDecisionRows(db, options)
@@ -3866,7 +3873,12 @@ export async function persistStrategyPolicyState(
     stateHash,
     state.updated_at,
   )
-  await db.batch([currentStatement, historyStatement])
+  await withDomainTransaction(
+    db,
+    'learning',
+    [advisoryLock('learning', 'learning:nav_adoption')],
+    () => db.batch([currentStatement, historyStatement]),
+  )
   return 2
 }
 
@@ -5275,6 +5287,7 @@ export async function rebuildHistoricalStrategyEvidenceV5(
           if (!regime) throw new Error(`strategy_regime_pit_missing:${date}`)
           // The projection rewrites challenger cells: drop the run's count
           // summary first so a partial projection is never read as complete.
+          await withDomainTransaction(db, 'learning', [advisoryLock('learning', `learning:selection_evidence_run:${producerRunId}`)], async () => {
           await db.prepare(MATRIX_RUN_SUMMARY_CLEAR_SQL).bind(producerRunId, date).run()
           const projectionUpdates: D1PreparedStatement[] = []
           for (const key of strategyKeys) {
@@ -5318,6 +5331,7 @@ export async function rebuildHistoricalStrategyEvidenceV5(
               .bind(...matrixRunSummaryRefreshBinds(producerRunId, date)),
             MATRIX_RUN_SUMMARY_ROW_IMAGE_SPEC,
           ).run()
+          })
           }
           projectedExistingMatrix = true
         }
@@ -6373,7 +6387,7 @@ SELECT strategy_id, version, name, status, owner, alpha_bucket,
     WHEN 'shadow' THEN 2
     WHEN 'research' THEN 3
     ELSE 4
-  END ASC, strategy_id ASC
+  END ASC, strategy_id ASC, updated_at DESC, legacy_rowid ASC
 `.trim()
 
 export const STRATEGY_LEARNING_CANDIDATES_SINGLE_DB_PG_SQL = `
@@ -6523,6 +6537,7 @@ export function buildHydrateCandidateStockIdsPgSql(symbolCount: number): string 
 SELECT id, symbol
   FROM core.stocks
  WHERE symbol IN (${placeholders})
+ ORDER BY id ASC
 `.trim()
 }
 
@@ -6545,6 +6560,10 @@ SELECT stock_id, date, open, high, low, close, volume
  ORDER BY stock_id ASC, date DESC
 `.trim()
 }
+
+export const STRATEGY_CANDIDATE_CONTEXTS_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+export const STRATEGY_CANDIDATE_CONTEXTS_ADVISORY_LOCK_PG_SQL =
+  "SELECT pg_advisory_xact_lock(hashtextextended('learning:strategy_decision_grid_repair:' || $1::text, 0))"
 
 export const STRATEGY_CANDIDATE_CONTEXTS_INSERT_PG_SQL = `
 INSERT INTO learning.strategy_candidate_contexts (

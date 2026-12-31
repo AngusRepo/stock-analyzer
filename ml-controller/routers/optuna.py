@@ -848,9 +848,15 @@ def run_s12_smcvwap_tw(req: OptunaReq = Body(default=OptunaReq())):
     end_date = req.end_date if req.end_date and date_pattern.match(req.end_date) else None
     start_date = req.start_date if req.start_date and date_pattern.match(req.start_date) else None
     where = ["sample_eligible = 1", "trade_pnl_r IS NOT NULL"]
-    where.append(f"trade_date >= '{start_date}'" if start_date else "trade_date >= date('now', '-180 days')")
+    params: list[Any] = []
+    if start_date:
+        where.append("trade_date >= ?")
+        params.append(start_date)
+    else:
+        where.append("trade_date >= date('now', '-180 days')")
     if end_date:
-        where.append(f"trade_date <= '{end_date}'")
+        where.append("trade_date <= ?")
+        params.append(end_date)
     rows = LEARNING_D1_CLIENT.query(
         f"""
         SELECT symbol, trade_date, market, entry_ms, entry_price, stop_price,
@@ -859,7 +865,8 @@ def run_s12_smcvwap_tw(req: OptunaReq = Body(default=OptunaReq())):
          WHERE {' AND '.join(where)}
          ORDER BY trade_date ASC, symbol ASC
          LIMIT 100000
-        """
+        """,
+        params,
     )
     result = search_s12_smcvwap_tw(rows or [], n_trials=req.n_trials)
     result["contract"] = _contract_meta("s12_smcvwap_tw")
@@ -2062,22 +2069,21 @@ SELECT direction_accuracy AS confidence, direction_correct
 
 def build_optuna_s12_smcvwap_tw_pg_sql(
     *,
-    start_date: str | None = None,
-    end_date: str | None = None,
+    has_start_date: bool = False,
+    has_end_date: bool = False,
 ) -> str:
     where = ["sample_eligible = 1", "trade_pnl_r IS NOT NULL"]
-    if start_date is not None:
-        if not _OPTUNA_PG_DATE_RE.fullmatch(start_date):
-            raise ValueError(f"optuna_invalid_start_date:{start_date}")
-        where.append(f"trade_date >= '{start_date}'")
+    idx = 1
+    if has_start_date:
+        where.append(f"trade_date >= ${idx}")
+        idx += 1
     else:
         where.append(
             f"trade_date >= sv_compat.sqlite_date(sv_compat.sqlite_datetime({_OPTUNA_PG_NOW_UTC_EXPR}, '-180 days'))"
         )
-    if end_date is not None:
-        if not _OPTUNA_PG_DATE_RE.fullmatch(end_date):
-            raise ValueError(f"optuna_invalid_end_date:{end_date}")
-        where.append(f"trade_date <= '{end_date}'")
+    if has_end_date:
+        where.append(f"trade_date <= ${idx}")
+        idx += 1
     return f"""
 SELECT symbol, trade_date, market, entry_ms, entry_price, stop_price,
        trade_pnl_r, max_favorable_pct, max_adverse_pct, detail_json

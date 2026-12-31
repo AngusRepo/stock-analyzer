@@ -21,8 +21,10 @@ test('native execution scope also works in real local workerd with the deployed 
         credits: output.map(x => x.result.nav_maturity_credit), after: paperAccountId() })
     } }
   ` }, bundle: true, format: 'esm', platform: 'neutral', packages: 'external', write: false })
-  const mf = new Miniflare({ modules: true, script: bundle.outputFiles[0].text,
-    compatibilityDate: '2024-07-01', compatibilityFlags: ['nodejs_compat'],
+  // An explicit module list: the bundle holds a lazy `import('pg')` that this scope never reaches.
+  const mf = new Miniflare({ modules: [{ type: 'ESModule', path: 'native-scope.mjs', contents: bundle.outputFiles[0].text }],
+    compatibilityDate: '2024-09-23',
+    compatibilityFlags: ['nodejs_compat', 'ignore_custom_ports', 'internal_writable_stream_abort_does_not_clear_queue'],
     d1Databases: ['PRIVATE_DB'], d1Persist: false })
   try {
     const response = await mf.dispatchFetch('http://localhost/native-scope')

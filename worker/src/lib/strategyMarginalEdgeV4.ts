@@ -10,6 +10,7 @@ import {
   type LearningReadPacingOptions,
   type LearningReadPacingStats,
 } from './learningReadPacing'
+import { advisoryLock, withDomainTransaction } from './pgDomainTransaction'
 
 export const STRATEGY_MARGINAL_EDGE_SCHEMA_VERSION_V6 = 'strategy-marginal-edge-v6'
 export const STRATEGY_MARGINAL_EDGE_SCHEMA_VERSION = 'strategy-marginal-edge-v7'
@@ -1319,16 +1320,18 @@ export async function refreshStrategyMarginalEdgeV4(
     assertLease: options.assertLease,
     sharedState,
   })
+  const rawDb = db
   const pacedDb = createPacedLearningD1(db, writePacer)
   let writesCompleted = false
   try {
-    return await persistStrategyMarginalEdgeV4(pacedDb, asOfDate, source, options)
+    return await persistStrategyMarginalEdgeV4(pacedDb, rawDb, asOfDate, source, options)
   } finally {
     writePacer.finish(writesCompleted ? 'ok' : 'error')
   }
 
   async function persistStrategyMarginalEdgeV4(
     db: D1Database,
+    txTargetDb: D1Database,
     asOfDate: string,
     source: StrategyOutcomeStream,
     options: { allowPromotion?: boolean; assertLease?: () => Promise<void> },
@@ -1610,6 +1613,7 @@ export async function refreshStrategyMarginalEdgeV4(
     }
 
     const acceptedPairs = new Set(replacement.accepted.map((row) => row.candidateKey + '->' + row.incumbentKey))
+    const replacementDb = status === 'promoted' ? txTargetDb : db
     const replacementStatements = replacement.proposals.map((proposal) => {
       const [candidateId, candidateVersion] = proposal.candidateKey.split('|')
       const [incumbentId, incumbentVersion] = proposal.incumbentKey.split('|')
@@ -1618,7 +1622,7 @@ export async function refreshStrategyMarginalEdgeV4(
       const rejectionReasons = accepted || proposal.rejectionReasons.length > 0
         ? proposal.rejectionReasons
         : ['pair_conflict_or_lower_paired_edge']
-      return db.prepare(`
+      return replacementDb.prepare(`
         INSERT INTO strategy_replacement_decisions_v5 (
           decision_id, run_id, as_of_date, family_id,
           candidate_strategy_id, candidate_strategy_version,
@@ -1680,11 +1684,13 @@ export async function refreshStrategyMarginalEdgeV4(
     })
 
     if (status === 'promoted') {
-      const cutoverStatements: D1PreparedStatement[] = [legacyAtomicPromotionGuard(db), ...replacementStatements]
+      // SA #3 (Card #1034): the cutover batch runs on the unpaced `txTargetDb`; the pacer wraps the whole call, so
+      // the pause and the overload retry wait stay outside the advisory lock and every attempt takes the lock again.
+      const prefixStatements: D1PreparedStatement[] = [legacyAtomicPromotionGuard(txTargetDb), ...replacementStatements]
       for (const proposal of replacement.accepted) {
         const [candidateId, candidateVersion] = proposal.candidateKey.split('|')
         const [incumbentId, incumbentVersion] = proposal.incumbentKey.split('|')
-        cutoverStatements.push(db.prepare(`
+        prefixStatements.push(txTargetDb.prepare(`
           INSERT INTO strategy_replacement_cutover_guards_v5(
             guard_id, run_id, phase, precondition_ok, evidence_json
           )
@@ -1703,7 +1709,7 @@ export async function refreshStrategyMarginalEdgeV4(
           runId, candidateId, candidateVersion, incumbentId, incumbentVersion,
           JSON.stringify({ candidate: proposal.candidateKey, incumbent: proposal.incumbentKey }),
         ))
-        cutoverStatements.push(db.prepare(`
+        prefixStatements.push(txTargetDb.prepare(`
           UPDATE strategy_spec_registry
              SET status='active', promotion_status='production', updated_at=CURRENT_TIMESTAMP
            WHERE strategy_id=? AND version=?
@@ -1711,7 +1717,7 @@ export async function refreshStrategyMarginalEdgeV4(
              AND status='candidate'
              AND promotion_status='candidate'
         `).bind(candidateId, candidateVersion))
-        cutoverStatements.push(db.prepare(`
+        prefixStatements.push(txTargetDb.prepare(`
           UPDATE strategy_spec_registry
              SET status='candidate', promotion_status='candidate', updated_at=CURRENT_TIMESTAMP
            WHERE strategy_id=? AND version=?
@@ -1719,7 +1725,7 @@ export async function refreshStrategyMarginalEdgeV4(
              AND status='active'
              AND promotion_status='production'
         `).bind(incumbentId, incumbentVersion))
-        cutoverStatements.push(db.prepare(`
+        prefixStatements.push(txTargetDb.prepare(`
           INSERT INTO strategy_replacement_cutover_guards_v5(
             guard_id, run_id, phase, precondition_ok, evidence_json
           )
@@ -1739,7 +1745,7 @@ export async function refreshStrategyMarginalEdgeV4(
           JSON.stringify({ candidate: proposal.candidateKey, incumbent: proposal.incumbentKey }),
         ))
       }
-      cutoverStatements.push(db.prepare(`
+      prefixStatements.push(txTargetDb.prepare(`
         INSERT INTO strategy_replacement_cutover_guards_v5(
           guard_id, run_id, phase, precondition_ok, evidence_json
         )
@@ -1752,30 +1758,22 @@ export async function refreshStrategyMarginalEdgeV4(
         `strategy-replacement-guard-portfolio:${runId}`, runId, registryActiveKeys.size,
         JSON.stringify({ expected_active_count: registryActiveKeys.size }),
       ))
-      cutoverStatements.push(db.prepare(`
+      prefixStatements.push(txTargetDb.prepare(`
         INSERT INTO strategy_marginal_edge_head_v4(owner_key, run_id, previous_run_id, promoted_at)
         VALUES ('production', ?, ?, CURRENT_TIMESTAMP)
         ON CONFLICT(owner_key) DO UPDATE SET
           run_id=excluded.run_id, previous_run_id=strategy_marginal_edge_head_v4.run_id,
           promoted_at=CURRENT_TIMESTAMP
       `).bind(runId, previousHead?.run_id ?? null))
-      cutoverStatements.push(db.prepare(`
-        INSERT INTO observability_events(
-          event_id, date, severity, domain, source, status, title, summary,
-          owner, impact, next_action, evidence, created_at
-        )
-        SELECT ?, ?, 'info', 'strategy', 'strategy_marginal_edge_v7', 'promoted',
-               'Atomic strategy replacement promoted', ?, 'strategy-learning',
-               'Production active count remains stable through edge-gated one-in-one-out replacement.',
-               'Monitor date-clustered cost-net edge, risk and turnover parity.', ?, CURRENT_TIMESTAMP
-         WHERE NOT EXISTS (
-           SELECT 1 FROM observability_events WHERE event_id=? AND date=?
-         )
-      `).bind(
-        `strategy-edge-v7-promotion:${runId}`,
+      const promotionEventId = `strategy-edge-v7-promotion:${runId}`
+      const suffixStatements: D1PreparedStatement[] = [
+        txTargetDb.prepare("UPDATE strategy_marginal_edge_runs_v4 SET status='promoted' WHERE run_id=?").bind(runId),
+      ]
+      await writePacer.runPage(() => persistStrategyPromotionCutoverBatch(txTargetDb, {
+        promotionEventId,
         asOfDate,
-        `replacements=${replacement.accepted.map((row) => row.candidateKey + '->' + row.incumbentKey).join(',')}`,
-        JSON.stringify({
+        summary: `replacements=${replacement.accepted.map((row) => row.candidateKey + '->' + row.incumbentKey).join(',')}`,
+        evidenceJson: JSON.stringify({
           schema_version: STRATEGY_MARGINAL_EDGE_SCHEMA_VERSION,
           statistical_policy_version: STRATEGY_REPLACEMENT_POLICY_VERSION_V7,
           run_id: runId,
@@ -1789,11 +1787,12 @@ export async function refreshStrategyMarginalEdgeV4(
           holm_family_size: replacement.holmFamilySize,
           no_hard_top_k: true,
         }),
-        `strategy-edge-v7-promotion:${runId}`,
-        asOfDate,
-      ))
-      cutoverStatements.push(db.prepare("UPDATE strategy_marginal_edge_runs_v4 SET status='promoted' WHERE run_id=?").bind(runId))
-      await db.batch(cutoverStatements)
+        prefixStatements,
+        suffixStatements,
+        beforeLock: async () => {
+          await options.assertLease?.()
+        },
+      }))
     } else if (replacementStatements.length) {
       for (let offset = 0; offset < replacementStatements.length; offset += 100) {
         await db.batch(replacementStatements.slice(offset, offset + 100))
@@ -1809,6 +1808,61 @@ export async function refreshStrategyMarginalEdgeV4(
   writesCompleted = true
   return { runId, status, sampleDates, eligibleStrategies: eligible.length }
   }
+}
+
+/**
+ * Commit the atomic strategy promotion cutover batch under the `ops:observability_event` advisory lock.
+ *
+ * Card #1034 CR r1 SA #2 & #3:
+ * - The lease check (`beforeLock`) executes strictly BEFORE acquiring the PG advisory lock, so only the DB batch
+ *   runs inside the lock. The caller wraps this function in `writePacer.runPage(...)` for the pause and overload retry.
+ * - Exported so live 2-connection PG16 contention tests exercise this exact production function.
+ */
+export async function persistStrategyPromotionCutoverBatch(
+  txTargetDb: D1Database,
+  input: {
+    promotionEventId: string
+    asOfDate: string
+    summary: string
+    evidenceJson: string
+    prefixStatements?: readonly D1PreparedStatement[]
+    suffixStatements?: readonly D1PreparedStatement[]
+    beforeLock?: () => Promise<void>
+  },
+): Promise<D1Result<unknown>[]> {
+  await input.beforeLock?.()
+  return withDomainTransaction(
+    txTargetDb,
+    'ops',
+    [advisoryLock('ops', `ops:observability_event:${input.promotionEventId}:${input.asOfDate}`)],
+    () => {
+      const eventStatement = txTargetDb.prepare(`
+        INSERT INTO observability_events(
+          event_id, date, severity, domain, source, status, title, summary,
+          owner, impact, next_action, evidence, created_at
+        )
+        SELECT ?, ?, 'info', 'strategy', 'strategy_marginal_edge_v7', 'promoted',
+               'Atomic strategy replacement promoted', ?, 'strategy-learning',
+               'Production active count remains stable through edge-gated one-in-one-out replacement.',
+               'Monitor date-clustered cost-net edge, risk and turnover parity.', ?, CURRENT_TIMESTAMP
+         WHERE NOT EXISTS (
+           SELECT 1 FROM observability_events WHERE event_id=? AND date=?
+         )
+      `).bind(
+        input.promotionEventId,
+        input.asOfDate,
+        input.summary,
+        input.evidenceJson,
+        input.promotionEventId,
+        input.asOfDate,
+      )
+      return txTargetDb.batch([
+        ...(input.prefixStatements ?? []),
+        eventStatement,
+        ...(input.suffixStatements ?? []),
+      ])
+    },
+  )
 }
 
 export async function loadPromotedStrategyMarginalEdgeWeightsV4(

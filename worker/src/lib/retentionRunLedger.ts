@@ -1,3 +1,6 @@
+import { advisoryLock, withDomainTransaction } from './pgDomainTransaction'
+import { pgExecutorForDatabase } from './pgD1Adapter'
+
 export type RetentionCursor = {
   policy_id: string
   dataset_id: string
@@ -17,6 +20,11 @@ export async function beginRetentionRun(
   db: D1Database,
   input: { runId: string; policyId: string; businessDate: string },
 ): Promise<void> {
+  const pg = pgExecutorForDatabase(db)
+  if (pg) {
+    await pg.execute(RETENTION_RUN_LEDGER_PG_SQL.beginRun.pgSql, [input.runId, input.policyId, input.businessDate])
+    return
+  }
   await db.prepare(`
     INSERT INTO data_retention_runs(run_id, policy_id, business_date, status)
     VALUES (?, ?, ?, 'running')
@@ -30,7 +38,10 @@ export async function loadRetentionCursor(
   policyId: string,
   datasetId: string,
 ): Promise<RetentionCursor | null> {
-  const row = await db.prepare(`
+  const pg = pgExecutorForDatabase(db)
+  const row = pg
+    ? ((await pg.query<Record<string, unknown>>(RETENTION_RUN_LEDGER_PG_SQL.loadCursor.pgSql, [policyId, datasetId])).rows[0] ?? null)
+    : await db.prepare(`
     SELECT policy_id, dataset_id, status, cursor_date, cursor_key, cycle, backlog_remaining
       FROM data_retention_cursors
      WHERE policy_id=? AND dataset_id=?
@@ -82,6 +93,34 @@ export async function checkpointRetentionItem(
       ? 'cycle_complete'
       : 'running'
 
+  const pg = pgExecutorForDatabase(db)
+  if (pg) {
+    const itemParams = [
+      input.runId, input.datasetId, input.status, scannedRows, archivedRows, scrubbedRows,
+      deletedRows, archivedBytes, cursorDate, cursorKey, input.backlogRemaining ? 1 : 0,
+      JSON.stringify(input.evidence ?? {}), input.error?.slice(0, 1000) ?? null,
+    ]
+    const cursorParams = [
+      input.policyId, input.datasetId, cursorStatus, cursorDate, cursorKey,
+      input.cycleComplete ? 1 : 0, scannedRows, archivedRows, scrubbedRows, deletedRows,
+      input.backlogRemaining ? 1 : 0, input.runId, input.error?.slice(0, 1000) ?? null,
+    ]
+    const stmts = [
+      { sql: RETENTION_RUN_LEDGER_PG_SQL.checkpointRunItem.pgSql, params: itemParams },
+      ...(input.preserveCursor ? [] : [{ sql: RETENTION_RUN_LEDGER_PG_SQL.checkpointCursor.pgSql, params: cursorParams }]),
+    ]
+    if (typeof pg.batch === 'function') {
+      await pg.batch(stmts)
+    } else if (typeof pg.transaction === 'function') {
+      await pg.transaction(async (tx) => {
+        for (const s of stmts) await tx.execute(s.sql, s.params)
+      })
+    } else {
+      for (const s of stmts) await pg.execute(s.sql, s.params)
+    }
+    return
+  }
+
   const statements = [
     db.prepare(`
       INSERT INTO data_retention_run_items(
@@ -125,7 +164,14 @@ export async function checkpointRetentionItem(
       input.backlogRemaining ? 1 : 0, input.runId, input.error?.slice(0, 1000) ?? null,
     ),
   ]
-  await db.batch(input.preserveCursor ? statements.slice(0, 1) : statements)
+  await withDomainTransaction(
+    db,
+    'ops',
+    [advisoryLock('ops', `ops:retention_cursor:${input.policyId}:${input.datasetId}`)],
+    async () => {
+      await db.batch(input.preserveCursor ? statements.slice(0, 1) : statements)
+    },
+  )
 }
 
 export async function finishRetentionRun(
@@ -141,6 +187,20 @@ export async function finishRetentionRun(
     error?: string | null
   },
 ): Promise<void> {
+  const pg = pgExecutorForDatabase(db)
+  if (pg) {
+    await pg.execute(RETENTION_RUN_LEDGER_PG_SQL.finishRun.pgSql, [
+      input.status,
+      nonNegativeInt(input.scannedRows),
+      nonNegativeInt(input.archivedRows),
+      nonNegativeInt(input.scrubbedRows),
+      nonNegativeInt(input.deletedRows),
+      nonNegativeInt(input.archivedBytes),
+      input.error?.slice(0, 1000) ?? null,
+      input.runId,
+    ])
+    return
+  }
   await db.prepare(`
     UPDATE data_retention_runs
        SET status=?, scanned_rows=?, archived_rows=?, scrubbed_rows=?, deleted_rows=?,

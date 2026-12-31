@@ -4777,12 +4777,18 @@ def prune_premarket_serving_predictions(
     """
     if date.fromisoformat(cutoff_date).isoformat() != cutoff_date:
         raise ValueError("premarket_serving_predictions_cutoff_invalid")
+    from services.pg_d1_adapter import advisory_lock, with_domain_transaction
+
     p_writer = paper_writer or PAPER_D1_CLIENT.batch_execute
     statements = [(
         "DELETE FROM premarket_serving_predictions_v1 WHERE prediction_date < ?",
         [cutoff_date],
     )]
-    ack = p_writer(statements)
+    with with_domain_transaction(
+        "paper",
+        [advisory_lock("paper", "paper:premarket_serving_predictions")],
+    ):
+        ack = p_writer(statements)
     if (
         not isinstance(ack, dict)
         or type(ack.get("success_count")) is not int
@@ -4846,87 +4852,94 @@ def write_serving_predictions_to_paper(
     execution_checksum = nav_execution["execution_checksum"] if nav_execution is not None else None
     safe_ids = sorted({int(r["stock_id"]) for r in expected_rows})
 
-    existing_paper = p_query(
-        "SELECT stock_id FROM premarket_serving_predictions_v1 WHERE prediction_date=?",
-        [run_date],
-    )
-    stale_ids = sorted({
-        int(r["stock_id"])
-        for r in (existing_paper or [])
-        if r.get("stock_id") is not None and int(r["stock_id"]) not in safe_ids
-    })
+    from services.pg_d1_adapter import advisory_lock, with_domain_transaction
 
-    statements: list[tuple[str, list[Any]]] = []
-    for chunk in _chunked(stale_ids):
-        placeholders = ",".join("?" for _ in chunk)
-        statements.append((
-            f"DELETE FROM premarket_serving_predictions_v1 WHERE prediction_date=? AND stock_id IN ({placeholders})",
-            [run_date, *chunk],
-        ))
-    upsert_sql = (
-        "INSERT INTO premarket_serving_predictions_v1("
-        "prediction_date,stock_id,producer_run_id,model_name,"
-        "entry_price,stop_loss,target1,target2,forecast_data,execution_checksum"
-        ") VALUES(?,?,?,'ensemble',?,?,?,?,?,?) "
-        "ON CONFLICT(prediction_date,stock_id) DO UPDATE SET "
-        "producer_run_id=excluded.producer_run_id,"
-        "model_name=excluded.model_name,"
-        "entry_price=excluded.entry_price,"
-        "stop_loss=excluded.stop_loss,"
-        "target1=excluded.target1,"
-        "target2=excluded.target2,"
-        "forecast_data=excluded.forecast_data,"
-        "execution_checksum=excluded.execution_checksum,"
-        "generated_at=CURRENT_TIMESTAMP"
-    )
-    for row in expected_rows:
-        statements.append((
-            upsert_sql,
-            [
-                run_date,
-                int(row["stock_id"]),
-                producer_run_id,
-                row["entry_price"],
-                row["stop_loss"],
-                row["target1"],
-                row["target2"],
-                row["forecast_data"],
-                execution_checksum,
-            ],
-        ))
-
-    retention_cutoff_date: str | None = None
-    if retention_days is not None:
-        retention_cutoff_date = compute_serving_predictions_cutoff_date(run_date, retention_days)
-        statements.append((
-            "DELETE FROM premarket_serving_predictions_v1 WHERE prediction_date < ?",
-            [retention_cutoff_date],
-        ))
-
-    ack = p_writer(statements)
-    if (
-        not isinstance(ack, dict)
-        or type(ack.get("success_count")) is not int
-        or type(ack.get("error_count")) is not int
-        or ack["success_count"] != len(statements)
-        or ack["error_count"] != 0
-        or ack.get("partial_failure")
+    # Bounded daily serving predictions replacement (<= ~100 symbols/day, <= 5s lock_timeout).
+    with with_domain_transaction(
+        "paper",
+        [advisory_lock("paper", "paper:premarket_serving_predictions")],
     ):
-        raise RuntimeError("premarket_serving_predictions_paper_write_incomplete")
+        existing_paper = p_query(
+            "SELECT stock_id FROM premarket_serving_predictions_v1 WHERE prediction_date=?",
+            [run_date],
+        )
+        stale_ids = sorted({
+            int(r["stock_id"])
+            for r in (existing_paper or [])
+            if r.get("stock_id") is not None and int(r["stock_id"]) not in safe_ids
+        })
 
-    readback = p_query(
-        "SELECT stock_id, model_name, entry_price, stop_loss, target1, target2, "
-        "forecast_data, execution_checksum, generated_at "
-        "FROM premarket_serving_predictions_v1 "
-        "WHERE prediction_date=? AND producer_run_id=? ORDER BY stock_id",
-        [run_date, producer_run_id],
-    )
-    if (
-        len(readback) != len(expected_rows)
-        or any(r.get("model_name") != "ensemble" for r in readback)
-        or serving_predictions_checksum(readback) != expected_checksum
-    ):
-        raise RuntimeError("premarket_serving_predictions_paper_readback_mismatch")
+        statements: list[tuple[str, list[Any]]] = []
+        for chunk in _chunked(stale_ids):
+            placeholders = ",".join("?" for _ in chunk)
+            statements.append((
+                f"DELETE FROM premarket_serving_predictions_v1 WHERE prediction_date=? AND stock_id IN ({placeholders})",
+                [run_date, *chunk],
+            ))
+        upsert_sql = (
+            "INSERT INTO premarket_serving_predictions_v1("
+            "prediction_date,stock_id,producer_run_id,model_name,"
+            "entry_price,stop_loss,target1,target2,forecast_data,execution_checksum"
+            ") VALUES(?,?,?,'ensemble',?,?,?,?,?,?) "
+            "ON CONFLICT(prediction_date,stock_id) DO UPDATE SET "
+            "producer_run_id=excluded.producer_run_id,"
+            "model_name=excluded.model_name,"
+            "entry_price=excluded.entry_price,"
+            "stop_loss=excluded.stop_loss,"
+            "target1=excluded.target1,"
+            "target2=excluded.target2,"
+            "forecast_data=excluded.forecast_data,"
+            "execution_checksum=excluded.execution_checksum,"
+            "generated_at=CURRENT_TIMESTAMP"
+        )
+        for row in expected_rows:
+            statements.append((
+                upsert_sql,
+                [
+                    run_date,
+                    int(row["stock_id"]),
+                    producer_run_id,
+                    row["entry_price"],
+                    row["stop_loss"],
+                    row["target1"],
+                    row["target2"],
+                    row["forecast_data"],
+                    execution_checksum,
+                ],
+            ))
+
+        retention_cutoff_date: str | None = None
+        if retention_days is not None:
+            retention_cutoff_date = compute_serving_predictions_cutoff_date(run_date, retention_days)
+            statements.append((
+                "DELETE FROM premarket_serving_predictions_v1 WHERE prediction_date < ?",
+                [retention_cutoff_date],
+            ))
+
+        ack = p_writer(statements)
+        if (
+            not isinstance(ack, dict)
+            or type(ack.get("success_count")) is not int
+            or type(ack.get("error_count")) is not int
+            or ack["success_count"] != len(statements)
+            or ack["error_count"] != 0
+            or ack.get("partial_failure")
+        ):
+            raise RuntimeError("premarket_serving_predictions_paper_write_incomplete")
+
+        readback = p_query(
+            "SELECT stock_id, model_name, entry_price, stop_loss, target1, target2, "
+            "forecast_data, execution_checksum, generated_at "
+            "FROM premarket_serving_predictions_v1 "
+            "WHERE prediction_date=? AND producer_run_id=? ORDER BY stock_id",
+            [run_date, producer_run_id],
+        )
+        if (
+            len(readback) != len(expected_rows)
+            or any(r.get("model_name") != "ensemble" for r in readback)
+            or serving_predictions_checksum(readback) != expected_checksum
+        ):
+            raise RuntimeError("premarket_serving_predictions_paper_readback_mismatch")
 
     generated_at_by_stock = {
         int(row["stock_id"]): str(row["generated_at"])
@@ -5278,23 +5291,29 @@ def write_predictions_to_d1(
                 skipped_model_rows or "none",
             )
 
+    from services.pg_d1_adapter import advisory_lock, with_domain_transaction
+
     if not statements:
         return 0
     if allow_outbox_defer:
         if not run_date or not producer_run_id:
             raise ValueError("learning_outbox_predictions_identity_missing")
         try:
-            stale_deleted = (
-                prune_predictions_outside_universe(prune_stock_ids, run_date)
-                if prune_stock_ids is not None
-                else 0
-            )
-            _predictions_batch_execute(_compact_prediction_statements(statements, run_date))
-            learning_observation = None
-            if nav_execution is not None:
-                learning_observation = read_execution(query=_predictions_query, receipt=nav_execution)
-                if execution_sink is not None and not paper_authority_written:
-                    execution_sink(learning_observation)
+            with with_domain_transaction(
+                "learning",
+                [advisory_lock("learning", "retention_exact_delete:learning:predictions")],
+            ):
+                stale_deleted = (
+                    prune_predictions_outside_universe(prune_stock_ids, run_date)
+                    if prune_stock_ids is not None
+                    else 0
+                )
+                _predictions_batch_execute(_compact_prediction_statements(statements, run_date))
+                learning_observation = None
+                if nav_execution is not None:
+                    learning_observation = read_execution(query=_predictions_query, receipt=nav_execution)
+                    if execution_sink is not None and not paper_authority_written:
+                        execution_sink(learning_observation)
             if write_status_sink is not None:
                 write_status_sink({
                     "status": "written",
@@ -5336,11 +5355,15 @@ def write_predictions_to_d1(
             )
             return inserted_rows
 
-    _predictions_batch_execute(_compact_prediction_statements(statements, run_date))
-    if nav_execution is not None:
-        observation = read_execution(query=_predictions_query, receipt=nav_execution)
-        if execution_sink is not None:
-            execution_sink(observation)
+    with with_domain_transaction(
+        "learning",
+        [advisory_lock("learning", "retention_exact_delete:learning:predictions")],
+    ):
+        _predictions_batch_execute(_compact_prediction_statements(statements, run_date))
+        if nav_execution is not None:
+            observation = read_execution(query=_predictions_query, receipt=nav_execution)
+            if execution_sink is not None:
+                execution_sink(observation)
     # Count inserted rows explicitly because cleanup adds delete-only statements.
     logger.info(f"[recommendation_service] Wrote {inserted_rows} prediction rows to D1 (incl. per-model)")
     return inserted_rows
@@ -5409,7 +5432,13 @@ def write_layer2_timesfm_enrichment_audit(
             ],
         ))
 
-    OPS_D1_CLIENT.batch_execute(statements)
+    from services.pg_d1_adapter import advisory_lock, with_domain_transaction
+
+    with with_domain_transaction(
+        "ops",
+        [advisory_lock("ops", f"ops:screener_funnel_items:{screener_run_id}:layer2_timesfm_enrichment")],
+    ):
+        OPS_D1_CLIENT.batch_execute(statements)
     inserted = len(statements) - 1
     logger.info(
         "[recommendation_service] Wrote %s L2 TimesFM enrichment audit rows run_id=%s date=%s",
@@ -5559,7 +5588,13 @@ def write_layer3_formal_gate_audit(
             ],
         ))
 
-    OPS_D1_CLIENT.batch_execute(statements)
+    from services.pg_d1_adapter import advisory_lock, with_domain_transaction
+
+    with with_domain_transaction(
+        "ops",
+        [advisory_lock("ops", f"ops:screener_funnel_items:{run_id}:layer3_formal_ml_gate")],
+    ):
+        OPS_D1_CLIENT.batch_execute(statements)
     inserted = len(statements) - 1
     logger.info(
         "[recommendation_service] Wrote %s L3 formal gate audit rows run_id=%s date=%s",
@@ -5925,32 +5960,38 @@ def _delete_stale_recommendation_rows(recommendations: list[dict], run_date: str
             run_date,
         )
         return 0
-    rows = CORE_D1_CLIENT.query(
-        """
+    from services.pg_d1_adapter import advisory_lock, with_domain_transaction
+
+    with with_domain_transaction(
+        "core",
+        [advisory_lock("core", f"core:daily_recommendations:date:{run_date}")],
+    ):
+        rows = CORE_D1_CLIENT.query(
+            """
         SELECT stock_id, symbol
           FROM daily_recommendations
          WHERE date = ?
            AND COALESCE(recommendation_lane, 'tradable') = 'tradable'
            AND COALESCE(eligible_for_ml, 1) = 1
         """,
-        [run_date],
-        timeout=60,
-    )
-    stale_ids = sorted({
-        int(row["stock_id"])
-        for row in rows or []
-        if row.get("stock_id") is not None
-        and str(row.get("symbol") or "").strip() not in seed_symbols
-    })
-    changes = 0
-    for chunk in _chunked(stale_ids):
-        placeholders = ",".join("?" for _ in chunk)
-        result = CORE_D1_CLIENT.execute(
-            f"DELETE FROM daily_recommendations WHERE date = ? AND stock_id IN ({placeholders})",
-            [run_date, *chunk],
+            [run_date],
             timeout=60,
         )
-        changes += int(((result or {}).get("meta") or {}).get("changes") or 0)
+        stale_ids = sorted({
+            int(row["stock_id"])
+            for row in rows or []
+            if row.get("stock_id") is not None
+            and str(row.get("symbol") or "").strip() not in seed_symbols
+        })
+        changes = 0
+        for chunk in _chunked(stale_ids):
+            placeholders = ",".join("?" for _ in chunk)
+            result = CORE_D1_CLIENT.execute(
+                f"DELETE FROM daily_recommendations WHERE date = ? AND stock_id IN ({placeholders})",
+                [run_date, *chunk],
+                timeout=60,
+            )
+            changes += int(((result or {}).get("meta") or {}).get("changes") or 0)
     if changes:
         logger.warning(
             "[recommendation_service] Deleted %s daily_recommendations rows outside latest screener candidate seed for run_date=%s",
@@ -6112,13 +6153,19 @@ def update_recommendations_in_d1(recommendations: list[dict], run_date: str) -> 
     statements = build_recommendation_update_statements(recommendations, run_date)
     if not statements:
         return 0
-    result = CORE_D1_CLIENT.batch_execute(statements)
-    changes = int(result if isinstance(result, int) else (result or {}).get("changes_total") or 0)
-    if changes < len(statements):
-        raise RuntimeError(
-            f"Recommendation update touched {changes}/{len(statements)} rows; "
-            "screener seed ownership may be broken"
-        )
+    from services.pg_d1_adapter import advisory_lock, with_domain_transaction
+
+    with with_domain_transaction(
+        "core",
+        [advisory_lock("core", f"core:daily_recommendations:date:{run_date}")],
+    ):
+        result = CORE_D1_CLIENT.batch_execute(statements)
+        changes = int(result if isinstance(result, int) else (result or {}).get("changes_total") or 0)
+        if changes < len(statements):
+            raise RuntimeError(
+                f"Recommendation update touched {changes}/{len(statements)} rows; "
+                "screener seed ownership may be broken"
+            )
     logger.info(f"[recommendation_service] Updated {len(statements)} daily_recommendations rows")
     return len(statements)
 
@@ -6148,7 +6195,13 @@ def delete_filtered_recommendations(
     statements = build_filtered_recommendation_update_statements(
         filtered_symbols, run_date, filtered_diagnostics=filtered_diagnostics,
         rfs_shadow_packet=rfs_shadow_packet)
-    CORE_D1_CLIENT.batch_execute(statements)
+    from services.pg_d1_adapter import advisory_lock, with_domain_transaction
+
+    with with_domain_transaction(
+        "core",
+        [advisory_lock("core", f"core:daily_recommendations:date:{run_date}")],
+    ):
+        CORE_D1_CLIENT.batch_execute(statements)
     logger.info(f"[recommendation_service] Preserved {len(filtered_symbols)} ML-filtered screener seed rows")
     return len(statements)
 
@@ -6269,20 +6322,26 @@ def re_rank_recommendations(run_date: str) -> None:
     The pipeline writes rows in allocation order. Keep that rank as the primary
     ordering so slate diversification does not need to inflate predictive score.
     """
-    rows = CORE_D1_CLIENT.query(
-        "SELECT symbol FROM daily_recommendations WHERE date = ? "
-        "ORDER BY rank ASC, CASE WHEN json_valid(score_components) THEN "
-        "COALESCE(CAST(json_extract(score_components, '$.finalScore') AS REAL), "
-        "CAST(json_extract(score_components, '$.total') AS REAL), 0) ELSE 0 END DESC",
-        [run_date],
-    )
-    statements = [
-        ("UPDATE daily_recommendations SET rank = ? WHERE date = ? AND symbol = ?",
-         [i + 1, run_date, r["symbol"]])
-        for i, r in enumerate(rows)
-    ]
-    if statements:
-        CORE_D1_CLIENT.batch_execute(statements)
+    from services.pg_d1_adapter import advisory_lock, with_domain_transaction
+
+    with with_domain_transaction(
+        "core",
+        [advisory_lock("core", f"core:daily_recommendations:date:{run_date}")],
+    ):
+        rows = CORE_D1_CLIENT.query(
+            "SELECT symbol FROM daily_recommendations WHERE date = ? "
+            "ORDER BY rank ASC, CASE WHEN json_valid(score_components) THEN "
+            "COALESCE(CAST(json_extract(score_components, '$.finalScore') AS REAL), "
+            "CAST(json_extract(score_components, '$.total') AS REAL), 0) ELSE 0 END DESC",
+            [run_date],
+        )
+        statements = [
+            ("UPDATE daily_recommendations SET rank = ? WHERE date = ? AND symbol = ?",
+             [i + 1, run_date, r["symbol"]])
+            for i, r in enumerate(rows)
+        ]
+        if statements:
+            CORE_D1_CLIENT.batch_execute(statements)
     logger.info(f"[recommendation_service] Re-ranked {len(statements)} rows")
 
 

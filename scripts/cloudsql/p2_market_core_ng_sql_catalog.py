@@ -961,7 +961,7 @@ def load_all_batch_ng_sql_pairs(repo_root: Path = REPO_ROOT) -> dict[str, BatchN
     d1, _ = add_static_ts(rel, [
         ("core.paper_market_data.prev_trading_day", "core:read:31691c07e3ce3d42", "core", ("core",), "GET_PREV_TRADING_DAY_PG_SQL", "read"),
         ("paper.paper_market_data.log_regime_event", "paper:write:aec20c73506bd5ce", "paper", ("paper",), "LOG_REGIME_SHADOW_INSERT_PG_SQL", "write"),
-        ("paper.paper_market_data.last_sell_order", "paper:read:a41d29c01d13cf62", "paper", ("paper",), "RECORD_SELL_SETTLEMENT_LAST_ORDER_FOR_SHARE_PG_SQL", "read"),
+        ("paper.paper_market_data.last_sell_order", "paper:read:a41d29c01d13cf62", "paper", ("paper",), "RECORD_SELL_SETTLEMENT_LAST_ORDER_PG_SQL", "read"),
         ("paper.paper_market_data.insert_sell_settlement", "paper:write:4fbcb3c61bc51463", "paper", ("paper",), "RECORD_SELL_SETTLEMENT_INSERT_PG_SQL", "write"),
         ("multi_domain.paper_market_data.latest_price", "multi_domain:read:3dc055993116a71e", "multi_domain", ("core", "market"), "GET_LATEST_PRICE_PG_SQL", "read"),
         ("core.paper_market_data.stock_name", "core:read:0a9c189978687e12", "core", ("core",), "GET_STOCK_NAME_PG_SQL", "read"),
@@ -1320,62 +1320,108 @@ _run_ts_builder(rel, "buildConsecutiveAttentionBySymbolsSql", {"symbolCount": 2,
     ])
 
     # 27. ml-controller/services/native_paper_bootstrap.py (5 D1/PG reads; 1 local write exempt)
+    # Card #1008: register 0-param/1-param per-domain PG catalog queries matching caller arity
+    # AND every paper/core table read by `capture_native_bootstrap` (36 paper + 2 core = 38 tables).
     rel = "ml-controller/services/native_paper_bootstrap.py"
     d1, pgc, fns = add_static_py(rel, [
         ("system_meta.native_bootstrap.list_tables", "system_meta:read:52bd2fc728745994", "system_meta", ("paper",), "NATIVE_BOOTSTRAP_LIST_TABLES_PG_SQL", "read"),
         ("system_meta.native_bootstrap.list_auxiliary", "system_meta:read:79ae1a5e32e7e088", "system_meta", ("paper",), "NATIVE_BOOTSTRAP_LIST_AUXILIARY_PG_SQL", "read"),
-        ("system_meta.native_bootstrap.table_info", "system_meta:read:942c79810464bfc9", "system_meta", ("core",), "NATIVE_BOOTSTRAP_TABLE_INFO_PG_SQL", "read"),
+        ("system_meta.native_bootstrap.table_info", "system_meta:read:aaafc434cbc98ce6", "system_meta", ("core",), "NATIVE_BOOTSTRAP_TABLE_INFO_PG_SQL", "read"),
     ])
+    for sys_dom in ("core", "execution", "learning", "market", "ops", "research"):
+        add(
+            f"system_meta.native_bootstrap.list_tables.{sys_dom}",
+            "system_meta:read:52bd2fc728745994",
+            "system_meta",
+            (sys_dom,),
+            rel,
+            f"build_native_bootstrap_list_tables_pg_sql('{sys_dom}')",
+            "read",
+            d1["system_meta:read:52bd2fc728745994"],
+            fns["build_native_bootstrap_list_tables_pg_sql"](sys_dom),
+        )
+        add(
+            f"system_meta.native_bootstrap.list_auxiliary.{sys_dom}",
+            "system_meta:read:79ae1a5e32e7e088",
+            "system_meta",
+            (sys_dom,),
+            rel,
+            f"build_native_bootstrap_list_auxiliary_pg_sql('{sys_dom}')",
+            "read",
+            d1["system_meta:read:79ae1a5e32e7e088"],
+            fns["build_native_bootstrap_list_auxiliary_pg_sql"](sys_dom),
+        )
     add(
-        "paper.native_bootstrap.integer_page_initial",
-        "multi_domain:read:c8a8d3a603f9827d",
-        "paper",
+        "system_meta.native_bootstrap.table_info.paper",
+        "system_meta:read:aaafc434cbc98ce6",
+        "system_meta",
         ("paper",),
         rel,
-        "build_native_bootstrap_integer_page_pg_sql('paper', 'paper_orders', 'id', where_column='account_id', has_cursor=False)",
+        "build_native_bootstrap_table_info_pg_sql('paper')",
         "read",
-        "SELECT * FROM paper_orders NOT INDEXED WHERE account_id=? ORDER BY id LIMIT ?",
-        fns["build_native_bootstrap_integer_page_pg_sql"]("paper", "paper_orders", "id", where_column="account_id", has_cursor=False),
+        d1["system_meta:read:aaafc434cbc98ce6"],
+        fns["build_native_bootstrap_table_info_pg_sql"]("paper"),
     )
-    add(
-        "paper.native_bootstrap.integer_page_cursor",
-        "multi_domain:read:c8a8d3a603f9827d",
-        "paper",
-        ("paper",),
-        rel,
-        "build_native_bootstrap_integer_page_pg_sql('paper', 'paper_orders', 'id', where_column='account_id', has_cursor=True)",
-        "read",
-        "SELECT * FROM paper_orders NOT INDEXED WHERE account_id=? AND id>? ORDER BY id LIMIT ?",
-        fns["build_native_bootstrap_integer_page_pg_sql"]("paper", "paper_orders", "id", where_column="account_id", has_cursor=True),
-    )
-    add(
-        "paper.native_bootstrap.offset_page",
-        "multi_domain:read:f060525fadf47b8c",
-        "paper",
-        ("paper",),
-        rel,
-        "build_native_bootstrap_offset_page_pg_sql('paper', 'premarket_serving_predictions_v1', ['prediction_date', 'stock_id'], columns=[...])",
-        "read",
-        "SELECT * FROM premarket_serving_predictions_v1 ORDER BY prediction_date,stock_id LIMIT ? OFFSET ?",
-        fns["build_native_bootstrap_offset_page_pg_sql"](
-            "paper",
-            "premarket_serving_predictions_v1",
-            ["prediction_date", "stock_id"],
-            columns=[
-                "prediction_date",
-                "stock_id",
-                "producer_run_id",
-                "model_name",
-                "entry_price",
-                "stop_loss",
-                "target1",
-                "target2",
-                "forecast_data",
-                "execution_checksum",
-                "generated_at",
-            ],
-        ),
-    )
+    for dom, tbl, where_col, pk_cols, is_int_key, explicit_cols in fns["build_native_bootstrap_table_specs_pg_sql"]():
+        where_sql = f" WHERE {where_col}=?" if where_col else ""
+        if is_int_key:
+            key = pk_cols[0]
+            after_sql = f"{' AND ' if where_sql else ' WHERE '}{key}>?"
+            init_sid = (
+                "paper.native_bootstrap.integer_page_initial"
+                if (dom, tbl) == ("paper", "paper_orders")
+                else f"{dom}.native_bootstrap.integer_page_initial.{tbl}"
+            )
+            cur_sid = (
+                "paper.native_bootstrap.integer_page_cursor"
+                if (dom, tbl) == ("paper", "paper_orders")
+                else f"{dom}.native_bootstrap.integer_page_cursor.{tbl}"
+            )
+            add(
+                init_sid,
+                "multi_domain:read:c8a8d3a603f9827d",
+                dom,
+                (dom,),
+                rel,
+                f"build_native_bootstrap_integer_page_pg_sql('{dom}', '{tbl}', '{key}', where_column={where_col!r}, has_cursor=False)",
+                "read",
+                f"SELECT * FROM {tbl} NOT INDEXED{where_sql} ORDER BY {key} LIMIT ?",
+                fns["build_native_bootstrap_integer_page_pg_sql"](
+                    dom, tbl, key, where_column=where_col, has_cursor=False, columns=explicit_cols
+                ),
+            )
+            add(
+                cur_sid,
+                "multi_domain:read:c8a8d3a603f9827d",
+                dom,
+                (dom,),
+                rel,
+                f"build_native_bootstrap_integer_page_pg_sql('{dom}', '{tbl}', '{key}', where_column={where_col!r}, has_cursor=True)",
+                "read",
+                f"SELECT * FROM {tbl} NOT INDEXED{where_sql}{after_sql} ORDER BY {key} LIMIT ?",
+                fns["build_native_bootstrap_integer_page_pg_sql"](
+                    dom, tbl, key, where_column=where_col, has_cursor=True, columns=explicit_cols
+                ),
+            )
+        else:
+            off_sid = (
+                "paper.native_bootstrap.offset_page"
+                if (dom, tbl) == ("paper", "premarket_serving_predictions_v1")
+                else f"{dom}.native_bootstrap.offset_page.{tbl}"
+            )
+            add(
+                off_sid,
+                "multi_domain:read:f060525fadf47b8c",
+                dom,
+                (dom,),
+                rel,
+                f"build_native_bootstrap_offset_page_pg_sql('{dom}', '{tbl}', {list(pk_cols)!r}, where_column={where_col!r}, columns=[...])",
+                "read",
+                f"SELECT * FROM {tbl}{where_sql} ORDER BY {','.join(pk_cols)} LIMIT ? OFFSET ?",
+                fns["build_native_bootstrap_offset_page_pg_sql"](
+                    dom, tbl, list(pk_cols), where_column=where_col, columns=explicit_cols
+                ),
+            )
 
     # 28. ml-controller/services/recommendation_service.py (29 inventory keys -> 31 pairs across run_date/today_tw)
     rel = "ml-controller/services/recommendation_service.py"

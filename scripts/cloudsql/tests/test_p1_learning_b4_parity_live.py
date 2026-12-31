@@ -129,9 +129,14 @@ def _apply_sv_compat_migrations(pg_conn: Any) -> None:
     for mig in migs:
         sql = mig.read_text(encoding="utf-8")
         if sql.strip():
+            pg_conn.commit()
+            pg_conn.autocommit = "pg-migrate: tx=off" in sql  # CREATE INDEX CONCURRENTLY refuses a transaction block
             with pg_conn.cursor() as cur:
                 cur.execute(sql)
-            pg_conn.commit()
+            if pg_conn.autocommit:
+                pg_conn.autocommit = False
+            else:
+                pg_conn.commit()
 
 
 def _bootstrap_all_five_domains(pg_conn: Any) -> sqlite3.Connection:

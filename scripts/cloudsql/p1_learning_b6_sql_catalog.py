@@ -117,6 +117,7 @@ class B6DualSql:
     pg_symbol: str
     variant: str = "primary"
     system_meta: bool = False
+    domains: tuple[str, ...] = ()
 
 
 _FILE_INVENTORY_CACHE: dict[
@@ -576,7 +577,7 @@ def _substitute_d1_template(raw_sql: str, replacements: dict[str, str]) -> str:
 
 def _oof_d1_cost_expr(cols: tuple[str, ...]) -> str:
     return "+".join(
-        f'(length(CAST(json_quote("{c}") AS BLOB))+{len(c.encode())+4})' for c in cols
+        f'(length(CAST(json_quote("{c}") AS BLOB))+{len(c.encode())+6})' for c in cols
     )
 
 
@@ -587,8 +588,9 @@ def _oof_d1_cost_expr(cols: tuple[str, ...]) -> str:
 B6_D1_RUNTIME_SOURCES: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("ml-controller/routers/optuna.py", "\\bwhere(?:\\.append\\(| = )(.*)", (
         "[\"sample_eligible = 1\", \"trade_pnl_r IS NOT NULL\"]",
-        "f\"trade_date >= '{start_date}'\" if start_date else \"trade_date >= date('now', '-180 days')\")",
-        "f\"trade_date <= '{end_date}'\")",
+        "\"trade_date >= ?\")",
+        "\"trade_date >= date('now', '-180 days')\")",
+        "\"trade_date <= ?\")",
     )),
     ("ml-controller/routers/optuna.py", "\\blimit_clause = (.*)", (
         "\"\"",
@@ -698,6 +700,7 @@ def load_all_b6_dual_sql(repo_root: Path = REPO_ROOT) -> list[B6DualSql]:
         d1_replacements: dict[str, str] | None = None,
         d1_override: str | None = None,
         system_meta: bool = False,
+        domains: tuple[str, ...] = (),
     ) -> None:
         meta = inv_by_file[rel].get(key)
         if meta is None:
@@ -723,6 +726,7 @@ def load_all_b6_dual_sql(repo_root: Path = REPO_ROOT) -> list[B6DualSql]:
                 pg_symbol=pg_symbol,
                 variant="primary",
                 system_meta=system_meta,
+                domains=domains,
             )
         )
 
@@ -770,8 +774,8 @@ def load_all_b6_dual_sql(repo_root: Path = REPO_ROOT) -> list[B6DualSql]:
     f = "ml-controller/services/oof_storage_archive.py"
     p = py_exports[f]
     oof_cols = p["_OOF_STORAGE_PG_TABLE_COLUMNS"]["l4_oof_predictions"]
-    add(f, "system_meta:read:ffee0b49ca0f091f", p["OOF_STORAGE_TABLE_DDL_PG_SQL"], "OOF_STORAGE_TABLE_DDL_PG_SQL", system_meta=True)
-    add(f, "system_meta:read:466d837c6b5f352e", p["OOF_STORAGE_TABLE_COLUMNS_PG_SQL"], "OOF_STORAGE_TABLE_COLUMNS_PG_SQL", system_meta=True)
+    add(f, "system_meta:read:ffee0b49ca0f091f", p["OOF_STORAGE_TABLE_DDL_PG_SQL"], "OOF_STORAGE_TABLE_DDL_PG_SQL", system_meta=True, domains=("learning",))
+    add(f, "system_meta:read:466d837c6b5f352e", p["OOF_STORAGE_TABLE_COLUMNS_PG_SQL"], "OOF_STORAGE_TABLE_COLUMNS_PG_SQL", system_meta=True, domains=("learning",))
     add(f, "learning:read:91a2e003fdfaf758", p["build_oof_storage_chunk_select_pg_sql"]("l4_oof_predictions"), "build_oof_storage_chunk_select_pg_sql",
         d1_replacements={"{table}": "l4_oof_predictions", "{day}": "prediction_date", "{cost}": _oof_d1_cost_expr(oof_cols)})
     add(f, "learning:read:5ecf216e445c217d", p["build_oof_storage_pending_check_pg_sql"]("l4_oof_predictions"), "build_oof_storage_pending_check_pg_sql",
@@ -1088,15 +1092,23 @@ def load_b6_secondary_variants(repo_root: Path = REPO_ROOT) -> list[B6DualSql]:
             )
         )
 
-    # optuna.py: no limit_per_stock + explicit start/end date
+    # optuna.py: no limit_per_stock + all parameterized start/end date combinations
     f = "ml-controller/routers/optuna.py"
     p = py_exports[f]
     add_v(f, "market:read:fd15b247cc8722bf", "nolimit", p["build_optuna_price_rows_pg_sql"](2, limit_per_stock=False),
           "build_optuna_price_rows_pg_sql", d1_replacements={"{placeholders}": "?,?", "{limit_clause}": ""})
     add_v(f, "learning:read:a717de750dfb1630", "explicit_dates",
-          p["build_optuna_s12_smcvwap_tw_pg_sql"](start_date="2026-10-01", end_date="2026-12-31"),
+          p["build_optuna_s12_smcvwap_tw_pg_sql"](has_start_date=True, has_end_date=True),
           "build_optuna_s12_smcvwap_tw_pg_sql",
-          d1_replacements={"{EXPR}": "sample_eligible = 1 AND trade_pnl_r IS NOT NULL AND trade_date >= '2026-10-01' AND trade_date <= '2026-12-31'"})
+          d1_replacements={"{EXPR}": "sample_eligible = 1 AND trade_pnl_r IS NOT NULL AND trade_date >= ? AND trade_date <= ?"})
+    add_v(f, "learning:read:a717de750dfb1630", "start_date_only",
+          p["build_optuna_s12_smcvwap_tw_pg_sql"](has_start_date=True, has_end_date=False),
+          "build_optuna_s12_smcvwap_tw_pg_sql",
+          d1_replacements={"{EXPR}": "sample_eligible = 1 AND trade_pnl_r IS NOT NULL AND trade_date >= ?"})
+    add_v(f, "learning:read:a717de750dfb1630", "end_date_only",
+          p["build_optuna_s12_smcvwap_tw_pg_sql"](has_start_date=False, has_end_date=True),
+          "build_optuna_s12_smcvwap_tw_pg_sql",
+          d1_replacements={"{EXPR}": "sample_eligible = 1 AND trade_pnl_r IS NOT NULL AND trade_date >= date('now', '-180 days') AND trade_date <= ?"})
 
     # dataset_snapshots.py: business_date exact filter
     f = "ml-controller/services/dataset_snapshots.py"
@@ -1106,7 +1118,7 @@ def load_b6_secondary_variants(repo_root: Path = REPO_ROOT) -> list[B6DualSql]:
           "build_latest_dataset_snapshot_pg_sql",
           d1_replacements={"{EXPR}": "kind = ? AND access_tier = ? AND status = 'ready' AND business_date = ?"})
 
-    # oof_storage_archive.py: active8_oof_predictions & allocator_ev_oof_snapshots
+    # oof_storage_archive.py: active8_oof_predictions & allocator_ev_oof_snapshots (ALL 4 table-templated queries)
     f = "ml-controller/services/oof_storage_archive.py"
     p = py_exports[f]
     for tbl, day in (("active8_oof_predictions", "prediction_date"), ("allocator_ev_oof_snapshots", "snapshot_date")):
@@ -1114,8 +1126,14 @@ def load_b6_secondary_variants(repo_root: Path = REPO_ROOT) -> list[B6DualSql]:
         add_v(f, "learning:read:91a2e003fdfaf758", tbl, p["build_oof_storage_chunk_select_pg_sql"](tbl),
               "build_oof_storage_chunk_select_pg_sql",
               d1_replacements={"{table}": tbl, "{day}": day, "{cost}": _oof_d1_cost_expr(cols)})
+        add_v(f, "learning:read:5ecf216e445c217d", tbl, p["build_oof_storage_pending_check_pg_sql"](tbl),
+              "build_oof_storage_pending_check_pg_sql",
+              d1_replacements={"{table}": tbl, "{day}": day})
         add_v(f, "learning:read:5bb1d260e397a5b3", tbl, p["build_oof_storage_fresh_readback_pg_sql"](tbl),
               "build_oof_storage_fresh_readback_pg_sql", d1_replacements={"{table}": tbl})
+        add_v(f, "learning:read:1860cf2f13550348", tbl, p["build_oof_storage_pending_check_pg_sql"](tbl),
+              "build_oof_storage_pending_check_pg_sql",
+              d1_replacements={"{table}": tbl, "{day}": day})
 
     # verify_service.py: cursor pagination + since variants
     f = "ml-controller/services/verify_service.py"

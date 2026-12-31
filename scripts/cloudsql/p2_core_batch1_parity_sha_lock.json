@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "statements": {
-    "core.adj_repair.load_stocks": "44c1a2c68649e68f5cd76ddceaea23caad212afbebc226e592164d228a177c38",
+    "core.adj_repair.load_stocks": "326e9ec2f97872e6430a177c48f6920a622e4e72555befdee891e6361cadb3ea",
     "core.ext_evidence.main_recommendations": "c1135eac6bd467c13d8cb4bd3423eb52747b7760c651074bf6a6d208bed98f2b",
     "core.ext_evidence.resolve_run_dates": "5eb6dda8002c0512e86e3afa086e2852fe6f5b572f2b7f412456621da85ea240",
     "core.finlab_canonical_apply.current_listing": "e4d1839b5ac86e5b72a8937a1d8046fa4a2fa111370bb4819b1316dda24d2271",

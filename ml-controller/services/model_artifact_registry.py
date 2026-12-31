@@ -3015,9 +3015,16 @@ def run_promotion_controller(
 
     now = _now_iso()
     errors: list[str] = []
-    try:
-        d1_client.execute(
-            """
+    from services.pg_d1_adapter import advisory_lock, with_domain_transaction
+
+    promotion_locks = [
+        advisory_lock("learning", "learning:active8_bundle_promotion"),
+        advisory_lock("learning", f"learning:model_champion_pointer:{model_name}"),
+    ]
+    with with_domain_transaction("learning", promotion_locks):
+        try:
+            d1_client.execute(
+                """
             UPDATE model_artifact_registry
             SET state = ?,
                 final_compared_to = ?,
@@ -3027,23 +3034,23 @@ def run_promotion_controller(
                 updated_at = CURRENT_TIMESTAMP
             WHERE artifact_id = ?
             """,
-            [
-                decision["target_state"],
-                decision["final_compared_to"],
-                decision["decision"],
-                decision["approval_state"],
-                _json_dumps({**_json_loads(artifact.get("live_evidence_json")), "promotion_controller": evidence}),
-                artifact_id,
-            ],
-        )
-    except Exception as exc:  # noqa: BLE001
-        errors.append(f"artifact_update:{exc}")
+                [
+                    decision["target_state"],
+                    decision["final_compared_to"],
+                    decision["decision"],
+                    decision["approval_state"],
+                    _json_dumps({**_json_loads(artifact.get("live_evidence_json")), "promotion_controller": evidence}),
+                    artifact_id,
+                ],
+            )
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"artifact_update:{exc}")
 
-    if decision["can_promote"]:
-        old_artifact_id = pointer.get("champion_artifact_id") if pointer else None
-        try:
-            d1_client.execute(
-                """
+        if decision["can_promote"]:
+            old_artifact_id = pointer.get("champion_artifact_id") if pointer else None
+            try:
+                d1_client.execute(
+                    """
                 UPDATE model_artifact_registry
                 SET state = 'archived',
                     promotion_decision = 'replaced_by_new_champion',
@@ -3052,13 +3059,13 @@ def run_promotion_controller(
                   AND state = 'production'
                   AND artifact_id != ?
                 """,
-                [model_name, artifact_id],
-            )
-        except Exception as exc:  # noqa: BLE001
-            errors.append(f"archive_old_production:{exc}")
-        try:
-            d1_client.execute(
-                """
+                    [model_name, artifact_id],
+                )
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"archive_old_production:{exc}")
+            try:
+                d1_client.execute(
+                    """
                 INSERT INTO model_champion_pointers (
                   model_name, champion_version, champion_artifact_id,
                   rollback_version, rollback_artifact_id, promoted_at,
@@ -3074,47 +3081,47 @@ def run_promotion_controller(
                   promotion_evidence_json = excluded.promotion_evidence_json,
                   updated_at = CURRENT_TIMESTAMP
                 """,
-                [
-                    model_name,
-                    artifact.get("version"),
-                    artifact_id,
-                    champion_version,
-                    old_artifact_id,
-                    reason,
-                    _json_dumps(evidence),
-                ],
-            )
-        except Exception as exc:  # noqa: BLE001
-            errors.append(f"champion_pointer_update:{exc}")
-        if not any(error.startswith("champion_pointer_update:") for error in errors):
-            try:
-                d1_client.execute(
-                    """
+                    [
+                        model_name,
+                        artifact.get("version"),
+                        artifact_id,
+                        champion_version,
+                        old_artifact_id,
+                        reason,
+                        _json_dumps(evidence),
+                    ],
+                )
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"champion_pointer_update:{exc}")
+            if not any(error.startswith("champion_pointer_update:") for error in errors):
+                try:
+                    d1_client.execute(
+                        """
                     UPDATE model_champion_history
                     SET retired_at = ?
                     WHERE model_name = ? AND retired_at IS NULL
                     """,
-                    [now, model_name],
-                )
-                d1_client.execute(
-                    """
+                        [now, model_name],
+                    )
+                    d1_client.execute(
+                        """
                     INSERT INTO model_champion_history (
                       event_id, model_name, version, artifact_id, effective_at,
                       retired_at, source, evidence_grade, evidence_json
                     ) VALUES (?, ?, ?, ?, ?, NULL, 'model_champion_history', 'exact', ?)
                     ON CONFLICT(model_name, version, effective_at) DO NOTHING
                     """,
-                    [
-                        f"champion:{model_name}:{artifact.get('version')}:{now}",
-                        model_name,
-                        artifact.get("version"),
-                        artifact_id,
-                        now,
-                        _json_dumps(evidence),
-                    ],
-                )
-            except Exception as exc:  # noqa: BLE001 - lineage history is part of promotion closure.
-                errors.append(f"champion_history_update:{exc}")
+                        [
+                            f"champion:{model_name}:{artifact.get('version')}:{now}",
+                            model_name,
+                            artifact.get("version"),
+                            artifact_id,
+                            now,
+                            _json_dumps(evidence),
+                        ],
+                    )
+                except Exception as exc:  # noqa: BLE001 - lineage history is part of promotion closure.
+                    errors.append(f"champion_history_update:{exc}")
 
     return {
         "status": "blocked" if not decision["can_promote"] else "ok" if not errors else "partial_error",
@@ -3821,10 +3828,17 @@ def run_active8_ensemble_bundle_promotion_controller(
         from services.active8_paper_admission import verify_active_approval
         verify_active_approval(paper_adoption['admission'])
         verify_current_configuration(paper_adoption['configuration'])
-    batch_result = d1_client.atomic_batch_execute([*transaction['guards'], *statements], timeout=60.0)
-    placeholders = ",".join("?" for _ in release_models)
-    base_readback = d1_client.query(
-        f"""
+    from services.pg_d1_adapter import advisory_lock, with_domain_transaction
+
+    bundle_locks = [
+        advisory_lock("learning", "learning:active8_bundle_promotion"),
+        *(advisory_lock("learning", f"learning:model_champion_pointer:{m}") for m in sorted(set(release_models))),
+    ]
+    with with_domain_transaction("learning", bundle_locks):
+        batch_result = d1_client.atomic_batch_execute([*transaction['guards'], *statements], timeout=60.0)
+        placeholders = ",".join("?" for _ in release_models)
+        base_readback = d1_client.query(
+            f"""
         SELECT p.model_name, p.champion_artifact_id, p.champion_version,
                p.promotion_evidence_json, r.training_run_id, r.state, r.version, r.checksum,
                (SELECT COUNT(*) FROM model_champion_history AS h
@@ -3838,8 +3852,8 @@ def run_active8_ensemble_bundle_promotion_controller(
           JOIN model_artifact_registry AS r ON r.artifact_id = p.champion_artifact_id
          WHERE p.model_name IN ({placeholders})
         """,
-        [promoted_at, *release_models],
-    )
+            [promoted_at, *release_models],
+        )
     readback_by_model = {str(row.get("model_name") or ""): row for row in base_readback}
     base_mismatches = [
         model_name for model_name in release_models
@@ -4092,9 +4106,7 @@ MODEL_CHAMPION_POINTER_UPSERT_PG_SQL = f"""
     INSERT INTO learning.model_champion_pointers (
       model_name, champion_version, champion_artifact_id, rollback_version,
       rollback_artifact_id, promoted_at, promotion_reason, promotion_evidence_json, updated_at
-    ) VALUES (
-      $1, $2, $3, $4, $5, {_PG_NOW_UTC_EXPR}, $6, $7, {_PG_NOW_UTC_EXPR}
-    )
+    ) VALUES ($1, $2, $3, $4, $5, {_PG_NOW_UTC_EXPR}, $6, $7, {_PG_NOW_UTC_EXPR})
     ON CONFLICT (model_name) DO UPDATE SET
       champion_version = EXCLUDED.champion_version,
       champion_artifact_id = EXCLUDED.champion_artifact_id,

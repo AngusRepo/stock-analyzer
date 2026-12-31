@@ -995,6 +995,11 @@ INSERT INTO learning.parameter_candidate_evidence (
 ) VALUES ($1, $2, $3, $4, $5)
 """.strip()
 
+CONFIG_POOL_CANDIDATE_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+CONFIG_POOL_CANDIDATE_ADVISORY_LOCK_PG_SQL = (
+    "SELECT pg_advisory_xact_lock(hashtextextended('learning:parameter_candidate:' || $1::text, 0))"
+)
+
 UPDATE_PARAMETER_CANDIDATE_REGISTRY_PG_SQL = """
 UPDATE learning.parameter_candidate_registry
    SET status = $1,
@@ -1004,10 +1009,9 @@ UPDATE learning.parameter_candidate_registry
  WHERE candidate_id = $4
 """.strip()
 
-INSERT_PARAMETER_CANDIDATE_EVENT_PG_SQL = """
-INSERT INTO learning.parameter_candidate_events (
-  candidate_id, event_type, detail_json
-) VALUES ($1, $2, $3)
-""".strip()
+INSERT_PARAMETER_CANDIDATE_EVENT_PG_SQL = (
+    "INSERT INTO learning.parameter_candidate_events (candidate_id, event_type, detail_json) "
+    "VALUES ($1, $2, $3)"
+)
 
 RECORD_PARAMETER_CANDIDATE_VALIDATION_RUNNING_PG_SQL = INSERT_PARAMETER_CANDIDATE_EVENT_PG_SQL

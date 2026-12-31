@@ -14,7 +14,7 @@
 
 import type { Bindings } from '../types'
 import d1CommitOutcomeRulesJson from '../../../scripts/cloudsql/d1_commit_outcome_rules.json'
-import { databaseForDataDomain } from './dataDomainRegistry'
+import { d1MirrorOutboxDatabase } from './dataDomainRegistry'
 import {
   NODE_ATOMIC_LEARNING_WRITE_TABLES,
   resolveLearningMirrorRouting,
@@ -1471,11 +1471,9 @@ function defaultSleep(ms: number): Promise<void> {
 }
 
 function resolveOpsDbSafe(env: LearningMirrorEnv): D1Database | null {
-  try {
-    return databaseForDataDomain(env as Pick<Bindings, 'DB'> & Partial<Bindings>, 'ops')
-  } catch {
-    return env.OPS_DB ?? null
-  }
+  // SPEC §8.1 #6 / Card #1044 SA #1: pg_mirror_outbox_v1 stays on OPS D1 permanently,
+  // even after the `ops` domain routes to PostgreSQL (`pg_only`). Never route through PgD1Adapter.
+  return d1MirrorOutboxDatabase(env as Partial<Bindings>) ?? null
 }
 
 function isRetryableHttpError(errorClass: CanonicalOutboxErrorClass): boolean {

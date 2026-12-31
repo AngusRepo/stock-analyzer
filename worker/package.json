@@ -12,10 +12,12 @@
     "db:migrations:ops:apply:remote": "wrangler d1 migrations apply stockvision-ops-db --remote"
   },
   "dependencies": {
-    "hono": "4.13.26"
+    "hono": "4.13.26",
+    "pg": "8.23.1"
   },
   "devDependencies": {
     "@types/node": "^25.9.3",
+    "@types/pg": "8.23.1",
     "esbuild": "0.27.3",
     "miniflare": "4.20260611.0",
     "tsx": "^4.21.0",

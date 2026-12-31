@@ -286,6 +286,10 @@ export const SCREENER_SEED_UPSERT_PG_SQL = `
     eligible_for_pending_buy = EXCLUDED.eligible_for_pending_buy
 `
 
+export const SCREENER_SEED_PRUNE_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+export const SCREENER_SEED_PRUNE_ADVISORY_LOCK_PG_SQL =
+  "SELECT pg_advisory_xact_lock(hashtextextended('core:daily_recommendations:date:' || $1::text, 0))"
+
 export const SCREENER_SEED_PRUNE_ALL_PG_SQL =
   'DELETE FROM core.daily_recommendations WHERE date = $1'
 

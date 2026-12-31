@@ -142,7 +142,7 @@ class TestP1LearningB6CoverageOffline(unittest.TestCase):
 
     def test_all_primary_and_secondary_sql_semantics(self) -> None:
         items = [*cat.load_all_b6_dual_sql(), *cat.load_b6_secondary_variants()]
-        self.assertEqual(len(items), 163)
+        self.assertEqual(len(items), 169)
         all_errs: list[str] = []
         for item in items:
             all_errs.extend(validate_dual_sql_semantics(item))

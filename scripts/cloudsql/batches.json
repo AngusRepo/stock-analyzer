@@ -4163,16 +4163,25 @@
         "manual": 0
       }
     ],
-    "local-sqlite-exempt": [
+    "card-1047-system-tables": [
       {
         "file": "ml-controller/services/retention_archive.py",
-        "statements": 7,
+        "statements": 8,
         "writes": 2,
         "needs_lock": 0,
-        "manual": 7,
-        "non_pg_rationale": "exempt_non_d1_local_sqlite"
+        "manual": 1,
+        "non_pg_statements": {
+          "multi_domain:read:3ee81534a3dd4066": "Local in-memory sqlite3 projection read inside insert_history_projection_row (never runs on D1 or PG).",
+          "multi_domain:write:3f2d1dc924838cef": "Local in-memory sqlite3 projection write inside insert_history_projection_row (never runs on D1 or PG).",
+          "multi_domain:read:b0e761291d66095b": "Local in-memory sqlite3 projection read inside restore_archives (never runs on D1 or PG).",
+          "multi_domain:write:01a6353097434f11": "Local in-memory sqlite3 projection write inside restore_archives (never runs on D1 or PG).",
+          "system_meta:read:ff5a58aa89514664": "Local in-memory sqlite3 PRAGMA table_info inside create_history_projection_table (never runs on D1 or PG).",
+          "system_meta:read:2e911172011d14f9": "Local in-memory sqlite3 PRAGMA table_info inside restore_archives (never runs on D1 or PG).",
+          "system_meta:read:a647a05a60cb987e": "Local in-memory sqlite3 PRAGMA table_info inside restore_archives (never runs on D1 or PG)."
+        }
       }
     ],
+    "local-sqlite-exempt": [],
     "p0-pilot": [
       {
         "file": "ml-controller/routers/backtest.py",

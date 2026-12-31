@@ -11,17 +11,17 @@
     "worker/scripts"
   ],
   "summary": {
-    "total_statements": 3374,
-    "total_reads": 2407,
+    "total_statements": 3375,
+    "total_reads": 2408,
     "total_writes": 967,
     "total_files": 559,
-    "machine_translatable_yes": 2377,
+    "machine_translatable_yes": 2378,
     "machine_translatable_no": 997,
     "pg_native_migrated_verified": 84,
     "pg_native_offline_tool_exempt": 1,
     "pg_native_local_sqlite_exempt": 17,
     "pg_native_design_change_required": 1,
-    "pg_native_pending": 3271,
+    "pg_native_pending": 3272,
     "unclassified_count": 0,
     "unclassified_examples": [],
     "allowlisted_non_domain_count": 33,
@@ -44,22 +44,22 @@
         "pg_native_design_change_required": 0,
         "pg_native_pending": 1106,
         "writes_requiring_lock": 54,
-        "writes_missing_lock": 3
+        "writes_missing_lock": 2
       },
       "market": {
-        "total": 579,
-        "reads": 473,
+        "total": 581,
+        "reads": 475,
         "writes": 106,
         "files": 151,
         "machine_translatable_yes": 391,
-        "machine_translatable_no": 188,
+        "machine_translatable_no": 190,
         "reads_translatable_yes": 309,
         "writes_translatable_yes": 82,
         "pg_native_migrated_verified": 0,
         "pg_native_offline_tool_exempt": 0,
         "pg_native_local_sqlite_exempt": 0,
         "pg_native_design_change_required": 0,
-        "pg_native_pending": 579,
+        "pg_native_pending": 581,
         "writes_requiring_lock": 14,
         "writes_missing_lock": 0
       },
@@ -98,19 +98,19 @@
         "writes_missing_lock": 1
       },
       "paper": {
-        "total": 453,
-        "reads": 320,
+        "total": 454,
+        "reads": 321,
         "writes": 133,
         "files": 115,
-        "machine_translatable_yes": 389,
+        "machine_translatable_yes": 390,
         "machine_translatable_no": 64,
-        "reads_translatable_yes": 285,
+        "reads_translatable_yes": 286,
         "writes_translatable_yes": 104,
         "pg_native_migrated_verified": 0,
         "pg_native_offline_tool_exempt": 0,
         "pg_native_local_sqlite_exempt": 9,
         "pg_native_design_change_required": 0,
-        "pg_native_pending": 444,
+        "pg_native_pending": 445,
         "writes_requiring_lock": 26,
         "writes_missing_lock": 0
       },
@@ -149,19 +149,19 @@
         "writes_missing_lock": 0
       },
       "multi_domain": {
-        "total": 90,
-        "reads": 71,
+        "total": 88,
+        "reads": 69,
         "writes": 19,
-        "files": 35,
+        "files": 34,
         "machine_translatable_yes": 0,
-        "machine_translatable_no": 90,
+        "machine_translatable_no": 88,
         "reads_translatable_yes": 0,
         "writes_translatable_yes": 0,
         "pg_native_migrated_verified": 0,
         "pg_native_offline_tool_exempt": 0,
         "pg_native_local_sqlite_exempt": 4,
         "pg_native_design_change_required": 0,
-        "pg_native_pending": 86,
+        "pg_native_pending": 84,
         "writes_requiring_lock": 4,
         "writes_missing_lock": 1
       },
@@ -201,8 +201,8 @@
       }
     },
     "top_untranslatable_reasons": {
-      "dynamic_sql_template": 739,
-      "sqlite_system_meta": 65,
+      "dynamic_sql_template": 738,
+      "sqlite_system_meta": 66,
       "table_valued_function_manual_rewrite:json_each": 31,
       "function_not_whitelisted": 23,
       "multi_domain_shared_sql": 17,
@@ -3780,8 +3780,8 @@
       "untranslatable_reason": "dynamic_sql_template",
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('core:daily_recommendations:date:' || $1::text, 0))",
+      "lock_rationale": "Card #1044 (C21): aligned with marketScreener.ts advisory lock on core:daily_recommendations:date:<date>."
     },
     {
       "statement_key": "core:write:930b9046e7a07090",
@@ -3802,8 +3802,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('core:daily_recommendations:date:' || $1::text, 0))",
+      "lock_rationale": "Card #1044 (C21): aligned with marketScreener.ts advisory lock on core:daily_recommendations:date:<date>."
     },
     {
       "statement_key": "core:write:f74019810f8fd4f7",
@@ -6477,8 +6477,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:parameter_candidate:' || $1::text, 0))",
+      "lock_rationale": "Card #1044 (C06): aligned with parameterCandidateRegistry.ts advisory lock on learning:parameter_candidate:<candidate_id>."
     },
     {
       "statement_key": "learning:write:cfde748c8a5141ac",
@@ -12902,8 +12902,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:paired_nav_frozen_parts:' || $1::text, 0))",
+      "lock_rationale": "Card #1044 (C17): aligned with learning_write_outbox.py advisory lock on learning:paired_nav_frozen_parts:<snapshot_id>."
     },
     {
       "statement_key": "learning:write:7798b0a4b8e7b708",
@@ -22869,8 +22869,8 @@
       "untranslatable_reason": "sum_non_bigint_unsupported",
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "SELECT pg_advisory_xact_lock(hashtextextended('retention_exact_delete:' || $1::text || ':' || $2::text, 0))",
+      "lock_rationale": "Multi-row aggregate INSERT ... SELECT FROM meta_shadow_decisions ON CONFLICT (policy_id) DO UPDATE into learning.meta_shadow_cold_stats_v1 inside the retention release transaction; aligned byte-for-byte with PR #927 retentionExactRows.ts and PR #937 retentionPredictionColdStats.ts via retention_exact_delete:'learning':'meta_shadow_decisions' advisory lock (5s lock_timeout) + standalone ORDER BY legacy_rowid ASC FOR UPDATE row lock."
     },
     {
       "statement_key": "learning:read:6bb5fca2c8ccd66e",
@@ -27385,8 +27385,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:strategy_decision_grid_repair:' || $1::text, 0))",
+      "lock_rationale": "Card #1044 (C08): aligned with legacyStrategyEvidenceMigration.ts advisory lock on learning:strategy_decision_grid_repair:<key>."
     },
     {
       "statement_key": "learning:write:f9eb0c50db79dea9",
@@ -42427,6 +42427,58 @@
       "lock_rationale": null
     },
     {
+      "statement_key": "market:read:61f4249b0b08e584",
+      "file": "worker/src/monitoring/dataSources.ts",
+      "function": "latestCount",
+      "runtime": "monitoring_worker",
+      "domain": "market",
+      "domains": [
+        "market"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "canonical_chip_daily",
+        "canonical_market_daily",
+        "canonical_revenue_monthly",
+        "concept_buzz",
+        "theme_signals"
+      ],
+      "dynamic": true,
+      "machine_translatable": "no",
+      "untranslatable_reason": "dynamic_sql_template",
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "market:read:f47cebb3670b864e",
+      "file": "worker/src/monitoring/dataSources.ts",
+      "function": "latestCount",
+      "runtime": "monitoring_worker",
+      "domain": "market",
+      "domains": [
+        "market"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "canonical_chip_daily",
+        "canonical_market_daily",
+        "canonical_revenue_monthly",
+        "concept_buzz",
+        "theme_signals"
+      ],
+      "dynamic": true,
+      "machine_translatable": "no",
+      "untranslatable_reason": "dynamic_sql_template",
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
       "statement_key": "market:read:6276cb019789a8aa",
       "file": "worker/src/monitoring/dataSources.ts",
       "function": "twDate",
@@ -46586,8 +46638,8 @@
       "untranslatable_reason": "dynamic_sql_template",
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "SELECT pg_advisory_xact_lock(hashtextextended('retention_exact_delete:' || $1::text || ':' || $2::text, 0))",
+      "lock_rationale": "Atomic retention delete + release receipt in ONE statement (WITH del AS (DELETE ... RETURNING 1) INSERT INTO <domain>.<domain>_retention_releases_v1 (...) SELECT ..., CASE WHEN (SELECT COUNT(*) FROM del) = $6::bigint THEN $6::bigint ELSE -1 END); serialized per (domain, table) via standalone pg_advisory_xact_lock (5s lock_timeout, aligned byte-for-byte with PR #927 retentionExactRows.ts) + static fixed-allowlist ascending <key> FOR UPDATE row lock (43 PG retention-eligible tables; execution.broker_execution_*, research.strategy_mining_runs, core.* excluded fail-closed) + static FOR SHARE floor guard + column-by-column compare before delete."
     },
     {
       "statement_key": "multi_domain:read:fa31f8b5f5c5cb79",
@@ -46709,64 +46761,6 @@
       "dynamic": false,
       "machine_translatable": "no",
       "untranslatable_reason": "multi_domain_shared_sql",
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": null,
-      "lock_rationale": null
-    },
-    {
-      "statement_key": "multi_domain:read:61f4249b0b08e584",
-      "file": "worker/src/monitoring/dataSources.ts",
-      "function": "latestCount",
-      "runtime": "monitoring_worker",
-      "domain": "multi_domain",
-      "domains": [
-        "learning",
-        "market",
-        "ops"
-      ],
-      "direction": "read",
-      "verb": "SELECT",
-      "tables": [
-        "canonical_market_daily",
-        "chip_data",
-        "pipeline_stage_runs",
-        "predictions",
-        "stock_prices",
-        "technical_indicators"
-      ],
-      "dynamic": true,
-      "machine_translatable": "no",
-      "untranslatable_reason": "dynamic_sql_template",
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": null,
-      "lock_rationale": null
-    },
-    {
-      "statement_key": "multi_domain:read:f47cebb3670b864e",
-      "file": "worker/src/monitoring/dataSources.ts",
-      "function": "latestCount",
-      "runtime": "monitoring_worker",
-      "domain": "multi_domain",
-      "domains": [
-        "learning",
-        "market",
-        "ops"
-      ],
-      "direction": "read",
-      "verb": "SELECT",
-      "tables": [
-        "canonical_market_daily",
-        "chip_data",
-        "pipeline_stage_runs",
-        "predictions",
-        "stock_prices",
-        "technical_indicators"
-      ],
-      "dynamic": true,
-      "machine_translatable": "no",
-      "untranslatable_reason": "dynamic_sql_template",
       "pg_native_status": "pending",
       "requires_lock": false,
       "lock": null,
@@ -55663,6 +55657,28 @@
       "lock_rationale": null
     },
     {
+      "statement_key": "ops:write:ad61cd6536ca67f3",
+      "file": "worker/src/lib/marketScreener.ts",
+      "function": "persistScreenerFunnelItems",
+      "runtime": "worker",
+      "domain": "ops",
+      "domains": [
+        "ops"
+      ],
+      "direction": "write",
+      "verb": "INSERT INTO",
+      "tables": [
+        "screener_funnel_items"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:screener_funnel_items:' || $1::text || ':' || $2::text, 0))",
+      "lock_rationale": "Card #1044: unified with recommendation_service.py and pitResidualFunnelEnrichment.ts on ops:screener_funnel_items:<run_id>:<date> advisory lock."
+    },
+    {
       "statement_key": "ops:read:cc1657272895535d",
       "file": "worker/src/lib/marketScreener.ts",
       "function": "prepareStrategyRedundancyBackfill",
@@ -55771,28 +55787,6 @@
       "requires_lock": false,
       "lock": "single_row",
       "lock_rationale": "Single-row upsert keyed on PRIMARY KEY run_id via ON CONFLICT (run_id) DO UPDATE."
-    },
-    {
-      "statement_key": "ops:write:e1244a287b543bd5",
-      "file": "worker/src/lib/marketScreener.ts",
-      "function": "writeScreenerFunnel",
-      "runtime": "worker",
-      "domain": "ops",
-      "domains": [
-        "ops"
-      ],
-      "direction": "write",
-      "verb": "INSERT INTO",
-      "tables": [
-        "screener_funnel_items"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "Append-only funnel item insert with surrogate PRIMARY KEY id; inspects no other rows."
     },
     {
       "statement_key": "ops:write:f101c0c069a88e27",
@@ -57180,8 +57174,8 @@
       "untranslatable_reason": "dynamic_sql_template",
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "pg_advisory_xact_lock(hashtextextended('ops:pit_residual_funnel_enrichment:' || $1::text, 0))",
-      "lock_rationale": "Card #956 956-b4 (SPEC #2-#4 locking symmetry): paired in same PG transaction with deleteResidualFunnelItems under ops:pit_residual_funnel_enrichment:<run_id> advisory lock + FOR UPDATE row lock."
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:screener_funnel_items:' || $1::text || ':' || $2::text, 0))",
+      "lock_rationale": "Card #1044: unified INSERT advisory lock with marketScreener.ts and recommendation_service.py on ops:screener_funnel_items:<run_id>:<date> (DELETE still takes ops:pit_residual_funnel_enrichment:<run_id>)."
     },
     {
       "statement_key": "ops:write:f439f81d3b28886c",
@@ -61551,9 +61545,9 @@
       "lock_rationale": "Card #956 956-b2 (SPEC #2-#4, CR r1 F2): resumeRepairedStrategyLearningRun stmt 2 inspects strategy_learning_runs; runs in same locked transaction as stmt 1 under per-business_date pg_advisory_xact_lock (`ops:strategy_learning_stage:<business_date>`) shared with pipelineStageLease.ts's 5 post_verify_chain writes (PR #904)."
     },
     {
-      "statement_key": "ops:write:8ef28618be5e87a3",
+      "statement_key": "ops:write:8671d6e2b7e9674f",
       "file": "worker/src/lib/strategyMarginalEdgeV4.ts",
-      "function": "persistStrategyMarginalEdgeV4",
+      "function": "persistStrategyPromotionCutoverBatch",
       "runtime": "worker",
       "domain": "ops",
       "domains": [
@@ -68275,6 +68269,248 @@
       "lock_rationale": "single_row_predicate_only"
     },
     {
+      "statement_key": "paper:write:324651c789a768ac",
+      "file": "worker/src/lib/paperExitTasks.ts",
+      "function": "buildDayTradeStatements",
+      "runtime": "worker",
+      "domain": "paper",
+      "domains": [
+        "paper"
+      ],
+      "direction": "write",
+      "verb": "DELETE FROM",
+      "tables": [
+        "paper_positions"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Exit trail updates, partial TP1 reductions, and full position deletes share paper_positions with buys, corporate actions, manual routes, and plan swaps; serialized via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
+    },
+    {
+      "statement_key": "paper:write:9900c25d26bc3aac",
+      "file": "worker/src/lib/paperExitTasks.ts",
+      "function": "buildDayTradeStatements",
+      "runtime": "worker",
+      "domain": "paper",
+      "domains": [
+        "paper"
+      ],
+      "direction": "write",
+      "verb": "INSERT INTO",
+      "tables": [
+        "paper_orders"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Exit sell order inserts share paper_orders with buys, manual routes, rescore sells, and plan swaps; serialized via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
+    },
+    {
+      "statement_key": "paper:write:60c2bd1ecf01fc4b",
+      "file": "worker/src/lib/paperExitTasks.ts",
+      "function": "buildEodFullStatements",
+      "runtime": "worker",
+      "domain": "paper",
+      "domains": [
+        "paper"
+      ],
+      "direction": "write",
+      "verb": "INSERT INTO",
+      "tables": [
+        "paper_orders"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Exit sell order inserts share paper_orders with buys, manual routes, rescore sells, and plan swaps; serialized via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
+    },
+    {
+      "statement_key": "paper:write:67e15db958fb72fc",
+      "file": "worker/src/lib/paperExitTasks.ts",
+      "function": "buildEodFullStatements",
+      "runtime": "worker",
+      "domain": "paper",
+      "domains": [
+        "paper"
+      ],
+      "direction": "write",
+      "verb": "DELETE FROM",
+      "tables": [
+        "paper_positions"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Exit trail updates, partial TP1 reductions, and full position deletes share paper_positions with buys, corporate actions, manual routes, and plan swaps; serialized via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
+    },
+    {
+      "statement_key": "paper:write:2c3e36535b6613b1",
+      "file": "worker/src/lib/paperExitTasks.ts",
+      "function": "buildEodPartialStatements",
+      "runtime": "worker",
+      "domain": "paper",
+      "domains": [
+        "paper"
+      ],
+      "direction": "write",
+      "verb": "INSERT INTO",
+      "tables": [
+        "paper_orders"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Exit sell order inserts share paper_orders with buys, manual routes, rescore sells, and plan swaps; serialized via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
+    },
+    {
+      "statement_key": "paper:write:cecd36c711b615da",
+      "file": "worker/src/lib/paperExitTasks.ts",
+      "function": "buildEodPartialStatements",
+      "runtime": "worker",
+      "domain": "paper",
+      "domains": [
+        "paper"
+      ],
+      "direction": "write",
+      "verb": "UPDATE",
+      "tables": [
+        "paper_positions"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Exit trail updates, partial TP1 reductions, and full position deletes share paper_positions with buys, corporate actions, manual routes, and plan swaps; serialized via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
+    },
+    {
+      "statement_key": "paper:write:62db06dc4387ce2c",
+      "file": "worker/src/lib/paperExitTasks.ts",
+      "function": "buildIntradayFullStatements",
+      "runtime": "worker",
+      "domain": "paper",
+      "domains": [
+        "paper"
+      ],
+      "direction": "write",
+      "verb": "DELETE FROM",
+      "tables": [
+        "paper_positions"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Exit trail updates, partial TP1 reductions, and full position deletes share paper_positions with buys, corporate actions, manual routes, and plan swaps; serialized via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
+    },
+    {
+      "statement_key": "paper:write:90820c620693cf9e",
+      "file": "worker/src/lib/paperExitTasks.ts",
+      "function": "buildIntradayFullStatements",
+      "runtime": "worker",
+      "domain": "paper",
+      "domains": [
+        "paper"
+      ],
+      "direction": "write",
+      "verb": "INSERT INTO",
+      "tables": [
+        "paper_orders"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Exit sell order inserts share paper_orders with buys, manual routes, rescore sells, and plan swaps; serialized via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
+    },
+    {
+      "statement_key": "paper:write:908b13b6b5d7a613",
+      "file": "worker/src/lib/paperExitTasks.ts",
+      "function": "buildIntradayFullStatements",
+      "runtime": "worker",
+      "domain": "paper",
+      "domains": [
+        "paper"
+      ],
+      "direction": "write",
+      "verb": "UPDATE",
+      "tables": [
+        "paper_positions"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Exit trail updates, partial TP1 reductions, and full position deletes share paper_positions with buys, corporate actions, manual routes, and plan swaps; serialized via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
+    },
+    {
+      "statement_key": "paper:write:1cc0d3655e632fda",
+      "file": "worker/src/lib/paperExitTasks.ts",
+      "function": "buildIntradayPartialStatements",
+      "runtime": "worker",
+      "domain": "paper",
+      "domains": [
+        "paper"
+      ],
+      "direction": "write",
+      "verb": "UPDATE",
+      "tables": [
+        "paper_positions"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Exit trail updates, partial TP1 reductions, and full position deletes share paper_positions with buys, corporate actions, manual routes, and plan swaps; serialized via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
+    },
+    {
+      "statement_key": "paper:write:8e7c47d100d29d3d",
+      "file": "worker/src/lib/paperExitTasks.ts",
+      "function": "buildIntradayPartialStatements",
+      "runtime": "worker",
+      "domain": "paper",
+      "domains": [
+        "paper"
+      ],
+      "direction": "write",
+      "verb": "INSERT INTO",
+      "tables": [
+        "paper_orders"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Exit sell order inserts share paper_orders with buys, manual routes, rescore sells, and plan swaps; serialized via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
+    },
+    {
       "statement_key": "paper:read:b374aca583216af7",
       "file": "worker/src/lib/paperExitTasks.ts",
       "function": "evaluatePortfolioExitRisk",
@@ -68297,9 +68533,9 @@
       "lock_rationale": null
     },
     {
-      "statement_key": "paper:read:dc61c3ab63957065",
+      "statement_key": "paper:read:92f1e893714aa63c",
       "file": "worker/src/lib/paperExitTasks.ts",
-      "function": "failed",
+      "function": "forceDayTradeClose",
       "runtime": "worker",
       "domain": "paper",
       "domains": [
@@ -68407,116 +68643,6 @@
       "lock_rationale": null
     },
     {
-      "statement_key": "paper:write:230c1f5875ed4216",
-      "file": "worker/src/lib/paperExitTasks.ts",
-      "function": "poll",
-      "runtime": "worker",
-      "domain": "paper",
-      "domains": [
-        "paper"
-      ],
-      "direction": "write",
-      "verb": "INSERT INTO",
-      "tables": [
-        "paper_orders"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
-      "lock_rationale": "Exit sell order inserts share paper_orders with buys, manual routes, rescore sells, and plan swaps; serialized via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
-    },
-    {
-      "statement_key": "paper:write:2baa05cc606cfddf",
-      "file": "worker/src/lib/paperExitTasks.ts",
-      "function": "poll",
-      "runtime": "worker",
-      "domain": "paper",
-      "domains": [
-        "paper"
-      ],
-      "direction": "write",
-      "verb": "UPDATE",
-      "tables": [
-        "paper_positions"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
-      "lock_rationale": "Exit trail updates, partial TP1 reductions, and full position deletes share paper_positions with buys, corporate actions, manual routes, and plan swaps; serialized via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
-    },
-    {
-      "statement_key": "paper:write:62efb690702ee8ee",
-      "file": "worker/src/lib/paperExitTasks.ts",
-      "function": "poll",
-      "runtime": "worker",
-      "domain": "paper",
-      "domains": [
-        "paper"
-      ],
-      "direction": "write",
-      "verb": "INSERT INTO",
-      "tables": [
-        "paper_orders"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
-      "lock_rationale": "Exit sell order inserts share paper_orders with buys, manual routes, rescore sells, and plan swaps; serialized via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
-    },
-    {
-      "statement_key": "paper:write:666f66669382589d",
-      "file": "worker/src/lib/paperExitTasks.ts",
-      "function": "poll",
-      "runtime": "worker",
-      "domain": "paper",
-      "domains": [
-        "paper"
-      ],
-      "direction": "write",
-      "verb": "UPDATE",
-      "tables": [
-        "paper_positions"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
-      "lock_rationale": "Exit trail updates, partial TP1 reductions, and full position deletes share paper_positions with buys, corporate actions, manual routes, and plan swaps; serialized via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
-    },
-    {
-      "statement_key": "paper:write:c445916ab25ad0a4",
-      "file": "worker/src/lib/paperExitTasks.ts",
-      "function": "poll",
-      "runtime": "worker",
-      "domain": "paper",
-      "domains": [
-        "paper"
-      ],
-      "direction": "write",
-      "verb": "DELETE FROM",
-      "tables": [
-        "paper_positions"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
-      "lock_rationale": "Exit trail updates, partial TP1 reductions, and full position deletes share paper_positions with buys, corporate actions, manual routes, and plan swaps; serialized via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
-    },
-    {
       "statement_key": "paper:read:816fc0f68d9fb52e",
       "file": "worker/src/lib/paperExitTasks.ts",
       "function": "pollIntradayStopLoss",
@@ -68606,50 +68732,6 @@
       "lock_rationale": "single_row_predicate_only"
     },
     {
-      "statement_key": "paper:write:0d9299b5a6efb644",
-      "file": "worker/src/lib/paperExitTasks.ts",
-      "function": "resolveConfirmedHaltedHoldings",
-      "runtime": "worker",
-      "domain": "paper",
-      "domains": [
-        "paper"
-      ],
-      "direction": "write",
-      "verb": "INSERT INTO",
-      "tables": [
-        "paper_orders"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
-      "lock_rationale": "Exit sell order inserts share paper_orders with buys, manual routes, rescore sells, and plan swaps; serialized via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
-    },
-    {
-      "statement_key": "paper:write:36cf9e195b4b1704",
-      "file": "worker/src/lib/paperExitTasks.ts",
-      "function": "resolveConfirmedHaltedHoldings",
-      "runtime": "worker",
-      "domain": "paper",
-      "domains": [
-        "paper"
-      ],
-      "direction": "write",
-      "verb": "DELETE FROM",
-      "tables": [
-        "paper_positions"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
-      "lock_rationale": "Exit trail updates, partial TP1 reductions, and full position deletes share paper_positions with buys, corporate actions, manual routes, and plan swaps; serialized via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
-    },
-    {
       "statement_key": "paper:write:540e663dfa491c29",
       "file": "worker/src/lib/paperExitTasks.ts",
       "function": "resolvePendingExitIntent",
@@ -68715,94 +68797,6 @@
       "requires_lock": false,
       "lock": null,
       "lock_rationale": null
-    },
-    {
-      "statement_key": "paper:write:11b3389ca44b298c",
-      "file": "worker/src/lib/paperExitTasks.ts",
-      "function": "runEODExit",
-      "runtime": "worker",
-      "domain": "paper",
-      "domains": [
-        "paper"
-      ],
-      "direction": "write",
-      "verb": "INSERT INTO",
-      "tables": [
-        "paper_orders"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
-      "lock_rationale": "Exit sell order inserts share paper_orders with buys, manual routes, rescore sells, and plan swaps; serialized via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
-    },
-    {
-      "statement_key": "paper:write:95bd7ac2b90dbfa8",
-      "file": "worker/src/lib/paperExitTasks.ts",
-      "function": "runEODExit",
-      "runtime": "worker",
-      "domain": "paper",
-      "domains": [
-        "paper"
-      ],
-      "direction": "write",
-      "verb": "DELETE FROM",
-      "tables": [
-        "paper_positions"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
-      "lock_rationale": "Exit trail updates, partial TP1 reductions, and full position deletes share paper_positions with buys, corporate actions, manual routes, and plan swaps; serialized via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
-    },
-    {
-      "statement_key": "paper:write:c66b41ae6d587797",
-      "file": "worker/src/lib/paperExitTasks.ts",
-      "function": "runEODExit",
-      "runtime": "worker",
-      "domain": "paper",
-      "domains": [
-        "paper"
-      ],
-      "direction": "write",
-      "verb": "INSERT INTO",
-      "tables": [
-        "paper_orders"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
-      "lock_rationale": "Exit sell order inserts share paper_orders with buys, manual routes, rescore sells, and plan swaps; serialized via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
-    },
-    {
-      "statement_key": "paper:write:f23a7f3b8b38d904",
-      "file": "worker/src/lib/paperExitTasks.ts",
-      "function": "runEODExit",
-      "runtime": "worker",
-      "domain": "paper",
-      "domains": [
-        "paper"
-      ],
-      "direction": "write",
-      "verb": "UPDATE",
-      "tables": [
-        "paper_positions"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
-      "lock_rationale": "Exit trail updates, partial TP1 reductions, and full position deletes share paper_positions with buys, corporate actions, manual routes, and plan swaps; serialized via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
     },
     {
       "statement_key": "paper:read:2d4a7641e5bfa68f",
@@ -69580,6 +69574,28 @@
       "requires_lock": true,
       "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
       "lock_rationale": "Atomic sell settlement references the just-inserted paper_orders.id via currval and writes paper_settlements; serialized with all account writers via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
+    },
+    {
+      "statement_key": "paper:read:556f9bf798f081f8",
+      "file": "worker/src/lib/paperSellTransaction.ts",
+      "function": "only",
+      "runtime": "worker",
+      "domain": "paper",
+      "domains": [
+        "paper"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "paper_positions"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
     },
     {
       "statement_key": "paper:write:b0f8a7299ca2a146",
@@ -71743,6 +71759,28 @@
       "lock_rationale": null
     },
     {
+      "statement_key": "paper:write:fd9aef86710c9f27",
+      "file": "worker/src/lib/premarketSinglePlan.ts",
+      "function": "completeReplanRequests",
+      "runtime": "worker",
+      "domain": "paper",
+      "domains": [
+        "paper"
+      ],
+      "direction": "write",
+      "verb": "UPDATE",
+      "tables": [
+        "l4_replan_outbox_v1"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": "single_row",
+      "lock_rationale": "single_row_predicate_only"
+    },
+    {
       "statement_key": "paper:read:0efbd04ab269145d",
       "file": "worker/src/lib/premarketSinglePlan.ts",
       "function": "finalizeSinglePlan",
@@ -71763,28 +71801,6 @@
       "requires_lock": false,
       "lock": null,
       "lock_rationale": null
-    },
-    {
-      "statement_key": "paper:write:04fc4017e3aabc73",
-      "file": "worker/src/lib/premarketSinglePlan.ts",
-      "function": "finalizeSinglePlan",
-      "runtime": "worker",
-      "domain": "paper",
-      "domains": [
-        "paper"
-      ],
-      "direction": "write",
-      "verb": "UPDATE",
-      "tables": [
-        "l4_replan_outbox_v1"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
     },
     {
       "statement_key": "paper:read:216bd4c42a334479",
@@ -73439,7 +73455,7 @@
       "pg_native_status": "migrated_verified",
       "requires_lock": false,
       "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock_rationale": "Card #1034: persist_pbo_audit executes a single atomic ON CONFLICT (run_date, source) DO UPDATE upsert on research.pbo_results with no prior SELECT or read-modify-write."
     },
     {
       "statement_key": "research:read:86c51992d4ce9608",
@@ -74381,18 +74397,20 @@
       "lock_rationale": null
     },
     {
-      "statement_key": "system_meta:read:942c79810464bfc9",
+      "statement_key": "system_meta:read:aaafc434cbc98ce6",
       "file": "ml-controller/services/native_paper_bootstrap.py",
       "function": "capture_native_bootstrap.collect",
       "runtime": "controller",
       "domain": "system_meta",
       "domains": [],
       "direction": "read",
-      "verb": "PRAGMA",
-      "tables": [],
-      "dynamic": true,
+      "verb": "SELECT",
+      "tables": [
+        "pragma_table_info"
+      ],
+      "dynamic": false,
       "machine_translatable": "no",
-      "untranslatable_reason": "dynamic_sql_template",
+      "untranslatable_reason": "sqlite_system_meta",
       "pg_native_status": "pending",
       "requires_lock": false,
       "lock": null,

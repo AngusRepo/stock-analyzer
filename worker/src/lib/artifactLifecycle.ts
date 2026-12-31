@@ -2,6 +2,9 @@ import { sweepExpiredArtifacts, type ArtifactExpiryOptions, type ArtifactExpiryR
 import { paperExecutionDate, scopedPaperDatabase } from './paperExecutionScope'
 import type { Bindings } from '../types'
 import { databaseForDataDomain } from './dataDomainRegistry'
+import { advisoryLock, withDomainTransaction } from './pgDomainTransaction'
+import { pgExecutorForDatabase } from './pgD1Adapter'
+import { evaluateR2DeletionPauseForPgCutover } from './retentionOwnerGuard'
 import { legacyDatabaseFrozen, optionalLegacyDatabase } from './legacyDatabase'
 import { resolveExpectedCompletedDataDate } from './dataQualityMonitor'
 import { sha256Text } from './datasetSnapshots'
@@ -88,8 +91,13 @@ export async function retainArtifactHardReference(
   input: { artifactId: string; ownerType: string; ownerId: string },
 ): Promise<void> {
   const referenceId = artifactReferenceId(input.ownerType, input.ownerId, input.artifactId)
-  await db.batch([
-    db.prepare(`
+  await withDomainTransaction(
+    db,
+    'ops',
+    [advisoryLock('ops', `ops:artifact_hard_ref:${input.artifactId}`)],
+    async () => {
+      await db.batch([
+        db.prepare(`
       INSERT INTO artifact_hard_references (
         reference_id, artifact_id, owner_type, owner_id, active,
         created_at, released_at, updated_at
@@ -97,7 +105,7 @@ export async function retainArtifactHardReference(
       ON CONFLICT(owner_type, owner_id, artifact_id) DO UPDATE SET
         active=1, released_at=NULL, updated_at=CURRENT_TIMESTAMP
     `).bind(referenceId, input.artifactId, input.ownerType, input.ownerId),
-    db.prepare(`
+        db.prepare(`
       UPDATE run_artifacts
          SET hard_ref_count=(
                SELECT COUNT(*) FROM artifact_hard_references r
@@ -106,7 +114,9 @@ export async function retainArtifactHardReference(
              updated_at=CURRENT_TIMESTAMP
        WHERE artifact_id=?
     `).bind(input.artifactId),
-  ])
+      ])
+    },
+  )
 }
 
 export async function releaseArtifactHardReferencesByOwner(
@@ -118,17 +128,22 @@ export async function releaseArtifactHardReferencesByOwner(
       FROM artifact_hard_references
      WHERE owner_type=? AND owner_id=? AND active=1
   `).bind(input.ownerType, input.ownerId).all<{ artifact_id: string }>()
-  const artifactIds = (results ?? []).map((row) => row.artifact_id)
+  const artifactIds = (results ?? []).map((row) => row.artifact_id).sort()
   if (!artifactIds.length) return 0
-  const statements: D1PreparedStatement[] = [
-    db.prepare(`
+  await withDomainTransaction(
+    db,
+    'ops',
+    artifactIds.map((artifactId) => advisoryLock('ops', `ops:artifact_hard_ref:${artifactId}`)),
+    async () => {
+      const statements: D1PreparedStatement[] = [
+        db.prepare(`
       UPDATE artifact_hard_references
          SET active=0, released_at=CURRENT_TIMESTAMP, updated_at=CURRENT_TIMESTAMP
        WHERE owner_type=? AND owner_id=? AND active=1
     `).bind(input.ownerType, input.ownerId),
-  ]
-  for (const artifactId of artifactIds) {
-    statements.push(db.prepare(`
+      ]
+      for (const artifactId of artifactIds) {
+        statements.push(db.prepare(`
       UPDATE run_artifacts
          SET hard_ref_count=(
                SELECT COUNT(*) FROM artifact_hard_references r
@@ -137,8 +152,10 @@ export async function releaseArtifactHardReferencesByOwner(
              updated_at=CURRENT_TIMESTAMP
        WHERE artifact_id=?
     `).bind(artifactId))
-  }
-  await db.batch(statements)
+      }
+      await db.batch(statements)
+    },
+  )
   return artifactIds.length
 }
 
@@ -172,9 +189,16 @@ export async function writeEvidenceArtifact(
 
   // The sealed private host has its own artifact store and no production expiry queue.
   // This capability comes from request-local trusted ports, never from an env/request flag.
+  const opsDb = artifactOpsDb(env)
+  const opsPg = pgExecutorForDatabase(opsDb)
   if (!scopedPaperDatabase(env, 'ops')) {
-    const deletion = await artifactOpsDb(env).prepare(`SELECT status FROM artifact_deletion_claims_v1 WHERE artifact_id=? OR r2_key=?`)
-      .bind(artifactId,r2Key).first<{status:string}>()
+    const deletion = opsPg
+      ? ((await opsPg.query<{ status: string }>(
+        ({ pgSql: `SELECT status FROM ops.artifact_deletion_claims_v1 WHERE artifact_id = $1 OR r2_key = $2` }).pgSql,
+        [artifactId, r2Key],
+      )).rows[0] ?? null)
+      : await opsDb.prepare(`SELECT status FROM artifact_deletion_claims_v1 WHERE artifact_id=? OR r2_key=?`)
+        .bind(artifactId,r2Key).first<{status:string}>()
     if (deletion) throw new Error('artifact_delete_in_progress_or_done')
   }
   const immutable = input.retentionClass === 'ten_year_cold_archive'
@@ -221,7 +245,12 @@ export async function writeEvidenceArtifact(
     checksum_verified_at: verifiedAt,
     metadata_json: JSON.stringify(input.metadata ?? {}),
   }
-  await artifactOpsDb(env).prepare(`
+  await withDomainTransaction(
+    opsDb,
+    'ops',
+    [advisoryLock('ops', `ops:artifact_hard_ref:${manifest.artifact_id}`)],
+    async () => {
+      await opsDb.prepare(`
     INSERT INTO run_artifacts (
       artifact_id, retention_class, status, domain, business_date,
       producer_run_id, canonical_run_id, r2_key, checksum, schema_version,
@@ -246,22 +275,24 @@ export async function writeEvidenceArtifact(
       metadata_json=excluded.metadata_json,
       updated_at=CURRENT_TIMESTAMP
   `).bind(
-    manifest.artifact_id,
-    manifest.retention_class,
-    manifest.domain,
-    manifest.business_date,
-    manifest.producer_run_id,
-    manifest.canonical_run_id,
-    manifest.r2_key,
-    manifest.checksum,
-    manifest.schema_version,
-    manifest.row_count,
-    manifest.byte_size,
-    manifest.created_at,
-    manifest.retain_until,
-    manifest.checksum_verified_at,
-    manifest.metadata_json,
-  ).run()
+        manifest.artifact_id,
+        manifest.retention_class,
+        manifest.domain,
+        manifest.business_date,
+        manifest.producer_run_id,
+        manifest.canonical_run_id,
+        manifest.r2_key,
+        manifest.checksum,
+        manifest.schema_version,
+        manifest.row_count,
+        manifest.byte_size,
+        manifest.created_at,
+        manifest.retain_until,
+        manifest.checksum_verified_at,
+        manifest.metadata_json,
+      ).run()
+    },
+  )
   return manifest
 }
 
@@ -341,42 +372,50 @@ export async function promoteCanonicalRun(
   artifactId: string,
   promotedAt = paperExecutionDate().toISOString(),
 ): Promise<{ previous_run_id: string | null }> {
-  const run = await db.prepare(`
+  return withDomainTransaction(
+    db,
+    'ops',
+    [
+      advisoryLock('ops', `ops:artifact_hard_ref:${artifactId}`),
+      advisoryLock('ops', `ops:canonical_run_head:${logicalRunKey}`),
+    ],
+    async () => {
+      const run = await db.prepare(`
     SELECT status FROM pipeline_runs WHERE run_id = ? AND logical_run_key = ? LIMIT 1
   `).bind(runId, logicalRunKey).first<{ status?: string }>()
-  if (!run || !['ready', 'canonical'].includes(String(run.status))) {
-    throw new Error(`canonical_promotion_run_not_ready:${runId}:${run?.status ?? 'missing'}`)
-  }
-  const artifact = await db.prepare(`
+      if (!run || !['ready', 'canonical'].includes(String(run.status))) {
+        throw new Error(`canonical_promotion_run_not_ready:${runId}:${run?.status ?? 'missing'}`)
+      }
+      const artifact = await db.prepare(`
     SELECT status, checksum_verified_at FROM run_artifacts WHERE artifact_id = ? LIMIT 1
   `).bind(artifactId).first<{ status?: string; checksum_verified_at?: string | null }>()
-  if (artifact?.status !== 'ready' || !artifact.checksum_verified_at) {
-    throw new Error(`canonical_promotion_artifact_not_verified:${artifactId}`)
-  }
-  const head = await db.prepare(`
+      if (artifact?.status !== 'ready' || !artifact.checksum_verified_at) {
+        throw new Error(`canonical_promotion_artifact_not_verified:${artifactId}`)
+      }
+      const head = await db.prepare(`
     SELECT h.run_id, p.artifact_id
       FROM canonical_run_heads h
       LEFT JOIN pipeline_runs p ON p.run_id=h.run_id
      WHERE h.logical_run_key = ?
      LIMIT 1
   `).bind(logicalRunKey).first<{ run_id?: string; artifact_id?: string | null }>()
-  const previousRunId = head?.run_id && head.run_id !== runId ? head.run_id : null
-  const previousArtifactId = previousRunId ? String(head?.artifact_id ?? '').trim() || null : null
-  const statements: D1PreparedStatement[] = []
-  if (previousRunId) {
-    statements.push(db.prepare(`
+      const previousRunId = head?.run_id && head.run_id !== runId ? head.run_id : null
+      const previousArtifactId = previousRunId ? String(head?.artifact_id ?? '').trim() || null : null
+      const statements: D1PreparedStatement[] = []
+      if (previousRunId) {
+        statements.push(db.prepare(`
       UPDATE pipeline_runs
          SET status='superseded', superseded_at=?, updated_at=CURRENT_TIMESTAMP
        WHERE run_id=? AND status='canonical'
     `).bind(promotedAt, previousRunId))
-  }
-  statements.push(
-    db.prepare(`
+      }
+      statements.push(
+        db.prepare(`
       UPDATE pipeline_runs
          SET status='canonical', artifact_id=?, supersedes_run_id=?, canonical_at=?, updated_at=CURRENT_TIMESTAMP
        WHERE run_id=?
     `).bind(artifactId, previousRunId, promotedAt, runId),
-    db.prepare(`
+        db.prepare(`
       INSERT INTO canonical_run_heads (logical_run_key, run_id, previous_run_id, promoted_at, updated_at)
       VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
       ON CONFLICT(logical_run_key) DO UPDATE SET
@@ -385,7 +424,7 @@ export async function promoteCanonicalRun(
         promoted_at=excluded.promoted_at,
         updated_at=CURRENT_TIMESTAMP
     `).bind(logicalRunKey, runId, previousRunId, promotedAt),
-    db.prepare(`
+        db.prepare(`
       INSERT INTO artifact_hard_references (
         reference_id, artifact_id, owner_type, owner_id, active,
         created_at, released_at, updated_at
@@ -393,11 +432,11 @@ export async function promoteCanonicalRun(
       ON CONFLICT(owner_type, owner_id, artifact_id) DO UPDATE SET
         active=1, released_at=NULL, updated_at=CURRENT_TIMESTAMP
     `).bind(
-      artifactReferenceId('canonical_run_head', logicalRunKey, artifactId),
-      artifactId,
-      logicalRunKey,
-    ),
-    db.prepare(`
+          artifactReferenceId('canonical_run_head', logicalRunKey, artifactId),
+          artifactId,
+          logicalRunKey,
+        ),
+        db.prepare(`
       UPDATE run_artifacts
          SET hard_ref_count=(
                SELECT COUNT(*) FROM artifact_hard_references r
@@ -406,34 +445,53 @@ export async function promoteCanonicalRun(
              updated_at=CURRENT_TIMESTAMP
        WHERE artifact_id=?
     `).bind(artifactId),
-  )
-  if (previousArtifactId && previousArtifactId !== artifactId) {
-    statements.push(
-      db.prepare(`
+      )
+      if (previousArtifactId && previousArtifactId !== artifactId) {
+        statements.push(
+          db.prepare(`
         UPDATE artifact_hard_references
            SET active=0, released_at=?, updated_at=CURRENT_TIMESTAMP
          WHERE owner_type='canonical_run_head' AND owner_id=?
            AND artifact_id=? AND active=1
       `).bind(promotedAt, logicalRunKey, previousArtifactId),
-      db.prepare(`
-        UPDATE run_artifacts
-           SET hard_ref_count=(
-                 SELECT COUNT(*) FROM artifact_hard_references r
-                  WHERE r.artifact_id=run_artifacts.artifact_id AND r.active=1
-               ),
-               updated_at=CURRENT_TIMESTAMP
-         WHERE artifact_id=?
-      `).bind(previousArtifactId),
-    )
-  }
-  await db.batch(statements)
-  return { previous_run_id: previousRunId }
+          db.prepare(`
+      UPDATE run_artifacts
+         SET hard_ref_count=(
+               SELECT COUNT(*) FROM artifact_hard_references r
+                WHERE r.artifact_id=run_artifacts.artifact_id AND r.active=1
+             ),
+             updated_at=CURRENT_TIMESTAMP
+       WHERE artifact_id=?
+    `).bind(previousArtifactId),
+        )
+      }
+      await db.batch(statements)
+      return { previous_run_id: previousRunId }
+    },
+  )
 }
 
 export async function runR2RetentionSweep(
-  env: Pick<Bindings, 'DB' | 'ARTIFACTS'>,
+  env: Pick<Bindings, 'DB' | 'ARTIFACTS'> & Partial<Bindings>,
   options: ArtifactExpiryOptions = {},
 ): Promise<ArtifactExpiryResult> {
+  const pause = await evaluateR2DeletionPauseForPgCutover(env, [artifactOpsDb(env)])
+  if (pause.paused) {
+    console.warn('r2_retention_sweep_skipped', pause.reason, pause.pgDomains.join(','))
+    return {
+      candidates: 0,
+      claimed: 0,
+      deleted: 0,
+      failed: 0,
+      skipped: 0,
+      budget_exhausted: false,
+      has_more: false,
+      errors: [],
+      status: 'skipped',
+      skip_reason: pause.reason ?? undefined,
+      pg_domains: pause.pgDomains,
+    }
+  }
   if (!env.ARTIFACTS) throw new Error('artifact_r2_binding_missing')
   return sweepExpiredArtifacts(artifactOpsDb(env), env.ARTIFACTS, options)
 }
@@ -643,9 +701,28 @@ export async function runD1EvidenceScrub(
 }
 
 export async function runOrphanReachabilityGc(
-  env: Pick<Bindings, 'DB' | 'ARTIFACTS'>,
+  env: Pick<Bindings, 'DB' | 'ARTIFACTS'> & Partial<Bindings>,
   options: { now?: Date; limit?: number } = {},
-): Promise<{ scanned: number; deleted: number; referenced: number }> {
+): Promise<{
+  scanned: number
+  deleted: number
+  referenced: number
+  status?: 'skipped'
+  skip_reason?: string
+  pg_domains?: string[]
+}> {
+  const pause = await evaluateR2DeletionPauseForPgCutover(env, [artifactOpsDb(env)])
+  if (pause.paused) {
+    console.warn('orphan_reachability_gc_skipped', pause.reason, pause.pgDomains.join(','))
+    return {
+      scanned: 0,
+      deleted: 0,
+      referenced: 0,
+      status: 'skipped',
+      skip_reason: pause.reason ?? undefined,
+      pg_domains: pause.pgDomains,
+    }
+  }
   if (!env.ARTIFACTS) throw new Error('artifact_r2_binding_missing')
   const now = options.now ?? paperExecutionDate()
   const limit = Math.max(1, Math.min(Math.floor(options.limit ?? 500), 1000))

@@ -1737,6 +1737,7 @@ export const ALLOCATOR_EV_CANONICAL_RUN_HEAD_PG_SQL = `
 SELECT run_id
   FROM ops.canonical_run_heads
  WHERE logical_run_key = $1
+ ORDER BY logical_run_key ASC
  LIMIT 1
 `.trim()
 

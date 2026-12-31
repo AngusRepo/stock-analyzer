@@ -1,5 +1,6 @@
 import type { Bindings } from '../types'
 import { databaseForDataDomain } from './dataDomainRegistry'
+import { advisoryLock, withDomainTransaction } from './pgDomainTransaction'
 import {
   freezeFlowRouting,
   routedQueryFirst,
@@ -1515,7 +1516,13 @@ export async function persistObservabilitySnapshot(env: Bindings, report: Observ
   const opsDb = databaseForDataDomain(env, 'ops')
 
   for (const event of selectPersistableObservabilityEvents(report.events)) {
-    const existing = await opsDb.prepare(`
+    // Bounded 1-event-per-tx transaction (max 1 row, max_tx_duration <= 5s lock_timeout).
+    const didInsert = await withDomainTransaction(
+      opsDb,
+      'ops',
+      [advisoryLock('ops', `ops:observability_event:${event.id}:${report.date}`)],
+      async () => {
+        const existing = await opsDb.prepare(`
       SELECT id FROM observability_events
        WHERE event_id = ?
          AND date = ?
@@ -1525,32 +1532,35 @@ export async function persistObservabilitySnapshot(env: Bindings, report: Observ
        LIMIT 1
     `).bind(event.id, report.date, event.severity, event.status, event.summary).first<{ id: number }>()
 
-    if (existing) {
-      skipped += 1
-      continue
-    }
+        if (existing) {
+          return false
+        }
 
-    await opsDb.prepare(`
+        await opsDb.prepare(`
       INSERT INTO observability_events (
         event_id, date, severity, domain, source, status, title, summary,
         owner, impact, next_action, evidence, created_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).bind(
-      event.id,
-      report.date,
-      event.severity,
-      event.domain,
-      event.source,
-      event.status,
-      event.title,
-      event.summary,
-      event.owner,
-      event.impact,
-      event.next_action,
-      JSON.stringify(event.evidence ?? {}),
-      event.ts,
-    ).run()
-    inserted += 1
+          event.id,
+          report.date,
+          event.severity,
+          event.domain,
+          event.source,
+          event.status,
+          event.title,
+          event.summary,
+          event.owner,
+          event.impact,
+          event.next_action,
+          JSON.stringify(event.evidence ?? {}),
+          event.ts,
+        ).run()
+        return true
+      },
+    )
+    if (didInsert) inserted += 1
+    else skipped += 1
   }
 
   return { inserted, skipped }

@@ -9,7 +9,7 @@ import {
   type DataQualityCheck,
 } from '../lib/dataQualityMonitor'
 import { buildReadinessGates } from './judgment/obsJudgment'
-import { addDays, memoized, twDate, TW_OFFSET_MS, type Memo, type MonitoringEnv } from './env'
+import { addDays, memoized, monitoringDomainDb, twDate, TW_OFFSET_MS, type Memo, type MonitoringEnv } from './env'
 
 type Row = Record<string, unknown>
 const first = async (db: D1Database, sql: string, ...binds: unknown[]): Promise<Row> =>
@@ -129,7 +129,7 @@ export async function dataReadinessReport(env: MonitoringEnv, nowMs: number, req
   const [targetDate, chipTargetDate, technicalTargetDate, dashboardTargetDate] = await Promise.all([
     expectedAt(), expectedAt(CHIP_READY_MINUTE_TW), expectedAt(TECHNICAL_READY_MINUTE_TW), expectedAt(MARKET_DASHBOARD_READY_MINUTE_TW),
   ])
-  const db = env.MARKET_DB
+  const db = monitoringDomainDb(env, 'market')
   const empty = { latest_date: null, rows_on_latest: 0 }
   // Sequential groups keep at most a few seeks in flight; all of them are single-date or LIMIT 1 reads.
   const [price, chip, technical] = await Promise.all([

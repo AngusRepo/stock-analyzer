@@ -1,4 +1,5 @@
 import { paperExecutionDate } from './paperExecutionScope'
+import { advisoryLock, withDomainTransaction } from './pgDomainTransaction'
 export const MARKET_REGIME_STATE_KEY = 'market_regime_state'
 export const MARKET_REGIME_STATE_ARCHIVE_PREFIX = 'market_regime_state:date:'
 export const LEGACY_REGIME_KEY = 'ml:regime'
@@ -249,17 +250,24 @@ async function persistMarketRegimeStateHistory(db:D1Database,payload:MarketRegim
     throw new Error('market_regime_publication_clock_invalid')
   const stateJson=JSON.stringify(payload),checksum=await sha256Hex(stateJson)
   // Keep the legacy first observation unchanged, and atomically append the new publication.
-  await db.batch([
+  await withDomainTransaction(
+    db,
+    'market',
+    [advisoryLock('market', `market:market_regime_state:${payload.run_date}`)],
+    async () => {
+      await db.batch([
     db.prepare(`INSERT OR IGNORE INTO market_regime_state_history_v1 (
       run_date,schema_version,effective_label,raw_label,family,source,hmm_state,regime_index,state_json,state_checksum,computed_at,persisted_at
     ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`).bind(payload.run_date,payload.schema_version,payload.label,payload.raw_label,
       payload.family,payload.source,payload.hmm_state,payload.regime_index,stateJson,checksum,payload.computed_at,recordedAt),
     db.prepare(`INSERT OR IGNORE INTO market_regime_state_revisions_v1(run_date,state_checksum,state_json,computed_at,recorded_at)
       VALUES(?,?,?,?,?)`).bind(payload.run_date,checksum,stateJson,payload.computed_at,recordedAt),
-  ])
-  const row=await db.prepare('SELECT state_json,state_checksum FROM market_regime_state_revisions_v1 WHERE run_date=? AND state_checksum=?')
-    .bind(payload.run_date,checksum).first<{state_json:string;state_checksum:string}>()
-  if(row?.state_json!==stateJson||row?.state_checksum!==checksum)throw new Error('market_regime_revision_readback_failed:'+payload.run_date)
+      ])
+      const row=await db.prepare('SELECT state_json,state_checksum FROM market_regime_state_revisions_v1 WHERE run_date=? AND state_checksum=?')
+        .bind(payload.run_date,checksum).first<{state_json:string;state_checksum:string}>()
+      if(row?.state_json!==stateJson||row?.state_checksum!==checksum)throw new Error('market_regime_revision_readback_failed:'+payload.run_date)
+    },
+  )
 }
 
 export async function readMarketRegimeState(kv: KVNamespace): Promise<MarketRegimeState | null> {

@@ -1,5 +1,6 @@
 import type { Bindings } from '../types'
 import { databaseForDataDomain } from './dataDomainRegistry'
+import { advisoryLock, withDomainTransaction } from './pgDomainTransaction'
 import { loadActiveCoreStockIdentities, loadMarketPriceHistoryBySymbols } from './stockIdentityMarketBridge'
 
 const LOOKBACK_DAYS_TURNOVER = 60
@@ -104,13 +105,21 @@ export async function computeSectorLeaders(env: DomainEnv): Promise<{
   if (!leaders.length) return { sectorCount: 0, leaderCount: 0 }
 
   const marketDb = databaseForDataDomain(env, 'market')
-  await marketDb.prepare('DELETE FROM sector_leaders').run()
-  const now = new Date().toISOString()
-  const statements = leaders.map((row) => marketDb.prepare(`
+  // Bounded atomic wipe+insert of top-3 leaders per sector (~<= 150 rows total, <= 5s lock_timeout).
+  await withDomainTransaction(
+    marketDb,
+    'market',
+    [advisoryLock('market', 'market:sector_leaders:refresh')],
+    async () => {
+      await marketDb.prepare('DELETE FROM sector_leaders').run()
+      const now = new Date().toISOString()
+      const statements = leaders.map((row) => marketDb.prepare(`
     INSERT INTO sector_leaders (sector, rank, stock_id, symbol, avg_turnover_60d, computed_at)
     VALUES (?, ?, ?, ?, ?, ?)
   `).bind(row.sector, row.rank, row.stock_id, row.symbol, row.avg_turnover, now))
-  for (const batch of chunks(statements, 50)) await marketDb.batch(batch)
+      for (const batch of chunks(statements, 50)) await marketDb.batch(batch)
+    },
+  )
   return { sectorCount: new Set(leaders.map((row) => row.sector)).size, leaderCount: leaders.length }
 }
 

@@ -984,8 +984,8 @@ export const MATURE_SELECTION_EVIDENCE_RECOVERY_PG_SQL = {
     statementKey: 'ops:read:2c28fa12391b96c9',
     pgSql: `SELECT substr(logical_run_key, 10, 10) AS signal_date, run_id
   FROM ops.canonical_run_heads
- WHERE logical_run_key LIKE 'screener:%:TW:production:market_screener'
+ WHERE logical_run_key ILIKE 'screener:%:TW:production:market_screener'
    AND substr(logical_run_key, 10, 10) BETWEEN $1 AND $2
- ORDER BY signal_date`,
+ ORDER BY signal_date ASC, legacy_rowid ASC`,
   },
 } as const

@@ -4253,9 +4253,8 @@ class TestP2MarketCoreBatch3ParityLive(unittest.TestCase):
         `char_length(` fails to match every partial index and regresses to `Seq Scan`
         (or full non-partial index + `char_length` heap filter).
 
-        Note (SPEC §3 G4): `idx_strategy_decision_log_ref_v2_pending` is currently excluded
-        by `scripts/cloudsql/s1_exclusions.json` and will be restored in Card #798 PR-C;
-        this test explicitly asserts that exclusion state so G4 tracking stays accurate.
+        Note (SPEC §3 G4): `idx_strategy_decision_log_ref_v2_pending` was excluded by
+        `scripts/cloudsql/s1_exclusions.json` until Card #798 PR-C (PR #978) restored it.
         """
         import psycopg  # type: ignore[import-not-found]
 
@@ -4318,11 +4317,11 @@ class TestP2MarketCoreBatch3ParityLive(unittest.TestCase):
                     )
                     self.assertIn("length(COALESCE(", live_indexes[(schema, tbl, idx_name)])
 
-                # SPEC §3 G4 documentation check: ref_v2 pending index is currently excluded in s1_exclusions.json
-                self.assertNotIn(
+                # SPEC §3 G4: PR #978 (card #798 PR-C) restores the ref_v2 pending index
+                self.assertIn(
                     ("learning", "strategy_decision_log", "idx_strategy_decision_log_ref_v2_pending"),
                     live_indexes,
-                    "Unexpectedly found G4 excluded index idx_strategy_decision_log_ref_v2_pending",
+                    "Missing G4 restored index idx_strategy_decision_log_ref_v2_pending",
                 )
 
                 # 2. Seed 15,000 rows per table (14,980 already-archived small pointers + 20 pending blobs)

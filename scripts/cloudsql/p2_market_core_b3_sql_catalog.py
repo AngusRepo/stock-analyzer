@@ -101,18 +101,6 @@ DESIGN_CHANGE_REQUIRED_STATEMENTS: dict[str, dict[str, str]] = {
             "for `rewrite_move_seq`; PG16 has no `sqlite_sequence` and uses in-place CAS + VACUUM."
         ),
     },
-    "market:write:cd033869041870eb": {
-        "file": "worker/src/lib/localMaintenance.ts",
-        "function": "failed",
-        "status": "design_change_required",
-        "owner_card": "Card #955 Phase 2 wiring",
-        "reason": (
-            "Dead legacy schema-mismatched write in `runWeeklyICAudit`: writes columns "
-            "`(feature, ic_mean, ic_std, icir, ic_trend, effective, updated_at)` to `factor_scores`, "
-            "whereas `worker/domain-schemas/market.sql` defines `factor_scores(id, stock_id, date, "
-            "momentum1m, ...)` — fails in D1 SQLite (swallowed by `.catch(() => {})`) and cannot execute on PG16."
-        ),
-    },
 }
 
 
@@ -1598,7 +1586,7 @@ def load_all_batch3_sql_pairs(repo_root: Path = REPO_ROOT) -> dict[str, Batch3Sq
         ("learning.screener.redundancy_matrix_cells", "learning:read:16b7f3c3079750e3", "learning", "read", "STRATEGY_REDUNDANCY_MATRIX_CELLS_PG_SQL"),
         ("ops.screener.previous_canonical_l15_slate", "ops:read:4b495ac64f61459d", "ops", "read", "PREVIOUS_CANONICAL_L15_SLATE_PG_SQL"),
         ("ops.screener.funnel_runs_upsert_initial", "ops:write:48b7e82f64b7be0d", "ops", "write", "SCREENER_FUNNEL_RUNS_UPSERT_PG_SQL"),
-        ("ops.screener.funnel_items_insert", "ops:write:e1244a287b543bd5", "ops", "write", "SCREENER_FUNNEL_ITEMS_INSERT_PG_SQL"),
+        ("ops.screener.funnel_items_insert", "ops:write:ad61cd6536ca67f3", "ops", "write", "SCREENER_FUNNEL_ITEMS_INSERT_PG_SQL"),
         ("ops.screener.funnel_runs_upsert_final", "ops:write:9955ea1276a7b572", "ops", "write", "SCREENER_FUNNEL_RUNS_UPSERT_PG_SQL"),
         ("ops.screener.pipeline_runs_mark_ready", "ops:write:248dbab6e820f815", "ops", "write", "SCREENER_PIPELINE_RUNS_MARK_READY_PG_SQL"),
         ("ops.screener.funnel_runs_upsert_error", "ops:write:4a53aa14ec7e834b", "ops", "write", "SCREENER_FUNNEL_RUNS_UPSERT_ERROR_PG_SQL"),
@@ -1743,10 +1731,10 @@ def load_all_batch3_sql_pairs(repo_root: Path = REPO_ROOT) -> dict[str, Batch3Sq
             repo_root,
         ),
     )
-    # Note: inventory_all_sql misclassified leading `-- ... SELECT` as market:write:e20a27488ee2b721;
-    # the real SQL is a pure read-only SELECT (strip leading SQLite single-line comment in normalized form).
+    # Preserve the leading `-- Daily sector evidence...` comment verbatim because
+    # `worker/src/lib/marketScreener.ts` sends it to `db.prepare(...)` and PgD1Adapter's
+    # `canonicalizeD1Sql` keeps SQL comments intact during exact lookup.
     d1_sf_raw = d1["market:read:f1969be691d9cb38"]
-    d1_sf_select = d1_sf_raw[d1_sf_raw.upper().index("SELECT ") :]
     add(
         "market.screener.strategy_raw_sector_flow_2",
         "market:read:f1969be691d9cb38",
@@ -1755,7 +1743,7 @@ def load_all_batch3_sql_pairs(repo_root: Path = REPO_ROOT) -> dict[str, Batch3Sq
         rel,
         "buildStrategyRawSectorFlowPgSql(2)",
         "read",
-        d1_sf_select.replace("${placeholders}", "?,?"),
+        d1_sf_raw.replace("${placeholders}", "?,?"),
         _eval_ts_return_template(
             rel,
             "buildStrategyRawSectorFlowPgSql",

@@ -1,4 +1,6 @@
 import { databaseForDataDomain } from './dataDomainRegistry'
+import { PgD1AdapterError, PgSqlMissingError } from './pgD1Adapter'
+import { advisoryLock, withDomainTransaction } from './pgDomainTransaction'
 import { isOpsMaintenanceGateActive } from './retentionLearningDrainGates'
 import { RETENTION_ARCHIVE_ONLY_POLICY_IDS } from './retentionArchiveOnly'
 import { twToday } from './dateUtils'
@@ -21,9 +23,8 @@ const D1_SAFE_IN_BIND_LIMIT = 90
 //     (shares advisory lock key `core:alert_rules:user:<user_id>` with other.ts from Batch 955-b2)
 //   - market.intraday_minute_bars: localMaintenance.ts, s12RuntimeBars.ts
 //   - market.shareholding: localMaintenance.ts (sole writer)
-//   - market.factor_scores: dead legacy schema-mismatched write in runWeeklyICAudit (tracked in
-//     DESIGN_CHANGE_REQUIRED_STATEMENTS; `market.factor_scores` schema has `(stock_id, date, ...)`
-//     not `(feature, ic_mean, ...)`).
+//   - market.factor_scores: dead legacy schema-mismatched write in runWeeklyICAudit was retired
+//     in Card #1047 (`market.factor_scores` schema has `(stock_id, date, ...)` not `(feature, ic_mean, ...)`).
 export const LOCAL_MAINT_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
 
 export const O4_TICKET_CLEANUP_ADVISORY_LOCK_PG_SQL =
@@ -274,16 +275,8 @@ export async function runWeeklyICAudit(env: Bindings) {
   if (data.weak_features?.length) {
     await env.KV.put('ml:weak_features', JSON.stringify(data.weak_features), { expirationTtl: 7 * 86400 })
   }
-
-  for (const row of (data.details ?? [])) {
-    const feature = String(row.feature ?? '').trim()
-    if (!feature) continue
-    await databaseForDataDomain(env, 'market').prepare(`
-      INSERT OR REPLACE INTO factor_scores (feature, ic_mean, ic_std, icir, ic_trend, effective, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, datetime('now'))
-    `).bind(feature, row.ic_mean ?? row.ic ?? null, row.ic_std ?? null, row.icir ?? null, row.ic_trend ?? null, row.effective ? 1 : 0)
-      .run().catch(() => {})
-  }
+  // Card #1047: retired dead schema-mismatched `INSERT OR REPLACE INTO factor_scores (feature, ic_mean, ...)`
+  // loop (`market.factor_scores` defines `(stock_id, date, ...)`; previously failed on every D1 call and was swallowed).
 }
 
 export async function runWeeklyDriftCheck(env: Bindings) {
@@ -560,22 +553,28 @@ export async function checkAlerts(env: Bindings) {
 
       if (!triggered) continue
 
-      await databaseForDataDomain(env, 'core').prepare(
-        "UPDATE alert_rules SET last_triggered=datetime('now'), is_active=0 WHERE id=?"
-      ).bind(alert.id).run()
+      // PG: both writes commit together, so a failed notification leaves the alert active for the next run.
+      await withDomainTransaction(env, 'core', [advisoryLock('core', `core:alert_rules:user:${alert.user_id}`)], async () => {
+        await databaseForDataDomain(env, 'core').prepare(
+          "UPDATE alert_rules SET last_triggered=datetime('now'), is_active=0 WHERE id=?"
+        ).bind(alert.id).run()
 
-      await databaseForDataDomain(env, 'core').prepare(`
+        // SQL text keeps its old indentation: the PG registry matches it byte for byte.
+        await databaseForDataDomain(env, 'core').prepare(`
         INSERT INTO alert_notifications
           (user_id, alert_id, stock_symbol, rule_type, threshold, triggered_price)
         VALUES (?,?,?,?,?,?)
       `).bind(
-        alert.user_id,
-        alert.id,
-        alert.symbol,
-        alert.rule_type,
-        alert.threshold,
-        price,
-      ).run().catch(() => {})
+          alert.user_id,
+          alert.id,
+          alert.symbol,
+          alert.rule_type,
+          alert.threshold,
+          price,
+        ).run().catch((e: unknown) => {
+          if (e instanceof PgD1AdapterError || e instanceof PgSqlMissingError) throw e
+        })
+      })
 
       console.log(`[Alert] Triggered: ${alert.symbol} ${alert.rule_type} @ ${price}`)
     } catch (e) {

@@ -2,6 +2,7 @@ import type { Bindings } from '../types'
 import { controllerJson } from './controllerClient'
 import { databaseForDataDomain } from './dataDomainRegistry'
 import { paperDomainDatabase } from './paperDomainDatabase'
+import { paperAccountHeadLock, withDomainTransaction } from './pgDomainTransaction'
 import { paperExecutionNow, privateL4ResearchAllowed } from './paperExecutionScope'
 import { readL4PortfolioPlan,planIdFromWatchPoints } from './l4PortfolioPlan'
 import { readL4ExecutionPlan } from './paperDailyPlanRuntime'
@@ -83,6 +84,11 @@ export async function dispatchSinglePlan(env:Bindings,input:PremarketPayload) {
  const plan=await readL4PortfolioPlan(env)
  if(!plan||plan.signal_date!==receipt.run_date)throw new Error('premarket_wait:l4_publication')
  return plan.plan_id
+}
+/** Acknowledge delivered replan requests under the account lock. */
+export async function completeReplanRequests(env:Bindings,plan:{plan_id:string;account_id:number},rows:{request_id:string}[]) {
+ const db=paperDomainDatabase(env)
+ await withDomainTransaction(env,'paper',[paperAccountHeadLock(plan.account_id)],()=>db.batch(rows.map(r=>db.prepare("UPDATE l4_replan_outbox_v1 SET status='completed',result_plan_id=? WHERE request_id=? AND status='pending'").bind(plan.plan_id,r.request_id))))
 }
 /** The daily head admits the sealed L4 plan and deterministic pending-buy checks. */
 export async function finalizeSinglePlan(
@@ -170,7 +176,7 @@ export async function finalizeSinglePlan(
  } else if(review.planId!==plan.plan_id||review.contextHash!==input.context_hash)throw new Error('daily_plan_publication_conflict')
  // A retry after the atomic head commit only acknowledges already-delivered caps.
  for(const r of restrictions)if(review.weights[r.symbol]>r.maxWeight)throw new Error('daily_plan_unpublished_cap')
- if(rows.length)await db.batch(rows.map(r=>db.prepare("UPDATE l4_replan_outbox_v1 SET status='completed',result_plan_id=? WHERE request_id=? AND status='pending'").bind(plan.plan_id,r.request_id)))
+ if(rows.length)await completeReplanRequests(env,plan,rows)
  return {...input,ready:true,plan_id:plan.plan_id,review_checksum:review.checksum,pending_run_id:state.meta?.run_id,
    pending_status:state.meta?.status,symbols:state.pendingBuys.map(p=>p.symbol)}
 }
@@ -202,7 +208,7 @@ export const PREMARKET_SINGLE_PLAN_PG_SQL = {
  ORDER BY request_id ASC`,
   },
   completeReplanOutboxRequest: {
-    statementKey: 'paper:write:04fc4017e3aabc73',
+    statementKey: 'paper:write:fd9aef86710c9f27',
     pgSql: `UPDATE paper.l4_replan_outbox_v1
    SET status = 'completed',
        result_plan_id = $1

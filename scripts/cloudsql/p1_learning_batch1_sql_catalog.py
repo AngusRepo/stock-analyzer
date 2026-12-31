@@ -789,8 +789,8 @@ def load_all_batch1_dual_sql(repo_root: Path = REPO_ROOT) -> dict[str, Batch1Dua
     # F1 #4 & #5: latestPolicySql checksum guards (lines 111 & 127) resolved from source latestPolicySql!
     latest_checksum_sql = frags["strategy_atomic_nav.latest_policy_sql"].replace("SELECT *", "SELECT checksum")
     for sk, sym in (
-        ("learning:read:88b4d9f169a0d5f9", "STRATEGY_ATOMIC_NAV_GUARD_LATEST_POLICY_PG_SQL"),
-        ("learning:read:971d97627a7a1e73", "STRATEGY_ATOMIC_NAV_GUARD_NEW_POLICY_CURRENT_PG_SQL"),
+        ("learning:read:971d97627a7a1e73", "STRATEGY_ATOMIC_NAV_GUARD_LATEST_POLICY_PG_SQL"),
+        ("learning:read:88b4d9f169a0d5f9", "STRATEGY_ATOMIC_NAV_GUARD_NEW_POLICY_CURRENT_PG_SQL"),
     ):
         d1_pol_guard = d1_by_file[f][sk]["raw_sql"].replace(
             "${latestPolicySql.replace('SELECT *', 'SELECT checksum')}",

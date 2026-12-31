@@ -6,6 +6,36 @@ import {
 export type DataDomainShadowRow = Record<string, unknown>
 
 export const DATA_DOMAIN_FULL_CHECKSUM_LIMIT = 1000
+export const DATA_DOMAIN_SHADOW_MANIFEST_DISABLED_CODE =
+  'data_domain_shadow_manifest_disabled:pg_cutover_active'
+
+export function isPgCutoverDbHandle(db: unknown): boolean {
+  if (!db || typeof db !== 'object') return false
+  if ((db as { isPgD1Adapter?: unknown }).isPgD1Adapter === true) return true
+  return (db as { constructor?: { name?: string } }).constructor?.name === 'PgD1Adapter'
+}
+
+export function buildShadowManifestDisabledPayload(input: {
+  cutoverDomains: readonly string[]
+  task?: string
+  endpoint?: string
+}): {
+  success: false
+  disabled: true
+  reason: 'pg_cutover_active'
+  cutover_domains: string[]
+  task?: string
+  endpoint?: string
+} {
+  return {
+    success: false,
+    disabled: true,
+    reason: 'pg_cutover_active',
+    cutover_domains: [...input.cutoverDomains],
+    ...(input.task ? { task: input.task } : {}),
+    ...(input.endpoint ? { endpoint: input.endpoint } : {}),
+  }
+}
 export const DATA_DOMAIN_DIRECT_MANIFEST_SCHEMA_VERSION = 'canonical-json-array-sha256-v1'
 export const DATA_DOMAIN_ROLLING_MANIFEST_SCHEMA_VERSION = 'rolling-page-sha256-v1'
 export const DATA_DOMAIN_CONTROL_FULL_TABLE_SCHEMA_VERSION = 'data-domain-shadow-full-table-v3'
@@ -192,6 +222,11 @@ export async function boundedDataDomainTableManifest(input: {
   pageLimit: number
   mode: 'canonical' | 'rolling'
 }): Promise<{ rowCount: number; checksum: string | null; pageLimit: number }> {
+  // Card #1010 / PR #985 SA #5: D1-only shadow manifest MUST fail closed after PG cutover
+  // without issuing any D1/PG table scan.
+  if (isPgCutoverDbHandle(input.db)) {
+    throw new Error(`${DATA_DOMAIN_SHADOW_MANIFEST_DISABLED_CODE}:${input.table}`)
+  }
   if (!input.primaryKeys.length) throw new Error(`bounded_manifest_primary_key_missing:${input.table}`)
   const pageLimit = dataDomainManifestPageLimit(input.table, input.pageLimit)
   const columnSql = input.columns.map(identifier).join(', ')

@@ -374,7 +374,7 @@ const out = [];
   for (const n of [1, 3, 7]) {{
     const built = buildInsertResidualFunnelItemsPgSql(n);
     const tuples = Array.from({{ length: n }}, () => '(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').join(', ');
-    const d1Sql = `INSERT INTO screener_funnel_items (run_id, date, symbol, name, stage, decision, reason_code, score_before, score_after, rank, evidence) VALUES ${{tuples}}`;
+    const d1Sql = `INSERT INTO screener_funnel_items ( run_id, date, symbol, name, stage, decision, reason_code, score_before, score_after, rank, evidence ) VALUES ${{tuples}}`;
     out.push([
       'worker/src/lib/pitResidualFunnelEnrichment.ts',
       'buildInsertResidualFunnelItemsPgSql',

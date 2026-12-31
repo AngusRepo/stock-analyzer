@@ -301,8 +301,8 @@ ON CONFLICT (observed_date, domain, binding_name) DO UPDATE SET
     statementKey: 'ops:read:889fce90ad29343d',
     pgSql: `SELECT binding_name, used_bytes, observed_date
   FROM ops.storage_capacity_daily
- WHERE observed_date >= substr(sv_compat.sqlite_datetime($1, '-45 days'), 1, 10)
-   AND substr(sv_compat.sqlite_datetime(observed_at, '+8 hours'), 1, 10) = observed_date
- ORDER BY observed_date ASC, observed_at ASC, domain ASC, binding_name ASC`,
+ WHERE observed_date >= sv_compat.sqlite_date(sv_compat.sqlite_datetime($1, '-45 days'))
+   AND sv_compat.sqlite_date(sv_compat.sqlite_datetime(observed_at, '+8 hours')) = observed_date
+ ORDER BY observed_date ASC NULLS FIRST, observed_at ASC NULLS FIRST, domain ASC, binding_name ASC`,
   },
 } as const

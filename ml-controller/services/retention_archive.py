@@ -300,3 +300,45 @@ def insert_history_projection_row(db, table, row):
                           [inserted.lastrowid]).fetchone()
     if restored is None or tuple(restored) != tuple(row.values()):
         raise ValueError('retention_history_projection_readback_mismatch')
+
+
+# ---------------------------------------------------------------------------
+# Card #1047 (cloudsql-migration): PG-native equivalent for legacy archive
+# table DDL introspection (`SELECT sql FROM sqlite_master WHERE type='table' AND name=?`).
+# ---------------------------------------------------------------------------
+_RETENTION_LEGACY_PG_DOMAINS = frozenset({"market", "core", "ops", "paper", "execution", "research"})
+
+
+def build_retention_legacy_schema_pg_sql(domain: str) -> str:
+    if domain not in _RETENTION_LEGACY_PG_DOMAINS:
+        raise ValueError(f"Unsupported retention legacy schema PG domain: {domain!r}")
+    return (
+        "SELECT "
+        "'CREATE TABLE ' || quote_ident(c.table_name) || ' (' || "
+        "string_agg("
+        "quote_ident(c.column_name) || ' ' || "
+        "CASE "
+        "WHEN c.data_type IN ('bigint', 'integer', 'smallint') THEN 'INTEGER' "
+        "WHEN c.data_type IN ('double precision', 'real', 'numeric') THEN 'REAL' "
+        "WHEN c.data_type = 'bytea' THEN 'BLOB' "
+        "ELSE 'TEXT' "
+        "END || "
+        "CASE WHEN c.is_nullable = 'NO' THEN ' NOT NULL' ELSE '' END || "
+        "CASE "
+        "WHEN c.column_default IS NOT NULL AND c.column_default NOT LIKE 'nextval(%' THEN "
+        "' DEFAULT ' || "
+        "CASE "
+        "WHEN c.column_default LIKE 'to_char(%statement_timestamp()%' THEN 'CURRENT_TIMESTAMP' "
+        "ELSE regexp_replace(c.column_default, '::[a-z_ ]+', '', 'g') "
+        "END "
+        "ELSE '' "
+        "END, "
+        "', ' ORDER BY c.ordinal_position"
+        ") || ')' AS sql "
+        "FROM information_schema.columns c "
+        f"WHERE c.table_schema = '{domain}' "
+        "AND c.table_name = $1 "
+        "AND c.column_name <> 'legacy_rowid' "
+        "GROUP BY c.table_name"
+    )
+

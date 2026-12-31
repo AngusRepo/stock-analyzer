@@ -1,3 +1,5 @@
+import { advisoryLock, withDomainTransaction } from './pgDomainTransaction'
+
 export type StrategyLearningRunRow = {
   business_date: string
   canonical_run_id: string
@@ -42,7 +44,11 @@ export async function propagateStrategyLearningTerminalFailure(
   kv?: KVNamespace,
   options: TerminalFailurePropagationOptions = {},
 ): Promise<void> {
-  const { results: closed } = await db.prepare(`
+  const { results: closed } = await withDomainTransaction(
+    db,
+    'ops',
+    [advisoryLock('ops', `ops:strategy_learning_stage:${input.businessDate}`)],
+    () => db.prepare(`
     UPDATE pipeline_stage_runs SET status='error', completed_at=CURRENT_TIMESTAMP,
       updated_at=CURRENT_TIMESTAMP,
       last_error=(SELECT last_error FROM strategy_learning_runs WHERE business_date=?)
@@ -52,7 +58,8 @@ export async function propagateStrategyLearningTerminalFailure(
         WHERE l.business_date=pipeline_stage_runs.business_date
           AND l.canonical_run_id=pipeline_stage_runs.canonical_run_id AND l.status='error')
     RETURNING last_error
-  `).bind(input.businessDate, input.businessDate, input.canonicalRunId).all<{ last_error: string | null }>()
+  `).bind(input.businessDate, input.businessDate, input.canonicalRunId).all<{ last_error: string | null }>(),
+  )
   // RETURNING names only the row this statement closed (writer-epoch triggers make meta.changes unsafe).
   // Without this the post-verify-chain scheduler entry stays at its last 'running' (waiting for queued
   // strategy-learning) write while the stage row is error.
@@ -176,7 +183,12 @@ export async function initializeStrategyLearningRun(
     throw new Error(`strategy_learning_reference_universe_missing:${input.businessDate}`)
   }
   const expectedRows = universe.expected_candidates * Math.max(0, Math.floor(input.strategyCount))
-  await db.prepare(`
+  const row = await withDomainTransaction(
+    db,
+    'ops',
+    [advisoryLock('ops', `ops:strategy_learning_stage:${input.businessDate}`)],
+    async () => {
+      await db.prepare(`
     INSERT INTO strategy_learning_runs (
       business_date, canonical_run_id, producer_run_id, status,
       expected_candidates, strategy_count, expected_decision_rows,
@@ -242,15 +254,17 @@ export async function initializeStrategyLearningRun(
       AND (strategy_learning_runs.status<>'error'
         OR strategy_learning_runs.producer_run_id IS NOT excluded.producer_run_id)
   `).bind(
-    input.businessDate,
-    input.runId,
-    universe.producer_run_id,
-    universe.expected_candidates,
-    input.strategyCount,
-    expectedRows,
-    input.productionAuthorityIntent ? 1 : 0,
-  ).run()
-  const row = await loadStrategyLearningRun(db, input.businessDate)
+        input.businessDate,
+        input.runId,
+        universe.producer_run_id,
+        universe.expected_candidates,
+        input.strategyCount,
+        expectedRows,
+        input.productionAuthorityIntent ? 1 : 0,
+      ).run()
+      return loadStrategyLearningRun(db, input.businessDate)
+    },
+  )
   if (!row) throw new Error(`strategy_learning_run_init_failed:${input.businessDate}`)
   return row
 }
@@ -290,7 +304,12 @@ export async function resumeRepairedStrategyLearningRun(
   if (coverage && !(coverage.expectedCandidates > 0 && coverage.strategyCount > 0)) {
     throw new Error(`strategy_learning_repair_coverage_invalid:${input.businessDate}`)
   }
-  await db.batch([
+  const row = await withDomainTransaction(
+    db,
+    'ops',
+    [advisoryLock('ops', `ops:strategy_learning_stage:${input.businessDate}`)],
+    async () => {
+      await db.batch([
     db.prepare(`UPDATE strategy_learning_runs SET status='queued',last_error=NULL,
       policy_closure_reason=?,updated_at=CURRENT_TIMESTAMP,
       expected_candidates=COALESCE(?,expected_candidates),strategy_count=COALESCE(?,strategy_count),
@@ -320,8 +339,10 @@ export async function resumeRepairedStrategyLearningRun(
           AND l.canonical_run_id=pipeline_stage_runs.canonical_run_id AND l.status='queued'
           AND l.policy_closure_reason=?)
     `).bind(input.businessDate,input.canonicalRunId,receipt),
-  ])
-  const row = await loadStrategyLearningRun(db,input.businessDate)
+      ])
+      return loadStrategyLearningRun(db,input.businessDate)
+    },
+  )
   return row?.canonical_run_id === input.canonicalRunId && row?.status === 'queued'
     && row?.policy_closure_reason === receipt
 }
@@ -550,7 +571,11 @@ export async function markStrategyLearningRunFinalized(
   db: D1Database,
   input: StrategyLearningLeaseIdentity,
 ): Promise<boolean> {
-  const row = await db.prepare(`
+  const row = await withDomainTransaction(
+    db,
+    'ops',
+    [advisoryLock('ops', `ops:strategy_learning_stage:${input.businessDate}`)],
+    () => db.prepare(`
     UPDATE strategy_learning_runs
        SET status='success', completed_at=CURRENT_TIMESTAMP,
            updated_at=CURRENT_TIMESTAMP, last_error=NULL
@@ -573,7 +598,8 @@ export async function markStrategyLearningRunFinalized(
             AND p.status IN ('running', 'waiting', 'success')
        )
     RETURNING 1 AS finalized
-  `).bind(input.businessDate, input.canonicalRunId, input.leaseOwner).first<{ finalized: number }>()
+  `).bind(input.businessDate, input.canonicalRunId, input.leaseOwner).first<{ finalized: number }>(),
+  )
   return Number(row?.finalized ?? 0) === 1
 }
 
@@ -656,6 +682,11 @@ export async function closeStrategyLearningPostVerifyStage(
               )
             )`
 
+  return withDomainTransaction(
+    db,
+    'ops',
+    [advisoryLock('ops', `ops:strategy_learning_stage:${input.businessDate}`)],
+    async () => {
   const alreadyClosed = await db.prepare(`
     SELECT 1 AS closed
       FROM pipeline_stage_runs
@@ -691,6 +722,8 @@ export async function closeStrategyLearningPostVerifyStage(
     RETURNING 1 AS closed
   `).bind(input.businessDate, input.canonicalRunId).first<{ closed: number }>()
   return Number(row?.closed ?? 0) === 1
+    },
+  )
 }
 
 export async function hasStrategyLearningPostVerifyAuthority(
@@ -713,7 +746,11 @@ export async function adoptStrategyLearningPostVerifyAuthority(
   db: D1Database,
   input: Pick<StrategyLearningLeaseIdentity, 'businessDate' | 'canonicalRunId'>,
 ): Promise<boolean> {
-  const row = await db.prepare(`
+  const row = await withDomainTransaction(
+    db,
+    'ops',
+    [advisoryLock('ops', `ops:strategy_learning_stage:${input.businessDate}`)],
+    () => db.prepare(`
     UPDATE strategy_learning_runs
        SET canonical_run_id=?, last_error=NULL, updated_at=CURRENT_TIMESTAMP
      WHERE business_date=?
@@ -739,7 +776,8 @@ export async function adoptStrategyLearningPostVerifyAuthority(
     input.businessDate,
     input.canonicalRunId,
     input.canonicalRunId,
-  ).first<{ adopted: number }>()
+  ).first<{ adopted: number }>(),
+  )
   return Number(row?.adopted ?? 0) === 1
 }
 
@@ -748,7 +786,11 @@ export async function reclaimStrategyLearningFinalizedLease(
   input: StrategyLearningLeaseIdentity & { leaseSeconds?: number },
 ): Promise<boolean> {
   const modifier = `+${Math.max(30, Math.floor(input.leaseSeconds ?? STRATEGY_LEARNING_LEASE_SECONDS))} seconds`
-  const row = await db.prepare(`
+  const row = await withDomainTransaction(
+    db,
+    'ops',
+    [advisoryLock('ops', `ops:strategy_learning_stage:${input.businessDate}`)],
+    () => db.prepare(`
     UPDATE strategy_learning_runs
        SET lease_expires_at=datetime('now', ?), updated_at=CURRENT_TIMESTAMP
      WHERE business_date=? AND canonical_run_id=?
@@ -770,7 +812,8 @@ export async function reclaimStrategyLearningFinalizedLease(
     input.businessDate,
     input.canonicalRunId,
     input.leaseOwner,
-  ).first<{ reclaimed: number }>()
+  ).first<{ reclaimed: number }>(),
+  )
   return Number(row?.reclaimed ?? 0) === 1
 }
 
@@ -778,7 +821,11 @@ export async function releaseStrategyLearningFinalizedLease(
   db: D1Database,
   input: StrategyLearningLeaseIdentity,
 ): Promise<boolean> {
-  const row = await db.prepare(`
+  const row = await withDomainTransaction(
+    db,
+    'ops',
+    [advisoryLock('ops', `ops:strategy_learning_stage:${input.businessDate}`)],
+    () => db.prepare(`
     UPDATE strategy_learning_runs
        SET lease_owner=NULL, lease_expires_at=NULL, updated_at=CURRENT_TIMESTAMP
      WHERE business_date=? AND canonical_run_id=?
@@ -793,7 +840,8 @@ export async function releaseStrategyLearningFinalizedLease(
             AND p.status IN ('running', 'waiting', 'success')
        )
     RETURNING 1 AS released
-  `).bind(input.businessDate, input.canonicalRunId, input.leaseOwner).first<{ released: number }>()
+  `).bind(input.businessDate, input.canonicalRunId, input.leaseOwner).first<{ released: number }>(),
+  )
   return Number(row?.released ?? 0) === 1
 }
 

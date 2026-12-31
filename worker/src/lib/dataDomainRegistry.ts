@@ -1,5 +1,6 @@
 import type { Bindings } from '../types'
 import { scopedPaperDatabase } from './paperExecutionScope'
+import { resolvePgD1AdapterForDomain } from './pgD1Adapter'
 import { dataDomainControlPlaneDatabase, requireLegacyDatabase, requireLegacyShadowSource } from './legacyDatabase'
 
 export type DataDomain = 'core' | 'market' | 'learning' | 'ops' | 'execution' | 'paper' | 'research'
@@ -526,7 +527,7 @@ export function dependentTablesForDataDomainShadowBackfill(
     ))
 }
 
-function domainBindings(env: Pick<Bindings, 'DB'> & Partial<Bindings>): Partial<Record<DataDomain, D1Database | undefined>> {
+function domainBindings(env: Partial<Bindings>): Partial<Record<DataDomain, D1Database | undefined>> {
   return {
     core: env.CORE_DB,
     market: env.MARKET_DB,
@@ -576,18 +577,34 @@ export function resolveDataDomainRoute(input: {
 }
 
 export function shadowDatabaseForDataDomain(
-  env: Pick<Bindings, 'DB'> & Partial<Bindings>,
+  env: Partial<Bindings>,
   domain: DataDomain,
 ): D1Database | null {
-  return domainBindings(env)[domain] ?? null
+  // Paper sandbox: same private database as databaseForDataDomain, never the raw production binding.
+  const scoped = scopedPaperDatabase(env, domain)
+  if (scoped) return scoped
+  // Same routing as databaseForDataDomain: after a domain moves to PG its D1 copy is stale.
+  return resolvePgD1AdapterForDomain(env, domain) ?? domainBindings(env)[domain] ?? null
+}
+
+/**
+ * SPEC §8.3 / Card #1044: D1-pinned OPS handle for `pg_mirror_outbox_v1`, which stays in D1
+ * permanently as the dual-write outbox even after the `ops` domain routes to PostgreSQL.
+ * Never resolves a `PgD1Adapter`.
+ */
+export function d1MirrorOutboxDatabase(env: Partial<Bindings>): D1Database | undefined {
+  return domainBindings(env).ops
 }
 
 export function databaseForDataDomain(
   env: Pick<Bindings, 'DB'> & Partial<Bindings>,
   domain: DataDomain,
+  entryHint?: string,
 ): D1Database {
   const scoped = scopedPaperDatabase(env, domain)
   if (scoped) return scoped
+  const pgAdapter = resolvePgD1AdapterForDomain(env, domain, entryHint)
+  if (pgAdapter) return pgAdapter
   const bindings = domainBindings(env)
   const active = activeDataDomains(env)
   const route = resolveDataDomainRoute({

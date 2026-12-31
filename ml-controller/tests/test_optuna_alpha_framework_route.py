@@ -570,3 +570,25 @@ def test_ga_commit_fails_closed_when_frozen_shadow_enrollment_is_missing(monkeyp
         )
     else:
         raise AssertionError("GA closure must fail without frozen shadow enrollment")
+
+
+def test_s12_route_binds_dates_in_placeholder_order(monkeypatch):
+    calls: list = []
+    monkeypatch.setitem(
+        sys.modules, "optuna_s12_smcvwap_tw",
+        types.SimpleNamespace(search_s12_smcvwap_tw=lambda rows, n_trials: {}),
+    )
+    monkeypatch.setattr(
+        optuna, "LEARNING_D1_CLIENT",
+        SimpleNamespace(query=lambda sql, params=None: calls.append((" ".join(sql.split()), params)) or []),
+    )
+    # `_contract_meta("s12_smcvwap_tw")` raises TypeError today (keyword-only arguments); it is not what this test is about.
+    monkeypatch.setattr(optuna, "_contract_meta", lambda *args, **kwargs: {})
+    low, high = "2027-01-01", "2027-03-31"
+    for start, end in ((None, None), (low, high), (low, None), (None, high)):
+        optuna.run_s12_smcvwap_tw(optuna.OptunaReq(start_date=start, end_date=end))
+        sql, params = calls[-1]
+        assert params == [value for value in (start, end) if value]
+        assert ("trade_date >= ?" in sql) == bool(start) and ("date('now', '-180 days')" in sql) == (not start)
+        assert ("trade_date <= ?" in sql) == bool(end)
+        assert "2027" not in sql

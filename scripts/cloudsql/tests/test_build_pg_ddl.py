@@ -409,7 +409,8 @@ class TestBuildPgDdl(unittest.TestCase):
                 total_excluded_r17 += 1
             if dom == "learning":
                 self.assertIn('"idx_canonical_selection_outcomes_v1_strategy_join"', i_sql)
-                self.assertNotIn('"idx_strategy_decision_log_ref_v2_pending"', i_sql)
+                # Card #798 PR-C (G4): idx_strategy_decision_log_ref_v2_pending restored (removed from s1_exclusions.json)
+                self.assertIn('"idx_strategy_decision_log_ref_v2_pending"', i_sql)
                 # F1 real schema check: s12_replay_cold_batches_v1 deferred FK!
                 self.assertIn(
                     'ALTER TABLE "learning"."s12_replay_cold_batches_v1" ADD CONSTRAINT "s12_replay_cold_batches_v1_fk1" '

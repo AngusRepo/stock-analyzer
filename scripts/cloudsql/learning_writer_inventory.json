@@ -1128,7 +1128,7 @@
     },
     {
       "file": "ml-controller/services/learning_write_outbox.py",
-      "line": 518,
+      "line": 525,
       "verb": "INSERT INTO",
       "table": "paired_nav_cold_views_v1",
       "context": "C1/C2",
@@ -1146,7 +1146,7 @@
     },
     {
       "file": "ml-controller/services/learning_write_outbox.py",
-      "line": 556,
+      "line": 563,
       "verb": "INSERT INTO",
       "table": "paired_nav_cold_objects_v1",
       "context": "C1/C2",
@@ -1163,7 +1163,7 @@
     },
     {
       "file": "ml-controller/services/learning_write_outbox.py",
-      "line": 582,
+      "line": 589,
       "verb": "INSERT INTO",
       "table": "paired_nav_frozen_manifests_v1",
       "context": "C1/C2",
@@ -1180,7 +1180,7 @@
     },
     {
       "file": "ml-controller/services/learning_write_outbox.py",
-      "line": 620,
+      "line": 627,
       "verb": "INSERT INTO",
       "table": "paired_nav_daily_journal_v1",
       "context": "C1/C2",
@@ -1197,7 +1197,7 @@
     },
     {
       "file": "ml-controller/services/learning_write_outbox.py",
-      "line": 773,
+      "line": 782,
       "verb": "DELETE FROM",
       "table": "predictions",
       "context": "C1/C2",
@@ -1212,7 +1212,7 @@
     },
     {
       "file": "ml-controller/services/learning_write_outbox.py",
-      "line": 780,
+      "line": 789,
       "verb": "DELETE FROM",
       "table": "predictions",
       "context": "C1/C2",
@@ -1244,7 +1244,7 @@
     },
     {
       "file": "ml-controller/services/model_artifact_registry.py",
-      "line": 3021,
+      "line": 3028,
       "verb": "UPDATE",
       "table": "model_artifact_registry",
       "context": "C1/C2",
@@ -1261,7 +1261,7 @@
     },
     {
       "file": "ml-controller/services/model_artifact_registry.py",
-      "line": 3047,
+      "line": 3054,
       "verb": "UPDATE",
       "table": "model_artifact_registry",
       "context": "C1/C2",
@@ -1278,7 +1278,7 @@
     },
     {
       "file": "ml-controller/services/model_artifact_registry.py",
-      "line": 3062,
+      "line": 3069,
       "verb": "INSERT INTO",
       "table": "model_champion_pointers",
       "context": "C1/C2",
@@ -1296,7 +1296,7 @@
     },
     {
       "file": "ml-controller/services/model_artifact_registry.py",
-      "line": 3093,
+      "line": 3100,
       "verb": "UPDATE",
       "table": "model_champion_history",
       "context": "C1/C2",
@@ -1311,7 +1311,7 @@
     },
     {
       "file": "ml-controller/services/model_artifact_registry.py",
-      "line": 3101,
+      "line": 3108,
       "verb": "INSERT INTO",
       "table": "model_champion_history",
       "context": "C1/C2",
@@ -1328,7 +1328,7 @@
     },
     {
       "file": "ml-controller/services/model_artifact_registry.py",
-      "line": 3737,
+      "line": 3744,
       "verb": "INSERT INTO",
       "table": "model_champion_pointers",
       "context": "C1/C2",
@@ -1346,7 +1346,7 @@
     },
     {
       "file": "ml-controller/services/model_artifact_registry.py",
-      "line": 3750,
+      "line": 3757,
       "verb": "INSERT INTO",
       "table": "model_champion_history",
       "context": "C1/C2",
@@ -1361,7 +1361,7 @@
     },
     {
       "file": "ml-controller/services/model_artifact_registry.py",
-      "line": 3773,
+      "line": 3780,
       "verb": "UPDATE",
       "table": "model_artifact_registry",
       "context": "C1/C2",
@@ -1378,7 +1378,7 @@
     },
     {
       "file": "ml-controller/services/model_artifact_registry.py",
-      "line": 3775,
+      "line": 3782,
       "verb": "UPDATE",
       "table": "model_artifact_registry",
       "context": "C1/C2",
@@ -1395,7 +1395,7 @@
     },
     {
       "file": "ml-controller/services/model_artifact_registry.py",
-      "line": 3783,
+      "line": 3790,
       "verb": "UPDATE",
       "table": "model_artifact_registry",
       "context": "C1/C2",
@@ -1412,7 +1412,7 @@
     },
     {
       "file": "ml-controller/services/model_artifact_registry.py",
-      "line": 3788,
+      "line": 3795,
       "verb": "UPDATE",
       "table": "model_champion_history",
       "context": "C1/C2",
@@ -1427,7 +1427,7 @@
     },
     {
       "file": "ml-controller/services/model_artifact_registry.py",
-      "line": 3793,
+      "line": 3800,
       "verb": "INSERT INTO",
       "table": "active8_ensemble_pointer_v1",
       "context": "C1/C2",
@@ -1445,7 +1445,7 @@
     },
     {
       "file": "ml-controller/services/model_artifact_registry.py",
-      "line": 3805,
+      "line": 3812,
       "verb": "UPDATE",
       "table": "active8_ensemble_artifacts_v1",
       "context": "C1/C2",
@@ -1462,7 +1462,7 @@
     },
     {
       "file": "ml-controller/services/model_artifact_registry.py",
-      "line": 3807,
+      "line": 3814,
       "verb": "UPDATE",
       "table": "active8_ensemble_artifacts_v1",
       "context": "C1/C2",
@@ -1479,7 +1479,7 @@
     },
     {
       "file": "ml-controller/services/model_artifact_registry.py",
-      "line": 3810,
+      "line": 3817,
       "verb": "UPDATE",
       "table": "active8_ensemble_artifacts_v1",
       "context": "C1/C2",
@@ -1823,7 +1823,7 @@
     },
     {
       "file": "ml-controller/services/recommendation_service.py",
-      "line": 5055,
+      "line": 5068,
       "verb": "DELETE FROM",
       "table": "predictions",
       "context": "C1/C2",
@@ -1838,7 +1838,7 @@
     },
     {
       "file": "ml-controller/services/recommendation_service.py",
-      "line": 5060,
+      "line": 5073,
       "verb": "DELETE FROM",
       "table": "predictions",
       "context": "C1/C2",
@@ -1853,7 +1853,7 @@
     },
     {
       "file": "ml-controller/services/recommendation_service.py",
-      "line": 5804,
+      "line": 5839,
       "verb": "INSERT INTO",
       "table": "predictions",
       "context": "C1/C2",
@@ -1949,7 +1949,7 @@
     },
     {
       "file": "ml-controller/services/verify_service.py",
-      "line": 591,
+      "line": 592,
       "verb": "UPDATE",
       "table": "predictions",
       "context": "C1/C2",
@@ -1964,7 +1964,7 @@
     },
     {
       "file": "ml-controller/services/verify_service.py",
-      "line": 850,
+      "line": 853,
       "verb": "INSERT INTO",
       "table": "model_accuracy",
       "context": "C1/C2",
@@ -1982,7 +1982,7 @@
     },
     {
       "file": "ml-controller/services/verify_service.py",
-      "line": 1000,
+      "line": 1003,
       "verb": "INSERT INTO",
       "table": "trade_performance",
       "context": "C1/C2",
@@ -2384,7 +2384,7 @@
     },
     {
       "file": "worker/src/lib/datasetSnapshots.ts",
-      "line": 243,
+      "line": 292,
       "verb": "INSERT OR REPLACE INTO",
       "table": "dataset_snapshots",
       "context": "W1+APST",
@@ -2417,7 +2417,7 @@
     },
     {
       "file": "worker/src/lib/expectedReturnServingRegistry.ts",
-      "line": 477,
+      "line": 478,
       "verb": "INSERT INTO",
       "table": "expected_return_artifact_payloads",
       "context": "W1",
@@ -2435,7 +2435,7 @@
     },
     {
       "file": "worker/src/lib/expectedReturnServingRegistry.ts",
-      "line": 496,
+      "line": 497,
       "verb": "UPDATE",
       "table": "model_artifact_registry",
       "context": "W1",
@@ -2452,7 +2452,7 @@
     },
     {
       "file": "worker/src/lib/expectedReturnServingRegistry.ts",
-      "line": 503,
+      "line": 504,
       "verb": "UPDATE",
       "table": "model_artifact_registry",
       "context": "W1",
@@ -2469,7 +2469,7 @@
     },
     {
       "file": "worker/src/lib/expectedReturnServingRegistry.ts",
-      "line": 512,
+      "line": 513,
       "verb": "INSERT INTO",
       "table": "model_champion_pointers",
       "context": "W1",
@@ -2487,7 +2487,7 @@
     },
     {
       "file": "worker/src/lib/expectedReturnServingRegistry.ts",
-      "line": 532,
+      "line": 533,
       "verb": "INSERT INTO",
       "table": "expected_return_owner_state_v2",
       "context": "W1",
@@ -2505,7 +2505,7 @@
     },
     {
       "file": "worker/src/lib/expectedReturnServingRegistry.ts",
-      "line": 545,
+      "line": 546,
       "verb": "UPDATE",
       "table": "model_champion_history",
       "context": "W1",
@@ -2522,7 +2522,7 @@
     },
     {
       "file": "worker/src/lib/expectedReturnServingRegistry.ts",
-      "line": 550,
+      "line": 551,
       "verb": "INSERT OR IGNORE INTO",
       "table": "model_champion_history",
       "context": "W1",
@@ -2626,7 +2626,7 @@
     },
     {
       "file": "worker/src/lib/learningReleasedDateFloor.ts",
-      "line": 70,
+      "line": 72,
       "verb": "INSERT INTO",
       "table": "learning_retention_releases_v1",
       "context": "W1+AS",
@@ -2675,7 +2675,7 @@
     },
     {
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 270,
+      "line": 271,
       "verb": "INSERT INTO",
       "table": "strategy_redundancy_artifacts_v1",
       "context": "W1+S",
@@ -2711,7 +2711,7 @@
     },
     {
       "file": "worker/src/lib/opbNavPublication.ts",
-      "line": 220,
+      "line": 221,
       "verb": "UPDATE",
       "table": "model_artifact_registry",
       "context": "W1",
@@ -2728,7 +2728,7 @@
     },
     {
       "file": "worker/src/lib/opbNavPublication.ts",
-      "line": 222,
+      "line": 223,
       "verb": "UPDATE",
       "table": "model_artifact_registry",
       "context": "W1",
@@ -2745,7 +2745,7 @@
     },
     {
       "file": "worker/src/lib/opbNavPublication.ts",
-      "line": 225,
+      "line": 226,
       "verb": "INSERT INTO",
       "table": "model_champion_pointers",
       "context": "W1",
@@ -2763,7 +2763,7 @@
     },
     {
       "file": "worker/src/lib/opbNavPublication.ts",
-      "line": 233,
+      "line": 234,
       "verb": "UPDATE",
       "table": "model_champion_history",
       "context": "W1",
@@ -2780,7 +2780,7 @@
     },
     {
       "file": "worker/src/lib/opbNavPublication.ts",
-      "line": 234,
+      "line": 235,
       "verb": "INSERT INTO",
       "table": "model_champion_history",
       "context": "W1",
@@ -2797,7 +2797,7 @@
     },
     {
       "file": "worker/src/lib/opbNavRetirement.ts",
-      "line": 253,
+      "line": 254,
       "verb": "UPDATE",
       "table": "model_champion_history",
       "context": "W1",
@@ -2812,7 +2812,7 @@
     },
     {
       "file": "worker/src/lib/opbNavRetirement.ts",
-      "line": 255,
+      "line": 256,
       "verb": "INSERT INTO",
       "table": "model_champion_history",
       "context": "W1",
@@ -2827,7 +2827,7 @@
     },
     {
       "file": "worker/src/lib/opbNavRetirement.ts",
-      "line": 259,
+      "line": 260,
       "verb": "UPDATE",
       "table": "model_artifact_registry",
       "context": "W1",
@@ -2844,7 +2844,7 @@
     },
     {
       "file": "worker/src/lib/opbNavRetirement.ts",
-      "line": 262,
+      "line": 263,
       "verb": "DELETE FROM",
       "table": "model_champion_pointers",
       "context": "W1",
@@ -3198,7 +3198,7 @@
     },
     {
       "file": "worker/src/lib/retentionSourceRelease.ts",
-      "line": 27,
+      "line": 40,
       "verb": "INSERT INTO",
       "table": "meta_shadow_cold_stats_v1",
       "context": "W1",
@@ -4043,7 +4043,7 @@
     },
     {
       "file": "worker/src/lib/strategyAtomicNavAdoption.ts",
-      "line": 123,
+      "line": 124,
       "verb": "UPDATE",
       "table": "strategy_spec_registry",
       "context": "W1",
@@ -4060,7 +4060,7 @@
     },
     {
       "file": "worker/src/lib/strategyAtomicNavAdoption.ts",
-      "line": 126,
+      "line": 127,
       "verb": "UPDATE",
       "table": "strategy_spec_registry",
       "context": "W1",
@@ -4077,7 +4077,7 @@
     },
     {
       "file": "worker/src/lib/strategyAtomicNavAdoption.ts",
-      "line": 139,
+      "line": 140,
       "verb": "INSERT INTO",
       "table": "strategy_atomic_nav_adoptions_v1",
       "context": "W1",
@@ -4193,7 +4193,7 @@
     },
     {
       "file": "worker/src/lib/strategyLearning.ts",
-      "line": 1141,
+      "line": 1142,
       "verb": "INSERT INTO",
       "table": "strategy_spec_registry",
       "context": "W1+AS",
@@ -4210,7 +4210,7 @@
     },
     {
       "file": "worker/src/lib/strategyLearning.ts",
-      "line": 1225,
+      "line": 1226,
       "verb": "UPDATE",
       "table": "strategy_spec_registry",
       "context": "W1+AS",
@@ -4225,7 +4225,7 @@
     },
     {
       "file": "worker/src/lib/strategyLearning.ts",
-      "line": 1247,
+      "line": 1248,
       "verb": "UPDATE",
       "table": "strategy_spec_registry",
       "context": "W1+AS",
@@ -4242,7 +4242,7 @@
     },
     {
       "file": "worker/src/lib/strategyLearning.ts",
-      "line": 1892,
+      "line": 1893,
       "verb": "INSERT OR IGNORE INTO",
       "table": "strategy_candidate_contexts",
       "context": "W1+AS",
@@ -4259,7 +4259,7 @@
     },
     {
       "file": "worker/src/lib/strategyLearning.ts",
-      "line": 1941,
+      "line": 1944,
       "verb": "INSERT INTO",
       "table": "strategy_decision_log",
       "context": "W1+AS",
@@ -4276,7 +4276,7 @@
     },
     {
       "file": "worker/src/lib/strategyLearning.ts",
-      "line": 2340,
+      "line": 2343,
       "verb": "UPDATE",
       "table": "strategy_learning_daily_stats",
       "context": "W1+AS",
@@ -4291,7 +4291,7 @@
     },
     {
       "file": "worker/src/lib/strategyLearning.ts",
-      "line": 2347,
+      "line": 2350,
       "verb": "INSERT INTO",
       "table": "strategy_learning_daily_stats",
       "context": "W1+AS",
@@ -4309,7 +4309,7 @@
     },
     {
       "file": "worker/src/lib/strategyLearning.ts",
-      "line": 2383,
+      "line": 2386,
       "verb": "INSERT INTO",
       "table": "strategy_learning_daily_stats",
       "context": "W1+AS",
@@ -4326,7 +4326,7 @@
     },
     {
       "file": "worker/src/lib/strategyLearning.ts",
-      "line": 2441,
+      "line": 2444,
       "verb": "INSERT INTO",
       "table": "strategy_learning_head",
       "context": "W1+AS",
@@ -4343,7 +4343,7 @@
     },
     {
       "file": "worker/src/lib/strategyLearning.ts",
-      "line": 2675,
+      "line": 2678,
       "verb": "INSERT INTO",
       "table": "strategy_reward_ledger",
       "context": "W1+AS",
@@ -4360,7 +4360,7 @@
     },
     {
       "file": "worker/src/lib/strategyLearning.ts",
-      "line": 3012,
+      "line": 3015,
       "verb": "INSERT INTO",
       "table": "strategy_decision_log",
       "context": "W1+AS",
@@ -4377,7 +4377,7 @@
     },
     {
       "file": "worker/src/lib/strategyLearning.ts",
-      "line": 3548,
+      "line": 3555,
       "verb": "DELETE FROM",
       "table": "strategy_reward_ledger",
       "context": "W1+AS",
@@ -4392,7 +4392,7 @@
     },
     {
       "file": "worker/src/lib/strategyLearning.ts",
-      "line": 3558,
+      "line": 3565,
       "verb": "UPDATE",
       "table": "strategy_learning_daily_stats",
       "context": "W1+AS",
@@ -4409,7 +4409,7 @@
     },
     {
       "file": "worker/src/lib/strategyLearning.ts",
-      "line": 3822,
+      "line": 3829,
       "verb": "INSERT INTO",
       "table": "strategy_policy_state",
       "context": "W1+AS",
@@ -4427,7 +4427,7 @@
     },
     {
       "file": "worker/src/lib/strategyLearning.ts",
-      "line": 3850,
+      "line": 3857,
       "verb": "INSERT INTO",
       "table": "strategy_adaptive_policy_history_v2",
       "context": "W1+AS",
@@ -4444,7 +4444,7 @@
     },
     {
       "file": "worker/src/lib/strategyLearning.ts",
-      "line": 4948,
+      "line": 4960,
       "verb": "INSERT INTO",
       "table": "strategy_evidence_rebuild_runs_v5",
       "context": "W1+AS",
@@ -4462,7 +4462,7 @@
     },
     {
       "file": "worker/src/lib/strategyLearning.ts",
-      "line": 5286,
+      "line": 5299,
       "verb": "UPDATE",
       "table": "strategy_label_matrix_v4",
       "context": "W1+AS",
@@ -4479,7 +4479,7 @@
     },
     {
       "file": "worker/src/lib/strategyLearning.ts",
-      "line": 5312,
+      "line": 5325,
       "verb": "UPDATE",
       "table": "selection_reference_snapshots_v1",
       "context": "W1+AS",
@@ -4494,7 +4494,7 @@
     },
     {
       "file": "worker/src/lib/strategyLearning.ts",
-      "line": 5438,
+      "line": 5452,
       "verb": "UPDATE",
       "table": "strategy_decision_log",
       "context": "W1+AS",
@@ -4511,7 +4511,7 @@
     },
     {
       "file": "worker/src/lib/strategyLearning.ts",
-      "line": 5664,
+      "line": 5678,
       "verb": "UPDATE",
       "table": "strategy_evidence_rebuild_runs_v5",
       "context": "W1+AS",
@@ -4528,7 +4528,7 @@
     },
     {
       "file": "worker/src/lib/strategyLearning.ts",
-      "line": 5704,
+      "line": 5718,
       "verb": "UPDATE",
       "table": "strategy_evidence_rebuild_runs_v5",
       "context": "W1+AS",
@@ -4545,7 +4545,7 @@
     },
     {
       "file": "worker/src/lib/strategyLearningCutoverContinuity.ts",
-      "line": 282,
+      "line": 283,
       "verb": "UPDATE",
       "table": "selection_reference_snapshots_v1",
       "context": "W1",
@@ -4560,7 +4560,7 @@
     },
     {
       "file": "worker/src/lib/strategyMarginalEdgeV4.ts",
-      "line": 1463,
+      "line": 1466,
       "verb": "INSERT INTO",
       "table": "strategy_marginal_edge_runs_v4",
       "context": "W1+AS",
@@ -4577,7 +4577,7 @@
     },
     {
       "file": "worker/src/lib/strategyMarginalEdgeV4.ts",
-      "line": 1544,
+      "line": 1547,
       "verb": "INSERT INTO",
       "table": "strategy_marginal_edge_v4",
       "context": "W1+AS",
@@ -4594,7 +4594,7 @@
     },
     {
       "file": "worker/src/lib/strategyMarginalEdgeV4.ts",
-      "line": 1592,
+      "line": 1595,
       "verb": "INSERT INTO",
       "table": "strategy_marginal_edge_dates_v4",
       "context": "W1+AS",
@@ -4611,7 +4611,7 @@
     },
     {
       "file": "worker/src/lib/strategyMarginalEdgeV4.ts",
-      "line": 1622,
+      "line": 1626,
       "verb": "INSERT INTO",
       "table": "strategy_replacement_decisions_v5",
       "context": "W1+AS",
@@ -4628,7 +4628,7 @@
     },
     {
       "file": "worker/src/lib/strategyMarginalEdgeV4.ts",
-      "line": 1688,
+      "line": 1694,
       "verb": "INSERT INTO",
       "table": "strategy_replacement_cutover_guards_v5",
       "context": "W1+AS",
@@ -4645,7 +4645,7 @@
     },
     {
       "file": "worker/src/lib/strategyMarginalEdgeV4.ts",
-      "line": 1707,
+      "line": 1713,
       "verb": "UPDATE",
       "table": "strategy_spec_registry",
       "context": "W1+AS",
@@ -4662,7 +4662,7 @@
     },
     {
       "file": "worker/src/lib/strategyMarginalEdgeV4.ts",
-      "line": 1715,
+      "line": 1721,
       "verb": "UPDATE",
       "table": "strategy_spec_registry",
       "context": "W1+AS",
@@ -4679,7 +4679,7 @@
     },
     {
       "file": "worker/src/lib/strategyMarginalEdgeV4.ts",
-      "line": 1723,
+      "line": 1729,
       "verb": "INSERT INTO",
       "table": "strategy_replacement_cutover_guards_v5",
       "context": "W1+AS",
@@ -4696,7 +4696,7 @@
     },
     {
       "file": "worker/src/lib/strategyMarginalEdgeV4.ts",
-      "line": 1743,
+      "line": 1749,
       "verb": "INSERT INTO",
       "table": "strategy_replacement_cutover_guards_v5",
       "context": "W1+AS",
@@ -4713,7 +4713,7 @@
     },
     {
       "file": "worker/src/lib/strategyMarginalEdgeV4.ts",
-      "line": 1756,
+      "line": 1762,
       "verb": "INSERT INTO",
       "table": "strategy_marginal_edge_head_v4",
       "context": "W1+AS",
@@ -4731,7 +4731,7 @@
     },
     {
       "file": "worker/src/lib/strategyMarginalEdgeV4.ts",
-      "line": 1795,
+      "line": 1770,
       "verb": "UPDATE",
       "table": "strategy_marginal_edge_runs_v4",
       "context": "W1+AS",
@@ -4746,7 +4746,7 @@
     },
     {
       "file": "worker/src/lib/strategyMarginalEdgeV4.ts",
-      "line": 1804,
+      "line": 1803,
       "verb": "UPDATE",
       "table": "strategy_marginal_edge_runs_v4",
       "context": "W1+AS",
@@ -4969,7 +4969,7 @@
     },
     {
       "file": "worker/src/lib/strategyRouteNavAdoption.ts",
-      "line": 208,
+      "line": 209,
       "verb": "INSERT INTO",
       "table": "strategy_route_calibration_runs_v1",
       "context": "W1",
@@ -4984,7 +4984,7 @@
     },
     {
       "file": "worker/src/lib/strategyRouteNavAdoption.ts",
-      "line": 212,
+      "line": 213,
       "verb": "INSERT INTO",
       "table": "strategy_route_calibration_head_v1",
       "context": "W1",
@@ -5096,7 +5096,7 @@
     },
     {
       "file": "worker/src/routes/other.ts",
-      "line": 2657,
+      "line": 2666,
       "verb": "INSERT INTO",
       "table": "predictions",
       "context": "W1",
@@ -5115,7 +5115,7 @@
   "dynamic_writers": [
     {
       "file": "ml-controller/pg_mirror/apply.py",
-      "line": 1463,
+      "line": 1464,
       "verb": "INSERT INTO",
       "expr": "{MIRROR_SCHEMA}",
       "context": "OTHER",
@@ -5131,7 +5131,7 @@
     },
     {
       "file": "ml-controller/pg_mirror/apply.py",
-      "line": 1489,
+      "line": 1490,
       "verb": "INSERT INTO",
       "expr": "{MIRROR_SCHEMA}",
       "context": "OTHER",
@@ -5147,7 +5147,7 @@
     },
     {
       "file": "ml-controller/pg_mirror/apply.py",
-      "line": 1508,
+      "line": 1509,
       "verb": "INSERT INTO",
       "expr": "{MIRROR_SCHEMA}",
       "context": "OTHER",
@@ -5163,7 +5163,7 @@
     },
     {
       "file": "ml-controller/pg_mirror/apply.py",
-      "line": 1539,
+      "line": 1540,
       "verb": "INSERT INTO",
       "expr": "{MIRROR_SCHEMA}",
       "context": "OTHER",
@@ -5179,7 +5179,7 @@
     },
     {
       "file": "ml-controller/pg_mirror/apply.py",
-      "line": 1554,
+      "line": 1555,
       "verb": "INSERT INTO",
       "expr": "{quoted_table}",
       "context": "OTHER",
@@ -5195,7 +5195,7 @@
     },
     {
       "file": "ml-controller/pg_mirror/apply.py",
-      "line": 1560,
+      "line": 1561,
       "verb": "INSERT INTO",
       "expr": "{quoted_table}",
       "context": "OTHER",
@@ -5211,7 +5211,7 @@
     },
     {
       "file": "ml-controller/pg_mirror/apply.py",
-      "line": 1588,
+      "line": 1589,
       "verb": "INSERT INTO",
       "expr": "{MIRROR_SCHEMA}",
       "context": "OTHER",
@@ -5227,7 +5227,7 @@
     },
     {
       "file": "ml-controller/pg_mirror/apply.py",
-      "line": 1605,
+      "line": 1606,
       "verb": "INSERT INTO",
       "expr": "{MIRROR_SCHEMA}",
       "context": "OTHER",
@@ -5243,7 +5243,7 @@
     },
     {
       "file": "ml-controller/pg_mirror/apply.py",
-      "line": 1628,
+      "line": 1629,
       "verb": "UPDATE",
       "expr": "{quoted_table}",
       "context": "OTHER",
@@ -5259,7 +5259,7 @@
     },
     {
       "file": "ml-controller/pg_mirror/apply.py",
-      "line": 1664,
+      "line": 1665,
       "verb": "INSERT INTO",
       "expr": "{MIRROR_SCHEMA}",
       "context": "OTHER",
@@ -5275,7 +5275,7 @@
     },
     {
       "file": "ml-controller/pg_mirror/apply.py",
-      "line": 1674,
+      "line": 1675,
       "verb": "INSERT INTO",
       "expr": "{MIRROR_SCHEMA}",
       "context": "OTHER",
@@ -5291,7 +5291,7 @@
     },
     {
       "file": "ml-controller/pg_mirror/apply.py",
-      "line": 1692,
+      "line": 1693,
       "verb": "INSERT INTO",
       "expr": "{MIRROR_SCHEMA}",
       "context": "OTHER",
@@ -5307,7 +5307,7 @@
     },
     {
       "file": "ml-controller/pg_mirror/apply.py",
-      "line": 1712,
+      "line": 1713,
       "verb": "DELETE FROM",
       "expr": "{quoted_table}",
       "context": "OTHER",
@@ -5324,7 +5324,7 @@
     },
     {
       "file": "ml-controller/pg_mirror/apply.py",
-      "line": 1750,
+      "line": 1751,
       "verb": "INSERT INTO",
       "expr": "{MIRROR_SCHEMA}",
       "context": "OTHER",
@@ -5340,7 +5340,7 @@
     },
     {
       "file": "ml-controller/pg_mirror/apply.py",
-      "line": 1760,
+      "line": 1761,
       "verb": "INSERT INTO",
       "expr": "{MIRROR_SCHEMA}",
       "context": "OTHER",
@@ -5356,7 +5356,7 @@
     },
     {
       "file": "ml-controller/pg_mirror/apply.py",
-      "line": 1777,
+      "line": 1778,
       "verb": "INSERT INTO",
       "expr": "{MIRROR_SCHEMA}",
       "context": "OTHER",
@@ -5372,7 +5372,7 @@
     },
     {
       "file": "ml-controller/pg_mirror/apply.py",
-      "line": 1870,
+      "line": 1871,
       "verb": "INSERT INTO",
       "expr": "{MIRROR_SCHEMA}",
       "context": "OTHER",
@@ -5390,7 +5390,7 @@
     },
     {
       "file": "ml-controller/pg_mirror/apply.py",
-      "line": 1979,
+      "line": 1980,
       "verb": "INSERT INTO",
       "expr": "{MIRROR_SCHEMA}",
       "context": "OTHER",
@@ -5406,7 +5406,7 @@
     },
     {
       "file": "ml-controller/pg_mirror/apply.py",
-      "line": 2006,
+      "line": 2007,
       "verb": "INSERT INTO",
       "expr": "{MIRROR_SCHEMA}",
       "context": "OTHER",
@@ -5422,7 +5422,7 @@
     },
     {
       "file": "ml-controller/pg_mirror/apply.py",
-      "line": 2042,
+      "line": 2043,
       "verb": "INSERT INTO",
       "expr": "{MIRROR_SCHEMA}",
       "context": "OTHER",
@@ -5438,7 +5438,7 @@
     },
     {
       "file": "ml-controller/pg_mirror/apply.py",
-      "line": 2059,
+      "line": 2060,
       "verb": "INSERT INTO",
       "expr": "{MIRROR_SCHEMA}",
       "context": "OTHER",
@@ -5528,7 +5528,7 @@
     },
     {
       "file": "ml-controller/pg_mirror/outbox.py",
-      "line": 920,
+      "line": 922,
       "verb": "DELETE FROM",
       "expr": "{schema}",
       "context": "OTHER",
@@ -5694,7 +5694,7 @@
     },
     {
       "file": "ml-controller/services/native_paper_bootstrap.py",
-      "line": 131,
+      "line": 187,
       "verb": "INSERT INTO",
       "expr": "<concat>",
       "context": "C1/C2",
@@ -5988,7 +5988,7 @@
     },
     {
       "file": "worker/src/lib/artifactLifecycle.ts",
-      "line": 599,
+      "line": 657,
       "verb": "UPDATE",
       "expr": "${row.target_table}",
       "context": "W1+APST",
@@ -6002,7 +6002,7 @@
     },
     {
       "file": "worker/src/lib/auditJsonArchive.ts",
-      "line": 785,
+      "line": 786,
       "verb": "UPDATE",
       "expr": "${target.table}",
       "context": "W1",
@@ -6064,7 +6064,7 @@
     },
     {
       "file": "worker/src/lib/datasetSnapshots.ts",
-      "line": 568,
+      "line": 617,
       "verb": "DELETE FROM",
       "expr": "${spec.table}",
       "context": "W1+APST",
@@ -6106,7 +6106,7 @@
     },
     {
       "file": "worker/src/lib/opsChainStageState.ts",
-      "line": 58,
+      "line": 59,
       "verb": "INSERT INTO",
       "expr": "${STATE}",
       "context": "W1+S",
@@ -6125,7 +6125,7 @@
     },
     {
       "file": "worker/src/lib/opsChainStageState.ts",
-      "line": 80,
+      "line": 81,
       "verb": "INSERT OR IGNORE INTO",
       "expr": "${TRANSITIONS}",
       "context": "W1+S",
@@ -6141,7 +6141,7 @@
     },
     {
       "file": "worker/src/lib/opsChainStageState.ts",
-      "line": 83,
+      "line": 84,
       "verb": "UPDATE",
       "expr": "${STATE}",
       "context": "W1+S",
@@ -6155,7 +6155,7 @@
     },
     {
       "file": "worker/src/lib/opsChainStageState.ts",
-      "line": 87,
+      "line": 88,
       "verb": "UPDATE",
       "expr": "${STATE}",
       "context": "W1+S",
@@ -6169,7 +6169,7 @@
     },
     {
       "file": "worker/src/lib/opsChainStageState.ts",
-      "line": 92,
+      "line": 93,
       "verb": "UPDATE",
       "expr": "${STATE}",
       "context": "W1+S",
@@ -6183,7 +6183,7 @@
     },
     {
       "file": "worker/src/lib/opsChainStageState.ts",
-      "line": 94,
+      "line": 95,
       "verb": "UPDATE",
       "expr": "${STATE}",
       "context": "W1+S",
@@ -6197,7 +6197,7 @@
     },
     {
       "file": "worker/src/lib/opsChainStageState.ts",
-      "line": 101,
+      "line": 102,
       "verb": "UPDATE",
       "expr": "${STATE}",
       "context": "W1+S",
@@ -6211,7 +6211,7 @@
     },
     {
       "file": "worker/src/lib/opsChainStageState.ts",
-      "line": 103,
+      "line": 104,
       "verb": "INSERT OR IGNORE INTO",
       "expr": "${STATE}",
       "context": "W1+S",
@@ -6227,7 +6227,7 @@
     },
     {
       "file": "worker/src/lib/opsChainStageState.ts",
-      "line": 108,
+      "line": 109,
       "verb": "DELETE FROM",
       "expr": "${STATE}",
       "context": "W1+S",
@@ -6241,7 +6241,7 @@
     },
     {
       "file": "worker/src/lib/opsChainStageState.ts",
-      "line": 110,
+      "line": 111,
       "verb": "DELETE FROM",
       "expr": "${TRANSITIONS}",
       "context": "W1+S",
@@ -6255,7 +6255,7 @@
     },
     {
       "file": "worker/src/lib/retentionExactRows.ts",
-      "line": 70,
+      "line": 47,
       "verb": "DELETE FROM",
       "expr": "${table}",
       "context": "W1",
@@ -6291,7 +6291,7 @@
     },
     {
       "file": "worker/src/lib/retentionSourceRelease.ts",
-      "line": 93,
+      "line": 124,
       "verb": "INSERT INTO",
       "expr": "${table}",
       "context": "W1",
@@ -6410,7 +6410,7 @@
     {
       "kind": "static",
       "file": "worker/src/lib/learningReleasedDateFloor.ts",
-      "line": 70,
+      "line": 72,
       "verb": "INSERT INTO",
       "tables": [
         "learning_retention_releases_v1"
@@ -6460,7 +6460,7 @@
     {
       "kind": "static",
       "file": "worker/src/lib/retentionSourceRelease.ts",
-      "line": 27,
+      "line": 40,
       "verb": "INSERT INTO",
       "tables": [
         "meta_shadow_cold_stats_v1"
@@ -6505,7 +6505,7 @@
     {
       "kind": "dynamic",
       "file": "worker/src/lib/auditJsonArchive.ts",
-      "line": 785,
+      "line": 786,
       "verb": "UPDATE",
       "expr": "${target.table}",
       "tables": [
@@ -6516,7 +6516,7 @@
     {
       "kind": "dynamic",
       "file": "worker/src/lib/retentionExactRows.ts",
-      "line": 70,
+      "line": 47,
       "verb": "DELETE FROM",
       "expr": "${table}",
       "tables": [
@@ -6542,7 +6542,7 @@
     {
       "kind": "dynamic",
       "file": "worker/src/lib/retentionSourceRelease.ts",
-      "line": 93,
+      "line": 124,
       "verb": "INSERT INTO",
       "expr": "${table}",
       "tables": [
@@ -7739,7 +7739,7 @@
       },
       {
         "file": "worker/src/lib/retentionSourceRelease.ts",
-        "line": 93,
+        "line": 124,
         "verb": "INSERT INTO",
         "expr": "${table}",
         "resolved_learning_tables": [

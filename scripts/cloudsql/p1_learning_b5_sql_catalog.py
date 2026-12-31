@@ -1902,7 +1902,7 @@ def load_all_b5_dual_sql(repo_root: Path = REPO_ROOT) -> list[B5DualSql]:
         "learning:write:605ad1a6bce9a6ba": ("STRATEGY_MARGINAL_EDGE_GUARD_POST_INSERT_PG_SQL", static, ts_pg["sme_guard_post_pg"], False),
         "learning:write:14d273ef0c9cac62": ("STRATEGY_MARGINAL_EDGE_GUARD_PORTFOLIO_POST_INSERT_PG_SQL", static, ts_pg["sme_guard_portfolio_pg"], False),
         "learning:write:60e630fbe4e5598d": ("STRATEGY_MARGINAL_EDGE_HEAD_UPSERT_PG_SQL", static, ts_pg["sme_head_upsert_pg"], False),
-        "ops:write:8ef28618be5e87a3": ("STRATEGY_MARGINAL_EDGE_OBS_EVENT_INSERT_PG_SQL", static, ts_pg["sme_obs_insert_pg"], False),
+        "ops:write:8671d6e2b7e9674f": ("STRATEGY_MARGINAL_EDGE_OBS_EVENT_INSERT_PG_SQL", static, ts_pg["sme_obs_insert_pg"], False),
         "learning:write:12cd5e644ed1199f": ("STRATEGY_MARGINAL_EDGE_RUN_MARK_PROMOTED_PG_SQL", static, ts_pg["sme_mark_promoted_pg"], False),
         "learning:write:533eefac015bbc7e": ("STRATEGY_MARGINAL_EDGE_RUN_MARK_FAILED_PG_SQL", static, ts_pg["sme_mark_failed_pg"], False),
         "learning:read:7b6ba77bf3d9b9d9": ("STRATEGY_MARGINAL_EDGE_PROMOTED_HEAD_PG_SQL", static, ts_pg["sme_promoted_head_pg"], False),

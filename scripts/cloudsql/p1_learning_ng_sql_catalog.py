@@ -619,12 +619,12 @@ def load_ng_secondary_variants(repo_root: Path = REPO_ROOT) -> dict[str, NgDualS
             d1_sql=d1_map["learning:read:54914228a1a70370"][4]
             .replace(
                 "{EXPR}",
-                " AND m.parent_snapshot_id IN (SELECT snapshot_id FROM paired_nav_frozen_manifests_v1 "
+                " AND m.parent_snapshot_id IN ( SELECT snapshot_id FROM paired_nav_frozen_manifests_v1 "
                 "WHERE snapshot_kind='execution_pair' AND source_run_id=?)",
             )
             .replace(
                 "{scope}",
-                " AND m.parent_snapshot_id IN (SELECT snapshot_id FROM paired_nav_frozen_manifests_v1 "
+                " AND m.parent_snapshot_id IN ( SELECT snapshot_id FROM paired_nav_frozen_manifests_v1 "
                 "WHERE snapshot_kind='execution_pair' AND source_run_id=?)",
             ),
             pg_sql=journal["build_materialize_staged_receipts_pending_pg_sql"](scoped_pair=True),

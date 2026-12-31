@@ -327,6 +327,104 @@ def _recover_model_metric(
     return metric, metadata, source_path, metadata_path, source_checksum
 
 
+def _recover_challenger_metric(
+    bucket: Any,
+    *,
+    prep_prefix: str,
+    cohort_id: str,
+    fold_id: str,
+    alias: str,
+    window: dict[str, Any],
+    r33_lineage: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Verify and recover one challenger fold OOF artifact (strict lineage + split + checksum)."""
+    slug = str(alias).strip().lower()
+    version = f"{cohort_id}-{fold_id}-{slug}"
+    oof_path = f"{prep_prefix}/oof/{cohort_id}/{fold_id}/{slug}.npz"
+    from .oof_npz_safe import load_oof_npz
+
+    raw = _load_bytes(bucket, oof_path)
+    artifact_checksum = _sha256(raw)
+    artifact = load_oof_npz(raw, legacy=True)
+    required = {
+        "metadata", "rank_scores", "targets", "dates", "symbols", "markets",
+        "label_known_dates",
+    }
+    missing = sorted(required - set(artifact))
+    if missing:
+        raise ValueError(
+            f"oof_artifact_recovery_arrays_missing:{fold_id}:{alias}:{','.join(missing)}"
+        )
+    artifact_metadata = json.loads(str(artifact["metadata"].item()))
+    expected = {
+        "schema_version": OOF_PREDICTION_SCHEMA_VERSION,
+        "generation_mode": "purged_oof",
+        "cohort_id": cohort_id,
+        "fold_id": fold_id,
+        "model_name": alias,
+        "artifact_version": version,
+        "target_semantic_version": OOF_TARGET_SEMANTIC_VERSION,
+    }
+    for key, value in expected.items():
+        if artifact_metadata.get(key) != value:
+            raise ValueError(
+                f"oof_artifact_recovery_metadata_mismatch:{fold_id}:{alias}:{key}"
+            )
+    if r33_lineage is not None:
+        failure = r33_attestation_failure(
+            artifact_metadata,
+            model_name=alias,
+            window=window,
+            **r33_lineage,
+        )
+        if failure:
+            raise _UnattestedFold(f"oof_artifact_recovery_r33_unattested:{fold_id}:{alias}:{failure}")
+    split = artifact_metadata.get("split_metadata")
+    split = split if isinstance(split, dict) else {}
+    requested_train_range = list(
+        split.get("requested_train_range")
+        or split.get("train_range")
+        or [split.get("train_start"), split.get("train_end")]
+    )
+    test_range = list(
+        split.get("test_range")
+        or split.get("validation_range")
+        or [split.get("test_start"), split.get("test_end")]
+    )
+    if (
+        requested_train_range != [str(window["train_start"]), str(window["train_end"])]
+        or test_range != [str(window["test_start"]), str(window["test_end"])]
+    ):
+        raise ValueError(f"oof_artifact_recovery_split_mismatch:{fold_id}:{alias}")
+
+    ranks = np.asarray(artifact["rank_scores"], dtype=float).reshape(-1)
+    targets = np.asarray(artifact["targets"], dtype=float).reshape(-1)
+    dates = np.asarray(artifact["dates"], dtype=str).reshape(-1)
+    known_dates = np.asarray(artifact["label_known_dates"], dtype=str).reshape(-1)
+    if not len(ranks) or len(ranks) != len(targets) or len(dates) != len(ranks):
+        raise ValueError(f"oof_artifact_recovery_row_count_invalid:{fold_id}:{alias}")
+    if np.any(known_dates <= dates):
+        raise ValueError(f"oof_artifact_recovery_lookahead_contract_invalid:{fold_id}:{alias}")
+    if min(dates.tolist()) < str(window["test_start"]) or max(dates.tolist()) > str(window["test_end"]):
+        raise ValueError(f"oof_artifact_recovery_test_date_out_of_range:{fold_id}:{alias}")
+
+    metric: dict[str, Any] = {
+        "status": "ready",
+        "oos_ic": round(rank_ic(ranks, targets), 6),
+        "oof_artifact": oof_path,
+        "artifact_checksum": artifact_checksum,
+        "model": alias,
+    }
+    for candidate_meta in (
+        f"universal/{slug}/metadata_{version}.json",
+        f"{prep_prefix}/frozen_models/{slug}/metadata_{version}.json",
+    ):
+        if bucket.blob(candidate_meta).exists():
+            metric["metadata_path"] = candidate_meta
+            break
+    return metric
+
+
 def recover_completed_oof_windows(
     *,
     bucket: Any,
@@ -339,16 +437,37 @@ def recover_completed_oof_windows(
     sequence_manifest_checksum: str,
     model_coverage: dict[str, Any],
     r33_lineage: dict[str, str] | None = None,
+    challenger_models: list[str] | None = None,
+    challenger_slots: dict[str, dict[str, Any]] | None = None,
+    require_challengers_for_recovery: bool = False,
 ) -> dict[int, dict[str, Any]]:
     """Recover only complete folds; partial folds remain eligible for retraining.
 
     With ``r33_lineage`` ({producer_source_sha, feature_semantic_version}) every family must
     carry the full R33 attestation; a window with any unattested family is re-run whole.
+    When ``require_challengers_for_recovery=True`` (Colab fold-by-fold resume, Card #1066),
+    every scheduled challenger slot must also have its verified OOF artifact present and is
+    populated into ``result["challenger_metrics"]`` so recovered folds are indistinguishable
+    from fresh folds in ``manifest.json`` and ``challenger_promotion_evidence``.
     """
 
     recovered: dict[int, dict[str, Any]] = {}
     if any(model not in (ALL_SLUGS if r33_lineage is not None else MODEL_SLUGS) for model in models):
         return recovered
+
+    req_challenger_pairs: list[tuple[str, str]] = []
+    if require_challengers_for_recovery and challenger_models:
+        slots_map = challenger_slots or {}
+        for slot_name in challenger_models:
+            slot_spec = slots_map.get(slot_name) or {}
+            alias = str((slot_spec.get("payload_config") or {}).get("oof_model_alias") or "").strip()
+            if not alias:
+                from .alpha_model_roster import R33_CHALLENGER_SLOTS
+                alias = str(R33_CHALLENGER_SLOTS.get(slot_name) or "").strip()
+            if not alias:
+                # Unknown challenger slot cannot be safely verified on recovery -> force fresh run.
+                return recovered
+            req_challenger_pairs.append((slot_name, alias))
 
     for window in requested_windows:
         window_id = int(window["window_id"])
@@ -357,6 +476,11 @@ def recover_completed_oof_windows(
             f"{prep_prefix}/oof/{cohort_id}/{fold_id}/{ALL_SLUGS[model]}.npz"
             for model in models
         ]
+        if req_challenger_pairs:
+            paths.extend(
+                f"{prep_prefix}/oof/{cohort_id}/{fold_id}/{alias.lower()}.npz"
+                for _slot, alias in req_challenger_pairs
+            )
         if not all(bucket.blob(path).exists() for path in paths):
             continue
         recovery_evidence_available = True
@@ -403,6 +527,18 @@ def recover_completed_oof_windows(
                 window=window,
                 r33_lineage=r33_lineage,
             )) for model_name in models]
+            recovered_challengers = {
+                slot_name: _recover_challenger_metric(
+                    bucket,
+                    prep_prefix=prep_prefix,
+                    cohort_id=cohort_id,
+                    fold_id=fold_id,
+                    alias=alias,
+                    window=window,
+                    r33_lineage=r33_lineage,
+                )
+                for slot_name, alias in req_challenger_pairs
+            }
         except _UnattestedFold as exc:
             print(f"[OOFRecovery] {exc}: window re-runs")
             continue
@@ -446,6 +582,8 @@ def recover_completed_oof_windows(
             if (result["model_metrics"].get(model) or {}).get("status") != "ready"
         ]
         result["oof_fold_ready"] = not result["missing_oof_models"] and forward["ready"]
+        if recovered_challengers:
+            result["challenger_metrics"] = recovered_challengers
         if not result["oof_fold_ready"]:
             raise ValueError(f"oof_artifact_recovery_forward_contract_failed:{fold_id}")
         recovered[window_id] = result

@@ -4150,6 +4150,10 @@ def walk_forward_orchestrator(payload: dict) -> dict:
     if challenger_models:
         model_coverage["challenger_models"] = challenger_models
     concurrent = int(payload.get("concurrent_windows", 2))
+    # Card #1066 (Item 1 & Item 3): Colab single-GPU fold-by-fold mode and fail-closed tail cap.
+    # Modal leaves both unset (False) so its dispatch order, concurrency, and tail-cap semantics remain 100% identical.
+    fold_by_fold = bool(payload.get("fold_by_fold", False))
+    tail_cap_fail_closed = bool(payload.get("challenger_tail_cap_fail_closed", fold_by_fold))
     start_date = payload["start_date"]
     end_date = payload["end_date"]
     generation_mode = "purged_oof"
@@ -4311,7 +4315,7 @@ def walk_forward_orchestrator(payload: dict) -> dict:
         recoverable_windows = [
             window for window in windows if int(window["window_id"]) not in reused_windows
         ]
-        artifact_recovered = recover_completed_oof_windows(
+        recovery_kwargs: dict = dict(
             bucket=prep_bucket,
             requested_windows=recoverable_windows,
             models=models,
@@ -4325,6 +4329,13 @@ def walk_forward_orchestrator(payload: dict) -> dict:
             r33_lineage=({"producer_source_sha": producer_source_sha, "feature_semantic_version": feature_semantic}
                          if _r33_outer_test_fold_evidence(profile_schema) else None),
         )
+        if fold_by_fold:
+            recovery_kwargs.update(
+                challenger_models=challenger_models,
+                challenger_slots=challenger_slots,
+                require_challengers_for_recovery=True,
+            )
+        artifact_recovered = recover_completed_oof_windows(**recovery_kwargs)
         reused_windows.update(artifact_recovered)
     except Exception as exc:
         return {
@@ -4612,11 +4623,90 @@ def walk_forward_orchestrator(payload: dict) -> dict:
         return result
 
     async def _orchestrate() -> list[dict]:
+        has_market_challengers = bool(
+            pending_windows
+            and any(
+                (challenger_slots.get(name) or {}).get("payload_config", {}).get("market_conditioner_arm")
+                for name in challenger_models
+            )
+        )
+        if fold_by_fold:
+            # Card #1066 Item 1 (Colab single-GPU): execute strictly fold-by-fold.
+            # Each fold completes ALL primary models + variant challengers + market challengers
+            # (including TabM_MKT9) via its own per-fold GpuGate(1) before the next fold starts.
+            # Within a fold, CPU tree models still run concurrently with that fold's GPU models.
+            tail_cap_s = None
+            _timexer_backlog = None
+            if has_market_challengers:
+                from app.market_conditioner import (
+                    ChallengerTailCapExceededError,
+                    GATE_EXEMPT_GPU_FAMILIES,
+                    GPU_ARM_ORDER,
+                    GPU_CHALLENGER_FUNCTIONS,
+                    GpuGate,
+                    is_tail_cap_exceeded_outcome,
+                    resolve_tail_cap_s,
+                )
+                market_state["blocks"] = asyncio.ensure_future(_market_blocks())
+
+                async def _timexer_backlog_fn() -> int:
+                    return (await train_timexer_universal.get_current_stats.aio()).backlog
+
+                _timexer_backlog = _timexer_backlog_fn
+                tail_cap_s = resolve_tail_cap_s(payload)
+
+            results: list[dict] = []
+            for w in pending_windows:
+                wid = w["window_id"]
+                fold_gate = None
+                if has_market_challengers:
+                    fold_gate = GpuGate(1, backlog=_timexer_backlog, tail_cap_s=tail_cap_s)
+                    market_state.update(
+                        gate=fold_gate,
+                        deferred=[],
+                        arms=list(GPU_ARM_ORDER),
+                        gpu_functions=GPU_CHALLENGER_FUNCTIONS,
+                        exempt=GATE_EXEMPT_GPU_FAMILIES,
+                    )
+                try:
+                    print(f"[WF-Orchestrator] Starting window {wid} (fold_by_fold=True)")
+                    r = await _run_one(w)
+                    print(f"[WF-Orchestrator] Finished window {wid} "
+                          f"(ic={[(k, v.get('oos_ic')) for k, v in r.get('model_metrics',{}).items()]})")
+                    fold_deferred = list(market_state.get("deferred") or ())
+                    if fold_deferred and fold_gate is not None:
+                        fold_gate.champion_done.set()
+                        outcomes = await asyncio.gather(
+                            *[f for _, _, f in fold_deferred], return_exceptions=True
+                        )
+                        timed_out_slots: list[str] = []
+                        for (_d_wid, name, _), outcome_raw in zip(fold_deferred, outcomes):
+                            outcome = _challenger_outcome(outcome_raw)
+                            r.setdefault("challenger_metrics", {})[name] = outcome
+                            if is_tail_cap_exceeded_outcome(outcome):
+                                timed_out_slots.append(str(name))
+                        if tail_cap_fail_closed and timed_out_slots:
+                            raise ChallengerTailCapExceededError(
+                                f"challenger_tail_cap_exceeded:w{wid}:"
+                                f"{','.join(sorted(timed_out_slots))}:tail_cap_s={tail_cap_s}"
+                            )
+                    results.append(r)
+                finally:
+                    for _, _, fut in list(market_state.get("deferred") or ()):
+                        if not fut.done():
+                            fut.cancel()
+                    if fold_gate is not None:
+                        fold_gate.cancel_watchers()
+                    market_state["deferred"] = []
+            return results
+
+        # Modal default path (100% identical to origin/main): concurrent windows + cohort-wide GpuGate.
         sem = asyncio.Semaphore(concurrent)
-        if pending_windows and any((challenger_slots.get(name) or {}).get("payload_config", {}).get("market_conditioner_arm")
-                                   for name in challenger_models):
+        if has_market_challengers:
             from app.market_conditioner import (
-                GATE_EXEMPT_GPU_FAMILIES, GPU_ARM_ORDER, GPU_CHALLENGER_FUNCTIONS, GpuGate, resolve_tail_cap_s,
+                ChallengerTailCapExceededError,
+                GATE_EXEMPT_GPU_FAMILIES, GPU_ARM_ORDER, GPU_CHALLENGER_FUNCTIONS, GpuGate,
+                is_tail_cap_exceeded_outcome, resolve_tail_cap_s,
             )
             market_state["blocks"] = asyncio.ensure_future(_market_blocks())
             async def _timexer_backlog() -> int:  # TimeXer inputs still waiting for an L4 (any caller in the workspace)
@@ -4640,8 +4730,16 @@ def walk_forward_orchestrator(payload: dict) -> dict:
             market_state["gate"].champion_done.set()
             by_id = {r["window_id"]: r for r in results}
             outcomes = await asyncio.gather(*[f for _, _, f in market_state["deferred"]], return_exceptions=True)
+            timed_out: list[str] = []
             for (wid, name, _), r in zip(market_state["deferred"], outcomes):
-                by_id[wid].setdefault("challenger_metrics", {})[name] = _challenger_outcome(r)
+                outcome = _challenger_outcome(r)
+                by_id[wid].setdefault("challenger_metrics", {})[name] = outcome
+                if is_tail_cap_exceeded_outcome(outcome):
+                    timed_out.append(f"w{wid}:{name}")
+            if tail_cap_fail_closed and timed_out:
+                raise ChallengerTailCapExceededError(
+                    f"challenger_tail_cap_exceeded:{','.join(sorted(timed_out))}:tail_cap_s={tail_cap_s}"
+                )
         return results
 
     # B1: prewarm shared training input cache in a short-lived US container before fold fan-out.

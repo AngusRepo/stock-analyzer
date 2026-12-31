@@ -2179,6 +2179,23 @@ def _has_family_recovery_evidence(
     )
 
 
+def _contains_fold_version_token(rel: str, version_token: str) -> bool:
+    """Return True iff `rel` contains `version_token` on a clean token boundary (never matches w1 inside w10)."""
+    start = 0
+    tok_len = len(version_token)
+    rel_len = len(rel)
+    while True:
+        idx = rel.find(version_token, start)
+        if idx < 0:
+            return False
+        before_ok = idx == 0 or rel[idx - 1] in {"/", "_"}
+        after_idx = idx + tok_len
+        after_ok = after_idx == rel_len or rel[after_idx] in {".", "-", "/"}
+        if before_ok and after_ok:
+            return True
+        start = idx + 1
+
+
 def select_oof_resume_artifacts(
     local_outbox_dir: Path,
     *,
@@ -2254,7 +2271,7 @@ def select_oof_resume_artifacts(
         window_files: list[str] = []
         for rel in all_local_files:
             in_window = any(rel.startswith(p) for p in oof_prefixes) or (
-                version_token in rel
+                _contains_fold_version_token(rel, version_token)
                 and (
                     rel.startswith(f"{clean_prep}/frozen_models/")
                     or rel.startswith(f"{clean_prep}/")

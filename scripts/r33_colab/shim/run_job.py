@@ -674,6 +674,37 @@ def run_shim_job(
         modal_app = importlib.import_module("modal_app")
         payload = dict(request_payload)
         if run_mode == "oof":
+            # Card #1066 (Item 1 & Item 3): Colab single-GPU OOF runs strictly fold-by-fold
+            # with fail-closed tail cap (in-memory only; staged oof_request.json stays immutable).
+            payload.setdefault("fold_by_fold", True)
+            payload.setdefault("challenger_tail_cap_fail_closed", True)
+            if payload.get("fold_by_fold"):
+                payload["concurrent_windows"] = 1
+            if payload.get("challenger_tail_cap_s") is None and not payload.get("challenger_models_disabled"):
+                from app.market_conditioner import (
+                    GPU_CHALLENGER_FUNCTIONS,
+                    LIFECYCLE_SLOTS as MARKET_SLOTS,
+                    compute_colab_challenger_tail_cap_s,
+                )
+                req_ch = payload.get("challenger_models")
+                if req_ch:
+                    alias_to_slot = {
+                        str((spec.get("payload_config") or {}).get("oof_model_alias") or ""): slot
+                        for slot, spec in MARKET_SLOTS.items()
+                    }
+                    selected: list[str] = []
+                    for item in req_ch:
+                        key = str(item or "").strip()
+                        slot = key if key in MARKET_SLOTS else alias_to_slot.get(key)
+                        if slot and slot not in selected:
+                            selected.append(slot)
+                else:
+                    selected = list(MARKET_SLOTS)
+                n_gpu = sum(
+                    1 for s in selected if MARKET_SLOTS[s]["modal_function"] in GPU_CHALLENGER_FUNCTIONS
+                )
+                n_tree = len(selected) - n_gpu
+                payload["challenger_tail_cap_s"] = compute_colab_challenger_tail_cap_s(n_tree, n_gpu)
             orchestrator_result = modal_app.walk_forward_orchestrator.local(payload)
         else:
             # External mode never passes followup_webhook_url (and net_guard blocks outbound HTTP too).

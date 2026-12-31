@@ -57,6 +57,7 @@ class WalkForwardRequest(BaseModel):
     # market-conditioner challenger the roster selects full-fits later through the release (N13).
     challenger_models: list[str] = Field(default_factory=list)
     challenger_models_disabled: bool = False
+    challenger_tail_cap_s: float | None = None
     # C28-11 research A/B arms (ml-service app.research_arms): fold OOF only, spawned by the Modal
     # orchestrator after the manifest is published; never in the manifest, S, full-fit or the bundle.
     # Unset = every registered arm (R33 only); the fields reach the payload only when set.
@@ -524,6 +525,15 @@ async def _walk_forward_run_impl(req: WalkForwardRequest):
         "status": "not_trained", "reason": f"hmm_env_deadline_exceeded:{HMM_WINDOW_ENV_DEADLINE_S}s",
         "history_days": 0} for w in windows}
 
+    if req.challenger_tail_cap_s is not None:
+        import math as _math
+        if (
+            isinstance(req.challenger_tail_cap_s, bool)
+            or not _math.isfinite(float(req.challenger_tail_cap_s))
+            or float(req.challenger_tail_cap_s) <= 0.0
+        ):
+            raise HTTPException(status_code=400, detail="challenger_tail_cap_s_invalid")
+
     orchestrator_payload = {
         "windows": windows_payload,
         # KD-14: dispatch does not load the pipeline market_env (ml:adaptive_params / trading:config).
@@ -552,6 +562,7 @@ async def _walk_forward_run_impl(req: WalkForwardRequest):
         **({"expected_rows_per_fold": dict(expected_rows_per_fold)} if expected_rows_per_fold is not None else {}),
         **({"challenger_models": list(req.challenger_models)} if req.challenger_models else {}),
         **({"challenger_models_disabled": True} if req.challenger_models_disabled else {}),
+        **({"challenger_tail_cap_s": float(req.challenger_tail_cap_s)} if req.challenger_tail_cap_s is not None else {}),
         # The env switch covers every dispatch path (monthly lifecycle and direct /run); the request
         # fields win over it.
         **_r33_research_arm_options(),
@@ -564,13 +575,34 @@ async def _walk_forward_run_impl(req: WalkForwardRequest):
     if oof_producer == "colab":
         if source_bucket is None:
             raise HTTPException(status_code=503, detail="GCS unavailable for external OOF request")
+        from services.external_producer import compute_colab_challenger_tail_cap_s_for_request
+
+        colab_tail_cap_s = (
+            float(req.challenger_tail_cap_s)
+            if req.challenger_tail_cap_s is not None
+            else compute_colab_challenger_tail_cap_s_for_request(
+                model_profile_schema_version=req.model_profile_schema_version,
+                challenger_models=req.challenger_models,
+                challenger_models_disabled=req.challenger_models_disabled,
+            )
+        )
+        # Card #1066 (Item 1 & Item 3): Colab single-GPU executes strictly fold-by-fold
+        # (concurrent_windows=1, fold_by_fold=True) with computed per-fold challenger_tail_cap_s
+        # and fail-closed timeout enforcement. Modal payload above remains 100% unchanged.
+        colab_orchestrator_payload = {
+            **orchestrator_payload,
+            "concurrent_windows": 1,
+            "fold_by_fold": True,
+            "challenger_tail_cap_s": colab_tail_cap_s,
+            "challenger_tail_cap_fail_closed": True,
+        }
         request_path = oof_request_path(cohort_id)
         try:
             _doc, request_sha256, request_created = await asyncio.to_thread(
                 write_once_external_request,
                 source_bucket,
                 request_path,
-                orchestrator_payload,
+                colab_orchestrator_payload,
             )
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -4932,7 +4964,7 @@ async def run_walk_forward_oof_lifecycle(req: OofLifecycleRequest):
                     test_window_days=test_sessions,
                     cohort_id=cohort_id,
                     confirm=not req.dry_run,
-                    concurrent_windows=7,
+                    concurrent_windows=1 if oof_producer == "colab" else 7,
                     prep_gcs_prefix=prep_gcs_prefix,
                     sequence_gcs_prefix=sequence_gcs_prefix,
                     resume_manifest_path=resume_manifest_path,

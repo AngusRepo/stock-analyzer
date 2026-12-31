@@ -1488,3 +1488,523 @@ def test_item7_rehearsal_artifact_computed_on_d39f8843f_publishes_cleanly_to_sha
         bucket=bucket,
     )
     assert rb.ok, rb.to_dict()
+
+
+# ---------------------------------------------------------------------------
+# CR r1 Fixes: Must-Fix 1-5 & Required Suggestions 1 & 3
+# ---------------------------------------------------------------------------
+
+_CR1_POISON_HITS: list[str] = []
+
+
+def _cr1_record_poison(tag: str, marker_file: str = "") -> str:
+    _CR1_POISON_HITS.append(tag)
+    if marker_file:
+        Path(marker_file).write_text(f"EXECUTED:{tag}", encoding="utf-8")
+    return f"POISON:{tag}"
+
+
+class _Cr1PoisonPayload:
+    def __init__(self, tag: str, marker_file: str = "") -> None:
+        self.tag = tag
+        self.marker_file = marker_file
+
+    def __reduce__(self) -> tuple[Any, tuple[str, str]]:
+        return (_cr1_record_poison, (self.tag, self.marker_file))
+
+
+class _Cr1EvilDict(dict):
+    pass
+
+
+class _Cr1EvilStr(str):
+    pass
+
+
+def _make_poison_prep_npz(tag: str, marker_file: str = "") -> bytes:
+    arr = np.empty((2,), dtype=object)
+    arr[0] = _Cr1PoisonPayload(tag, marker_file)
+    arr[1] = "2026-07-01"
+    syms = np.asarray(["2330", "2317"], dtype=str)
+    buf = io.BytesIO()
+    np.savez_compressed(buf, dates=arr, symbols=syms)
+    return buf.getvalue()
+
+
+def _make_poison_sequence_npz(tag: str, marker_file: str = "") -> bytes:
+    arr = np.empty((1,), dtype=object)
+    arr[0] = {"symbol": "2330", "close": [100.0], "poison": _Cr1PoisonPayload(tag, marker_file)}
+    buf = io.BytesIO()
+    np.savez_compressed(buf, sequence_records=arr)
+    return buf.getvalue()
+
+
+def test_cr1_mf1_load_sequence_records_npz_restricted_security_and_real_dec_parity(
+    tmp_path: Path,
+) -> None:
+    """CR r1 Must-Fix 1: Restricted sequence_records reader allows ONLY numpy reconstruct + plain
+    dict/list/tuple/str/int/float/bool/None, blocks arbitrary callables & subclasses, and matches
+    real December sequence_records shards identically to np.load."""
+    import pickle
+    import zipfile
+    from services.oof_npz_safe import load_sequence_records_npz
+
+    _CR1_POISON_HITS.clear()
+    marker = tmp_path / "seq_poison_marker.txt"
+
+    # 1. Poison callable inside sequence_records dict -> blocked BEFORE execution!
+    poison_raw = _make_poison_sequence_npz("seq_direct", str(marker))
+    with pytest.raises(pickle.UnpicklingError, match="forbidden_global"):
+        load_sequence_records_npz(poison_raw)
+    assert _CR1_POISON_HITS == []
+    assert not marker.exists()
+
+    # 2. Subclass of dict / str inside sequence_records -> rejected!
+    evil_dict_arr = np.empty((1,), dtype=object)
+    evil_dict_arr[0] = _Cr1EvilDict({"symbol": "2330"})
+    buf = io.BytesIO()
+    np.savez_compressed(buf, sequence_records=evil_dict_arr)
+    with pytest.raises((pickle.UnpicklingError, ValueError)):
+        load_sequence_records_npz(buf.getvalue())
+
+    evil_str_arr = np.empty((1,), dtype=object)
+    evil_str_arr[0] = {"symbol": _Cr1EvilStr("2330")}
+    buf2 = io.BytesIO()
+    np.savez_compressed(buf2, sequence_records=evil_str_arr)
+    with pytest.raises((pickle.UnpicklingError, ValueError)):
+        load_sequence_records_npz(buf2.getvalue())
+
+    # 3. Non-dict top-level element -> rejected!
+    non_dict_arr = np.empty((1,), dtype=object)
+    non_dict_arr[0] = ["not", "a", "dict"]
+    buf3 = io.BytesIO()
+    np.savez_compressed(buf3, sequence_records=non_dict_arr)
+    with pytest.raises(ValueError, match="oof_npz_sequence_non_dict_element"):
+        load_sequence_records_npz(buf3.getvalue())
+
+    # 4. Zip-slip & missing key -> rejected!
+    zbuf = io.BytesIO()
+    with zipfile.ZipFile(zbuf, "w") as zf:
+        zf.writestr("../evil.npy", b"abc")
+    with pytest.raises(ValueError, match="oof_npz_invalid_member"):
+        load_sequence_records_npz(zbuf.getvalue())
+
+    ok_buf = io.BytesIO()
+    np.savez_compressed(ok_buf, other=np.asarray([1, 2, 3]))
+    with pytest.raises(ValueError, match="oof_npz_missing_keys:sequence_records"):
+        load_sequence_records_npz(ok_buf.getvalue())
+
+    # 5. Valid plain dict/list/tuple/str/int/float/bool/None round-trips cleanly!
+    valid_rec = {
+        "symbol": "2330",
+        "dates": ["2026-07-01", "2026-07-02"],
+        "close": [100.5, 101.0],
+        "meta": {"ok": True, "count": 2, "note": None, "pair": (1, 2)},
+    }
+    v_arr = np.empty((1,), dtype=object)
+    v_arr[0] = valid_rec
+    vbuf = io.BytesIO()
+    np.savez_compressed(vbuf, sequence_records=v_arr)
+    loaded = load_sequence_records_npz(vbuf.getvalue())
+    assert loaded == [valid_rec]
+
+    # 6. Parity check against ALL real December sequence_records shards (when mirror is present).
+    cohort_man_path = MIRROR_STAGED / "walk_forward/oof_cohorts" / DEC_COHORT_ID / "manifest.json"
+    if cohort_man_path.is_file():
+        c_man = json.loads(cohort_man_path.read_text())
+        seq_shards = sorted((MIRROR_STAGED / c_man["sequence_gcs_prefix"] / "prep").glob("batch_*.npz"))
+        assert seq_shards
+        for sh in seq_shards:
+            safe_rows = load_sequence_records_npz(sh)
+            with np.load(sh, allow_pickle=True) as ref:
+                ref_rows = ref["sequence_records"].tolist()
+            assert len(safe_rows) == len(ref_rows)
+            for sr, rr in zip(safe_rows, ref_rows):
+                assert sr.keys() == rr.keys()
+                assert len(sr.get("dates") or ()) == len(rr.get("dates") or ())
+                assert len(sr.get("close") or ()) == len(rr.get("close") or ())
+
+
+@pytest.mark.parametrize("target_lane", ["prep", "sequence"])
+@pytest.mark.parametrize("listed_in_vm_manifest", [False, True])
+def test_cr1_mf1_poison_npz_in_colab_outbox_never_executes_for_prep_and_sequence(
+    tmp_path: Path,
+    target_lane: str,
+    listed_in_vm_manifest: bool,
+) -> None:
+    """CR r1 Must-Fix 1: Placing a malicious marker-executing .npz in Colab's outbox at EITHER
+    the prep path OR the sequence path (whether unlisted or declared in vm_sha256_manifest):
+    (a) NEVER executes the marker code; (b) fails verification cleanly."""
+    _CR1_POISON_HITS.clear()
+    marker = tmp_path / f"poison_{target_lane}_{listed_in_vm_manifest}.marker"
+
+    fx = _build_realistic_prep_and_seq_oof_fixture(
+        tmp_path / f"fx_{target_lane}_{listed_in_vm_manifest}",
+        cohort_id="cohort-poison-outbox",
+        producer_sha=PRODUCER_SHA,
+        runtime=RUNTIME_A100,
+        include_expected_rows_in_request=False,
+    )
+    prep_prefix = fx["oof_request"]["prep_gcs_prefix"]
+    seq_prefix = fx["oof_request"]["sequence_gcs_prefix"]
+    if target_lane == "prep":
+        rel_poison = f"{prep_prefix}/prep/batch_0.npz"
+        poison_bytes = _make_poison_prep_npz(f"outbox_{target_lane}", str(marker))
+    else:
+        rel_poison = f"{seq_prefix}/prep/batch_0.npz"
+        poison_bytes = _make_poison_sequence_npz(f"outbox_{target_lane}", str(marker))
+
+    # Plant the poison .npz INSIDE Colab's outbox_dir!
+    poison_path = fx["outbox_dir"] / rel_poison
+    poison_path.parent.mkdir(parents=True, exist_ok=True)
+    poison_path.write_bytes(poison_bytes)
+
+    vm_man = copy.deepcopy(fx["vm_manifest"])
+    if listed_in_vm_manifest:
+        vm_man["files"][rel_poison] = {
+            "sha256": sha256_bytes(poison_bytes),
+            "producer_runtime": fx["runtime"],
+        }
+
+    exec_meta = ExecutionMetadata(
+        lock_sha256="2" * 64,
+        code_tar_sha256="3" * 64,
+        shim_sha256="4" * 64,
+        elapsed_s=10.0,
+        cu_delta=1.0,
+        producer_runtime=fx["runtime"],
+        gpu_type="A100",
+    )
+    with pytest.raises(VerificationError) as exc_info:
+        verify_oof_outbox(
+            outbox_dir=fx["outbox_dir"],
+            oof_request=fx["oof_request"],
+            expected_request_sha256=fx["oof_request_sha256"],
+            vm_sha256_manifest=vm_man,
+            code_tar_commit_sha=fx["producer_sha"],
+            execution_meta=exec_meta,
+            expected_producer_source_sha=fx["producer_sha"],
+            expected_producer_runtime=fx["runtime"],
+            staged_inputs_dir=fx["staged_dir"],
+            source_bucket=fx["bucket"],
+            repo_root=REPO_ROOT,
+        )
+    assert exc_info.value.code in {
+        "outbox_unexpected_files",
+        "outbox_path_outside_allowed_prefix",
+    }
+    assert _CR1_POISON_HITS == []
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize("target_lane", ["prep", "sequence"])
+def test_cr1_mf1_poison_npz_in_trusted_source_never_executes_and_fails_cleanly(
+    tmp_path: Path,
+    target_lane: str,
+) -> None:
+    """Defense-in-depth (Must-Fix 1): Even if a poisoned .npz were placed directly inside trusted
+    source_bucket at prep or sequence path, safe loaders block it WITHOUT executing marker code."""
+    _CR1_POISON_HITS.clear()
+    marker = tmp_path / f"poison_src_{target_lane}.marker"
+
+    fx = _build_realistic_prep_and_seq_oof_fixture(
+        tmp_path / f"src_fx_{target_lane}",
+        cohort_id="cohort-poison-source",
+        producer_sha=PRODUCER_SHA,
+        runtime=RUNTIME_A100,
+        include_expected_rows_in_request=False,
+    )
+    bucket: FakeGcsBucket = fx["bucket"]
+    if target_lane == "prep":
+        rel = f"{fx['oof_request']['prep_gcs_prefix']}/prep/batch_0.npz"
+        bucket.put_bytes(rel, _make_poison_prep_npz("src_prep", str(marker)))
+    else:
+        rel = f"{fx['oof_request']['sequence_gcs_prefix']}/prep/batch_0.npz"
+        bucket.put_bytes(rel, _make_poison_sequence_npz("src_seq", str(marker)))
+
+    exec_meta = ExecutionMetadata(
+        lock_sha256="2" * 64,
+        code_tar_sha256="3" * 64,
+        shim_sha256="4" * 64,
+        elapsed_s=10.0,
+        cu_delta=1.0,
+        producer_runtime=fx["runtime"],
+        gpu_type="A100",
+    )
+    with pytest.raises(VerificationError) as exc_info:
+        verify_oof_outbox(
+            outbox_dir=fx["outbox_dir"],
+            oof_request=fx["oof_request"],
+            expected_request_sha256=fx["oof_request_sha256"],
+            vm_sha256_manifest=fx["vm_manifest"],
+            code_tar_commit_sha=fx["producer_sha"],
+            execution_meta=exec_meta,
+            expected_producer_source_sha=fx["producer_sha"],
+            expected_producer_runtime=fx["runtime"],
+            staged_inputs_dir=fx["staged_dir"],
+            source_bucket=bucket,
+            repo_root=REPO_ROOT,
+        )
+    expected_code = (
+        "oof_prep_bundle_read_failed" if target_lane == "prep" else "oof_sequence_bundle_read_failed"
+    )
+    assert exc_info.value.code == expected_code
+    assert _CR1_POISON_HITS == []
+    assert not marker.exists()
+
+
+def test_cr1_mf2_modal_oof_producer_zero_prep_downloads_and_unchanged_payload(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CR r1 Must-Fix 2: `oof_producer='modal'` performs 0 prep shard downloads, omits Colab
+    expected_rows fields, and dispatches normally even if a prep shard in GCS is corrupted."""
+    from routers import walk_forward as wf
+    from services import hmm_market_inputs, modal_client, training_source_preflight, walk_forward_retrain
+    from services.formal_feature_contract import R33_PROFILE
+
+    prep_prefix = "universal/prep/canonical_modal_test"
+    seq_prefix = "universal/sequence_long/runs/modal_test"
+    downloaded_paths: list[str] = []
+    dispatched_payloads: list[dict[str, Any]] = []
+
+    class _CorruptPrepBucket:
+        def blob(self, name: str) -> Any:
+            class _B:
+                def exists(self) -> bool:
+                    return name in {
+                        f"{prep_prefix}/prep/manifest.json",
+                        f"{prep_prefix}/prep/batch_0.npz",
+                    }
+
+                def download_as_bytes(self) -> bytes:
+                    downloaded_paths.append(name)
+                    if name.endswith("manifest.json"):
+                        return json.dumps({"batch_count": 1}).encode("utf-8")
+                    return b"NOT-A-VALID-ZIP-CORRUPT-PREP-SHARD"
+
+            return _B()
+
+    async def _fake_spawn(payload: dict[str, Any]) -> Any:
+        dispatched_payloads.append(copy.deepcopy(payload))
+
+        class _Call:
+            object_id = "fc-modal-test-001"
+
+        return _Call()
+
+    trading_days = [f"2026-{(i // 20) + 1:02d}-{(i % 20) + 1:02d}" for i in range(100)]
+    monkeypatch.setattr(walk_forward_retrain, "_get_bucket", lambda: _CorruptPrepBucket())
+    monkeypatch.setattr(training_source_preflight, "require_single_adjustment_capture", lambda *a, **k: {})
+    monkeypatch.setattr(training_source_preflight, "sealed_batch_counts", lambda *a, **k: (1, 1))
+    monkeypatch.setattr(
+        wf,
+        "_oof_lifecycle_calendar",
+        lambda cutoff, **kw: (trading_days, {"cutoff": trading_days[-1], "sequence_gcs_prefix": seq_prefix}),
+    )
+    monkeypatch.setattr(
+        hmm_market_inputs,
+        "load_hmm_window_envs",
+        lambda window_dates, out: out.update(
+            {str(wid): {"status": "not_trained", "reason": "test", "history_days": 0} for wid in window_dates}
+        ),
+    )
+    monkeypatch.setattr(modal_client, "spawn_walk_forward_orchestrator", _fake_spawn)
+
+    req_model = wf.WalkForwardRequest(
+        start_date=trading_days[0],
+        end_date=trading_days[-1],
+        train_window_days=60,
+        test_window_days=21,
+        model_profile_schema_version=R33_PROFILE,
+        confirm=True,
+        concurrent_windows=1,
+        cohort_id="cohort-modal-zero-impact",
+        prep_gcs_prefix=prep_prefix,
+        sequence_gcs_prefix=seq_prefix,
+        knowledge_cutoff_date="2026-12-04",
+        research_arms_disabled=True,
+        oof_producer="modal",
+    )
+    resp = asyncio.run(wf.walk_forward_run(req_model))
+    assert resp["status"] == "spawned"
+    assert downloaded_paths == []
+    assert len(dispatched_payloads) == 1
+    assert "expected_rows_per_family" not in dispatched_payloads[0]
+    assert "expected_rows_per_fold" not in dispatched_payloads[0]
+
+
+@pytest.mark.parametrize(
+    "bad_model",
+    ["et_mkt99", "lgbm_mkt9", "ET_MKT9"],
+)
+def test_cr1_mf4_unknown_retired_and_wrong_case_models_blocked_in_preflight(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    bad_model: str,
+) -> None:
+    """CR r1 Must-Fix 4: Unknown (`et_mkt99`), retired (`lgbm_mkt9`), and wrong-case (`ET_MKT9`)
+    model names MUST fail closed in preflight with `unknown_roster_models:...`."""
+    env = _make_base_env(tmp_path, target_is_shadow=True, monkeypatch=monkeypatch)
+    cfg = env["config"]
+    cohort = "shadow-2027-01-bad-model"
+    fx = build_oof_outbox_fixture(tmp_path / "fx", cohort_id=cohort, producer_sha=PRODUCER_SHA, runtime=RUNTIME_A100)
+    fx["oof_request"]["challenger_models"] = [bad_model]
+    bucket = FakeGcsBucket()
+    _seed_oof_gcs_request(bucket, fx)
+    store = FakeGcsStore(bucket)
+
+    rep = run_preflight(
+        cfg,
+        gcs_store=store,
+        cohort_id=cohort,
+        kind="oof",
+        target="shadow",
+        now_utc=FIXED_NOW,
+        adc_checker=_ok_adc,
+        colab_auth_checker=_ok_colab,
+        verify_pkgs_checker=_ok_pkgs,
+    )
+    assert not rep.ok
+    assert any(f"unknown_roster_models:{bad_model}" in e for e in rep.errors), rep.errors
+
+
+def test_cr1_mf5_roster_import_failure_fails_closed_instead_of_shrinking_stage_list(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CR r1 Must-Fix 5: Failing to import `services.alpha_model_roster` raises ImportError
+    (fail-closed) instead of silently swallowing the exception and dropping market files."""
+    from services.formal_feature_contract import R33_PROFILE
+
+    req_payload = {
+        "cohort_id": "cohort-roster-fail",
+        "models": ["LightGBM"],
+        "model_profile_schema_version": R33_PROFILE,
+        "prep_gcs_prefix": "universal/prep/canonical_test",
+    }
+    req_sha = compute_request_sha256(req_payload)
+    req = ExternalRequest(
+        cohort_id="cohort-roster-fail",
+        request_kind="oof",
+        request_path="walk_forward/oof_cohorts/cohort-roster-fail/oof_request.json",
+        request_sha256=req_sha,
+        run_key=derive_run_key("cohort-roster-fail", "oof", req_sha),
+        candidate_models=("LightGBM",),
+        payload={**req_payload, "request_sha256": req_sha},
+    )
+    bucket = FakeGcsBucket()
+    bucket.put_json(req.request_path, req.payload)
+    store = FakeGcsStore(bucket)
+
+    monkeypatch.setitem(sys.modules, "services.alpha_model_roster", None)
+    with pytest.raises(ImportError):
+        plan_stage_objects_for_request(req, store)
+
+
+@pytest.mark.parametrize("missing_meta", ["symbol_market.json", "feature_names.json"])
+def test_cr1_s1_missing_symbol_market_or_feature_names_blocks_preflight_and_names_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    missing_meta: str,
+) -> None:
+    """CR r1 Required Suggestion 1 + Must-Fix 3: Missing `prep/symbol_market.json` or
+    `prep/feature_names.json` MUST block preflight BEFORE boot and explicitly name the missing file."""
+    env = _make_base_env(tmp_path, target_is_shadow=True, monkeypatch=monkeypatch)
+    cfg = env["config"]
+    cohort = "shadow-2027-01-s1-meta"
+    fx = build_oof_outbox_fixture(tmp_path / "fx", cohort_id=cohort, producer_sha=PRODUCER_SHA, runtime=RUNTIME_A100)
+    bucket = FakeGcsBucket()
+    _seed_oof_gcs_request(bucket, fx)
+    prep_prefix = fx["oof_request"]["prep_gcs_prefix"]
+    target_rel = f"{prep_prefix}/prep/{missing_meta}"
+    assert target_rel in bucket.objects
+
+    store = FakeGcsStore(bucket)
+    pre_ok = run_preflight(
+        cfg,
+        gcs_store=store,
+        cohort_id=cohort,
+        kind="oof",
+        target="shadow",
+        now_utc=FIXED_NOW,
+        adc_checker=_ok_adc,
+        colab_auth_checker=_ok_colab,
+        verify_pkgs_checker=_ok_pkgs,
+    )
+    assert pre_ok.ok, pre_ok.errors
+
+    # Delete the required prep metadata file -> preflight MUST fail closed AND name it!
+    del bucket.objects[target_rel]
+    pre_bad = run_preflight(
+        cfg,
+        gcs_store=store,
+        cohort_id=cohort,
+        kind="oof",
+        target="shadow",
+        now_utc=FIXED_NOW,
+        adc_checker=_ok_adc,
+        colab_auth_checker=_ok_colab,
+        verify_pkgs_checker=_ok_pkgs,
+    )
+    assert not pre_bad.ok
+    assert "stage_items_gcs_missing" in pre_bad.errors
+    assert any(
+        e.startswith("stage_items_missing_files:") and target_rel in e for e in pre_bad.errors
+    ), pre_bad.errors
+
+
+@pytest.mark.parametrize(
+    "failure_mode",
+    ["corrupt_shard", "missing_declared_shard", "corrupt_sequence_manifest", "missing_symbol_market"],
+)
+def test_cr1_s3_unreadable_sequence_bundle_fails_explicitly_without_coverage_fallback(
+    tmp_path: Path,
+    failure_mode: str,
+) -> None:
+    """CR r1 Required Suggestion 3: Whenever sequence bundle files exist or are declared in
+    sequence_manifest.json yet fail to read/parse, verify_oof_outbox MUST fail explicitly with
+    `oof_sequence_bundle_read_failed` — NEVER silently fall back to coverage threshold!"""
+    fx = _build_realistic_prep_and_seq_oof_fixture(
+        tmp_path / f"s3_{failure_mode}",
+        cohort_id=f"cohort-s3-{failure_mode}",
+        producer_sha=PRODUCER_SHA,
+        runtime=RUNTIME_A100,
+        include_expected_rows_in_request=False,
+    )
+    bucket: FakeGcsBucket = fx["bucket"]
+    prep_prefix = fx["oof_request"]["prep_gcs_prefix"]
+    seq_prefix = fx["oof_request"]["sequence_gcs_prefix"]
+
+    if failure_mode == "corrupt_shard":
+        bucket.put_bytes(f"{seq_prefix}/prep/batch_0.npz", b"CORRUPT-NOT-A-ZIP")
+    elif failure_mode == "missing_declared_shard":
+        del bucket.objects[f"{seq_prefix}/prep/batch_0.npz"]
+    elif failure_mode == "corrupt_sequence_manifest":
+        bucket.put_bytes(f"{seq_prefix}/prep/sequence_manifest.json", b"{not-valid-json")
+    elif failure_mode == "missing_symbol_market":
+        del bucket.objects[f"{prep_prefix}/prep/symbol_market.json"]
+
+    exec_meta = ExecutionMetadata(
+        lock_sha256="2" * 64,
+        code_tar_sha256="3" * 64,
+        shim_sha256="4" * 64,
+        elapsed_s=10.0,
+        cu_delta=1.0,
+        producer_runtime=fx["runtime"],
+        gpu_type="A100",
+    )
+    with pytest.raises(VerificationError) as exc_info:
+        verify_oof_outbox(
+            outbox_dir=fx["outbox_dir"],
+            oof_request=fx["oof_request"],
+            expected_request_sha256=fx["oof_request_sha256"],
+            vm_sha256_manifest=fx["vm_manifest"],
+            code_tar_commit_sha=fx["producer_sha"],
+            execution_meta=exec_meta,
+            expected_producer_source_sha=fx["producer_sha"],
+            expected_producer_runtime=fx["runtime"],
+            staged_inputs_dir=fx["staged_dir"],
+            source_bucket=bucket,
+            repo_root=REPO_ROOT,
+        )
+    assert exc_info.value.code == "oof_sequence_bundle_read_failed"

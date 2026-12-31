@@ -119,6 +119,7 @@ def _seed_valid_stage_store(req: ExternalRequest) -> _InMemoryGcsStore:
         batch_rel = f"{prep_prefix}/prep/batch_0.npz"
         store.put_bytes(batch_rel, batch_bytes)
         store.put_json(f"{prep_prefix}/prep/feature_names.json", {"features": ["f1", "f2"]})
+        store.put_json(f"{prep_prefix}/prep/symbol_market.json", {"2330": "LISTED"})
         store.put_json(
             f"{prep_prefix}/prep/manifest.json",
             {
@@ -1908,6 +1909,8 @@ def test_r5_f2_stage_plan_covers_1105_manifest_timexer_sources_captures_and_pass
     # Canonical prep shards
     canon_b0 = f"{prep_prefix}/prep/batch_0.npz"
     canon_b1 = f"{prep_prefix}/prep/batch_1.npz"
+    gcs.put_json(f"{prep_prefix}/prep/feature_names.json", ["f1", "f2"])
+    gcs.put_json(f"{prep_prefix}/prep/symbol_market.json", {"2330": "LISTED"})
     canon_out = {
         canon_b0: _put_blob(canon_b0, b"canon-0"),
         canon_b1: _put_blob(canon_b1, b"canon-1"),
@@ -2106,6 +2109,8 @@ def test_r5_f2_stage_plan_is_superset_of_walk_forward_prewarm_targets() -> None:
         return hashlib.sha256(data).hexdigest()
 
     prep_outs = {f"{prep_prefix}/prep/batch_{i}.npz": _put(f"{prep_prefix}/prep/batch_{i}.npz", f"p{i}".encode()) for i in range(3)}
+    gcs.put_json(f"{prep_prefix}/prep/feature_names.json", ["f1", "f2"])
+    gcs.put_json(f"{prep_prefix}/prep/symbol_market.json", {"2330": "LISTED"})
     src_outs = {f"{source_prefix}/prep/batch_{i}.npz": _put(f"{source_prefix}/prep/batch_{i}.npz", f"s{i}".encode()) for i in range(2)}
     extra_src = f"{source_prefix}/prep/batch_2.npz"
     receipt_outs = {**src_outs, extra_src: _put(extra_src, b"s2")}

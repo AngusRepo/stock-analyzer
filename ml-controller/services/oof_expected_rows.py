@@ -22,11 +22,17 @@ from __future__ import annotations
 
 from bisect import bisect_right
 from collections import Counter
-import io
 import json
+import pickle
 from typing import Any, Iterable, Mapping, Sequence
 
 import numpy as np
+
+from services.oof_npz_safe import load_oof_npz, load_sequence_records_npz
+
+
+class SequenceBundleReadError(ValueError):
+    """Raised when sealed sequence bundle files exist/are declared yet fail to read or parse."""
 
 SEQUENCE_BUNDLE_OOF_MODELS: frozenset[str] = frozenset({"TimeXer", "PatchTST", "iTransformer"})
 RANKED_MARKETS: frozenset[str] = frozenset({"LISTED", "OTC", "EMERGING"})
@@ -66,6 +72,27 @@ def _blob_read_bytes(bucket: Any, path: str) -> bytes | None:
         return bytes(blob.download_as_bytes())
     except Exception:
         return None
+
+
+def _blob_read_bytes_strict(bucket: Any, path: str) -> bytes | None:
+    """Return None if blob does not exist; raise SequenceBundleReadError if it exists but download fails."""
+    if bucket is None:
+        return None
+    try:
+        blob = bucket.blob(path)
+        exists = bool(blob.exists())
+    except Exception as exc:
+        raise SequenceBundleReadError(
+            f"sequence_blob_exists_failed:{path}:{type(exc).__name__}:{exc}"
+        ) from exc
+    if not exists:
+        return None
+    try:
+        return bytes(blob.download_as_bytes())
+    except Exception as exc:
+        raise SequenceBundleReadError(
+            f"sequence_blob_download_failed:{path}:{type(exc).__name__}:{exc}"
+        ) from exc
 
 
 def _blob_read_json(bucket: Any, path: str) -> dict[str, Any] | None:
@@ -177,9 +204,8 @@ def derive_prep_expected_row_counts(
         if raw is None:
             return None
         loaded_batches += 1
-        with np.load(io.BytesIO(raw), allow_pickle=True) as data:
-            if "dates" not in data.files:
-                return None
+        data = load_oof_npz(raw, legacy=True, keys=("dates",))
+        if data:
             dates_10 = np.asarray(data["dates"]).astype(str).astype("U10")
             if dates_10.size == 0:
                 continue
@@ -232,9 +258,8 @@ def derive_prep_expected_keys_by_fold(
         if raw is None:
             return None
         loaded_batches += 1
-        with np.load(io.BytesIO(raw), allow_pickle=True) as data:
-            if "dates" not in data.files or "symbols" not in data.files:
-                return None
+        data = load_oof_npz(raw, legacy=True, keys=("dates", "symbols"))
+        if data:
             dates = np.asarray(data["dates"]).astype(str).astype("U10")
             in_any = (dates >= min_te) & (dates <= max_te)
             if not np.any(in_any):
@@ -489,33 +514,71 @@ def derive_sequence_expected_keys(
     if not eff_seq_prefix:
         return {}
 
+    seq_manifest_path = f"{eff_seq_prefix}/prep/sequence_manifest.json"
+    seq_manifest: dict[str, Any] | None = None
+    manifest_declared_shards = False
+    if _blob_exists(bucket, seq_manifest_path):
+        raw_seq_manifest = _blob_read_bytes_strict(bucket, seq_manifest_path)
+        if raw_seq_manifest is None:
+            raise SequenceBundleReadError(f"sequence_manifest_unreadable:{seq_manifest_path}")
+        try:
+            parsed_sm = json.loads(raw_seq_manifest.decode("utf-8").lstrip("\ufeff"))
+        except Exception as exc:
+            raise SequenceBundleReadError(
+                f"sequence_manifest_invalid_json:{seq_manifest_path}:{exc}"
+            ) from exc
+        if not isinstance(parsed_sm, dict):
+            raise SequenceBundleReadError(f"sequence_manifest_not_object:{seq_manifest_path}")
+        seq_manifest = parsed_sm
+        sm_checksums = seq_manifest.get("output_checksums")
+        sm_brows = seq_manifest.get("batch_rows")
+        if (
+            (isinstance(sm_checksums, Mapping) and any(str(p).endswith(".npz") for p in sm_checksums))
+            or (isinstance(sm_brows, list) and bool(sm_brows))
+        ):
+            manifest_declared_shards = True
+
     seq_batch_paths = _resolve_batch_paths(
         bucket,
         prefix=eff_seq_prefix,
-        manifest_path=f"{eff_seq_prefix}/prep/sequence_manifest.json",
+        manifest_path=seq_manifest_path,
         batch_count=sequence_batch_count,
     )
     if not seq_batch_paths:
         return {}
-
-    # Load symbol_market map (prep/symbol_market.json; for TimeXer, canonical shards agree with it).
-    symbol_market = _blob_read_json(bucket, f"{norm_prep}/prep/symbol_market.json") if norm_prep else None
-    if not isinstance(symbol_market, dict) or not symbol_market:
+    any_shard_exists = any(_blob_exists(bucket, sp) for sp in seq_batch_paths)
+    if not manifest_declared_shards and not any_shard_exists:
         return {}
+
+    # Sequence bundle files exist or are explicitly declared in sequence_manifest.json:
+    # fail explicitly on ANY read/parse error — never silently fall back to coverage threshold!
+    symbol_market_path = f"{norm_prep}/prep/symbol_market.json" if norm_prep else ""
+    raw_symbol_market = _blob_read_bytes_strict(bucket, symbol_market_path) if symbol_market_path else None
+    if raw_symbol_market is None:
+        raise SequenceBundleReadError(f"sequence_symbol_market_missing:{symbol_market_path}")
+    try:
+        symbol_market = json.loads(raw_symbol_market.decode("utf-8").lstrip("\ufeff"))
+    except Exception as exc:
+        raise SequenceBundleReadError(
+            f"sequence_symbol_market_unreadable:{symbol_market_path}:{exc}"
+        ) from exc
+    if not isinstance(symbol_market, dict) or not symbol_market:
+        raise SequenceBundleReadError(f"sequence_symbol_market_empty:{symbol_market_path}")
 
     seq_records: list[dict[str, Any]] = []
     for spath in seq_batch_paths:
-        raw = _blob_read_bytes(bucket, spath)
+        raw = _blob_read_bytes_strict(bucket, spath)
         if raw is None:
-            return {}
-        with np.load(io.BytesIO(raw), allow_pickle=True) as data:
-            if "sequence_records" not in data.files:
-                return {}
-            for row in data["sequence_records"].tolist():
-                if isinstance(row, dict) and row.get("close"):
-                    seq_records.append(row)
+            raise SequenceBundleReadError(f"sequence_shard_missing:{spath}")
+        try:
+            rows = load_sequence_records_npz(raw)
+        except (ValueError, pickle.UnpicklingError, OSError) as exc:
+            raise SequenceBundleReadError(f"sequence_shard_unreadable:{spath}:{exc}") from exc
+        for row in rows:
+            if row.get("close"):
+                seq_records.append(row)
     if not seq_records:
-        return {}
+        raise SequenceBundleReadError(f"sequence_records_empty:{eff_seq_prefix}")
 
     params = _resolve_profile_sequence_params(profile_schema_version)
     derived: dict[str, dict[str, set[tuple[str, str]]]] = {}
@@ -545,6 +608,9 @@ def derive_sequence_expected_keys(
         src_prefix = str(prep_manifest.get("source_gcs_prefix") or "").strip().rstrip("/")
         if src_prefix:
             src_checksums = prep_manifest.get("source_checksums")
+            src_declared = isinstance(src_checksums, Mapping) and any(
+                str(p).endswith(".npz") for p in src_checksums.keys()
+            )
             if isinstance(src_checksums, Mapping):
                 src_paths = sorted(str(p) for p in src_checksums.keys() if str(p).endswith(".npz"))
             else:
@@ -553,18 +619,19 @@ def derive_sequence_expected_keys(
                     prefix=src_prefix,
                     manifest_path=f"{src_prefix}/prep/immutable_receipt.json",
                 )
-            if src_paths:
+            if src_paths and (src_declared or any(_blob_exists(bucket, p) for p in src_paths)):
                 src_dates_by_sym: dict[str, np.ndarray] = {}
-                all_src_ok = True
                 for spath in src_paths:
-                    raw = _blob_read_bytes(bucket, spath)
+                    raw = _blob_read_bytes_strict(bucket, spath)
                     if raw is None:
-                        all_src_ok = False
-                        break
-                    with np.load(io.BytesIO(raw), allow_pickle=True) as data:
-                        if "dates" not in data.files or "symbols" not in data.files:
-                            all_src_ok = False
-                            break
+                        raise SequenceBundleReadError(f"sequence_source_shard_missing:{spath}")
+                    try:
+                        data = load_oof_npz(raw, legacy=True, keys=("dates", "symbols"))
+                    except (ValueError, pickle.UnpicklingError, OSError) as exc:
+                        raise SequenceBundleReadError(
+                            f"sequence_source_shard_unreadable:{spath}:{exc}"
+                        ) from exc
+                    if data:
                         ds = np.asarray(data["dates"]).astype(str).astype("U10")
                         ss = np.asarray(data["symbols"]).astype(str)
                         order = np.lexsort((ds, ss))
@@ -573,15 +640,16 @@ def derive_sequence_expected_keys(
                         bounds = np.flatnonzero(np.r_[True, ss_o[1:] != ss_o[:-1], True])
                         for a, b in zip(bounds[:-1], bounds[1:]):
                             src_dates_by_sym[str(ss_o[a])] = ds_o[a:b]
-                if all_src_ok and src_dates_by_sym:
-                    derived["TimeXer"] = _derive_timexer_keys_by_fold(
-                        seq_records,
-                        src_dates_by_sym=src_dates_by_sym,
-                        symbol_market=symbol_market,
-                        norm_windows=norm_windows,
-                        seq_len=params["TimeXer"]["seq_len"],
-                        max_stale=params["TimeXer"]["max_stale"],
-                        pred_len=params["TimeXer"]["pred_len"],
-                    )
+                if not src_dates_by_sym:
+                    raise SequenceBundleReadError(f"sequence_source_dates_empty:{src_prefix}")
+                derived["TimeXer"] = _derive_timexer_keys_by_fold(
+                    seq_records,
+                    src_dates_by_sym=src_dates_by_sym,
+                    symbol_market=symbol_market,
+                    norm_windows=norm_windows,
+                    seq_len=params["TimeXer"]["seq_len"],
+                    max_stale=params["TimeXer"]["max_stale"],
+                    pred_len=params["TimeXer"]["pred_len"],
+                )
 
     return derived

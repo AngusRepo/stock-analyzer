@@ -468,7 +468,7 @@ async def _walk_forward_run_impl(req: WalkForwardRequest):
         # into oof_request.json so verify_publish never requires manual --expected-rows-per-family.
         expected_rows_per_family: int | None = None
         expected_rows_per_fold: dict[str, int] | None = None
-        if req.prep_gcs_prefix and source_bucket is not None:
+        if oof_producer == "colab" and req.prep_gcs_prefix and source_bucket is not None:
             from services.oof_expected_rows import derive_prep_expected_row_counts
 
             derived_counts = derive_prep_expected_row_counts(

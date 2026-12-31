@@ -69,6 +69,68 @@ _STRING_PUSH_OPCODES = frozenset({
     "BINSTRING",
 })
 
+# Strict pickle opcode allowlist for sequence_records_v3 object arrays:
+# allows ONLY NumPy ndarray reconstruction (via the 4 allowlisted globals) and plain
+# dict / list / tuple / str / bytes / int / float / bool / None construction.
+# Explicitly excludes EXT1/2/4, PERSID/BINPERSID, INST, OBJ, NEWOBJ, NEWOBJ_EX, etc.
+_SEQUENCE_RECORD_ALLOWED_OPCODES = frozenset({
+    "PROTO",
+    "FRAME",
+    "STOP",
+    "MARK",
+    "POP",
+    "POP_MARK",
+    "DUP",
+    "GET",
+    "BINGET",
+    "LONG_BINGET",
+    "PUT",
+    "BINPUT",
+    "LONG_BINPUT",
+    "MEMOIZE",
+    "NONE",
+    "NEWTRUE",
+    "NEWFALSE",
+    "INT",
+    "BININT",
+    "BININT1",
+    "BININT2",
+    "LONG",
+    "LONG1",
+    "LONG4",
+    "FLOAT",
+    "BINFLOAT",
+    "STRING",
+    "BINSTRING",
+    "SHORT_BINSTRING",
+    "UNICODE",
+    "SHORT_BINUNICODE",
+    "BINUNICODE",
+    "BINUNICODE8",
+    "BINBYTES",
+    "SHORT_BINBYTES",
+    "BINBYTES8",
+    "EMPTY_LIST",
+    "LIST",
+    "APPEND",
+    "APPENDS",
+    "EMPTY_TUPLE",
+    "TUPLE",
+    "TUPLE1",
+    "TUPLE2",
+    "TUPLE3",
+    "EMPTY_DICT",
+    "DICT",
+    "SETITEM",
+    "SETITEMS",
+    "GLOBAL",
+    "STACK_GLOBAL",
+    "REDUCE",
+    "BUILD",
+})
+_PLAIN_SEQUENCE_SCALAR_TYPES = (str, int, float, bool, type(None))
+_SEQUENCE_MAX_NESTING_DEPTH = 16
+
 
 def as_unicode_array(values: Any) -> np.ndarray:
     """Convert a 1-D sequence of text-like values to fixed-width Unicode (`<U`), never `dtype=object`."""
@@ -149,7 +211,12 @@ def _read_npy_header(fp: Any, *, member_name: str) -> tuple[tuple[int, ...], boo
     return tuple(int(dim) for dim in shape), bool(fortran_order), np.dtype(dtype)
 
 
-def _scan_legacy_object_pickle_bytes(raw: bytes, *, member_name: str) -> None:
+def _scan_legacy_object_pickle_bytes(
+    raw: bytes,
+    *,
+    member_name: str,
+    allowed_opcodes: frozenset[str] | None = None,
+) -> None:
     """Static `pickletools.genops` guard executed BEFORE restricted unpickling."""
     stack: list[Any] = []
     memo: dict[int, Any] = {}
@@ -162,6 +229,10 @@ def _scan_legacy_object_pickle_bytes(raw: bytes, *, member_name: str) -> None:
                     f"forbidden_opcode:{name} in {member_name!r}"
                 )
             if name in ("PERSID", "BINPERSID"):
+                raise pickle.UnpicklingError(
+                    f"forbidden_opcode:{name} in {member_name!r}"
+                )
+            if allowed_opcodes is not None and name not in allowed_opcodes:
                 raise pickle.UnpicklingError(
                     f"forbidden_opcode:{name} in {member_name!r}"
                 )
@@ -405,3 +476,109 @@ def load_oof_npz(
     except zipfile.BadZipFile as exc:
         raise ValueError(f"oof_npz_invalid_zip:{exc}") from exc
     return arrays
+
+
+def _validate_plain_sequence_value(
+    value: Any,
+    *,
+    member_name: str,
+    depth: int = 0,
+) -> None:
+    """Recursively verify value uses ONLY exact built-in plain dict/list/tuple/str/int/float/bool/None."""
+    if depth > _SEQUENCE_MAX_NESTING_DEPTH:
+        raise ValueError(f"oof_npz_sequence_nesting_too_deep:{member_name}")
+    val_type = type(value)
+    if val_type in _PLAIN_SEQUENCE_SCALAR_TYPES:
+        return
+    if val_type is list or val_type is tuple:
+        for item in value:
+            _validate_plain_sequence_value(item, member_name=member_name, depth=depth + 1)
+        return
+    if val_type is dict:
+        for k, v in value.items():
+            if type(k) is not str:
+                raise ValueError(
+                    f"oof_npz_sequence_non_str_dict_key:{member_name}:{type(k).__name__}"
+                )
+            _validate_plain_sequence_value(v, member_name=member_name, depth=depth + 1)
+        return
+    raise ValueError(f"oof_npz_sequence_forbidden_type:{member_name}:{val_type.__name__}")
+
+
+def _load_sequence_records_object_array(
+    raw_npy_bytes: bytes,
+    *,
+    member_name: str,
+    expected_shape: tuple[int, ...],
+) -> list[dict[str, Any]]:
+    key = member_name[:-4] if member_name.endswith(".npy") else member_name
+    stream = io.BytesIO(raw_npy_bytes)
+    header_shape, _, dtype = _read_npy_header(stream, member_name=member_name)
+    if not dtype.hasobject or header_shape != expected_shape or len(expected_shape) != 1:
+        raise ValueError(f"oof_npz_sequence_header_mismatch:{key}")
+    pickle_bytes = stream.read()
+    _scan_legacy_object_pickle_bytes(
+        pickle_bytes,
+        member_name=member_name,
+        allowed_opcodes=_SEQUENCE_RECORD_ALLOWED_OPCODES,
+    )
+    obj = _RestrictedStringArrayUnpickler(
+        io.BytesIO(pickle_bytes),
+        member_name=member_name,
+    ).load()
+
+    if not isinstance(obj, np.ndarray):
+        raise ValueError(f"oof_npz_sequence_not_ndarray:{key}:{type(obj).__name__}")
+    if tuple(obj.shape) != expected_shape or obj.ndim != 1:
+        raise ValueError(
+            f"oof_npz_sequence_shape_mismatch:{key}:{obj.shape}!={expected_shape}"
+        )
+
+    records: list[dict[str, Any]] = []
+    for element in obj.tolist():
+        if type(element) is not dict:
+            raise ValueError(
+                f"oof_npz_sequence_non_dict_element:{key}:{type(element).__name__}"
+            )
+        _validate_plain_sequence_value(element, member_name=member_name, depth=0)
+        records.append(element)
+    return records
+
+
+def load_sequence_records_npz(
+    raw_or_path: bytes | bytearray | memoryview | os.PathLike[str] | str | io.IOBase,
+    *,
+    key: str = "sequence_records",
+) -> list[dict[str, Any]]:
+    """Load `sequence_records` from a Modal `sequence_records_v3` `.npz` via restricted deserialization.
+
+    Security guarantees:
+    - Never calls `np.load(..., allow_pickle=True)`.
+    - Eagerly inspects EVERY zip member name & `.npy` header first (M6).
+    - Static `pickletools.genops` scan enforces strict opcode allowlist and the 4 NumPy reconstruct globals.
+    - Runtime `_RestrictedStringArrayUnpickler` enforces the exact same 4 globals and blocks `persistent_load`.
+    - Recursively validates every record is an exact `dict` containing ONLY exact built-in
+      `dict` / `list` / `tuple` / `str` / `int` / `float` / `bool` / `None` (no subclasses or callables).
+    """
+    member_name = f"{key}.npy"
+    buf = _open_zip_buffer(raw_or_path)
+    try:
+        with zipfile.ZipFile(buf, "r") as zf:
+            parsed = _inspect_zip_headers(zf, allow_object=True)
+            if member_name not in parsed:
+                raise ValueError(f"oof_npz_missing_keys:{key}")
+            info, shape, _fortran_order, dtype = parsed[member_name]
+            if dtype.hasobject:
+                raw_member = zf.read(info)
+                return _load_sequence_records_object_array(
+                    raw_member,
+                    member_name=member_name,
+                    expected_shape=shape,
+                )
+            with zf.open(info, "r") as fp:
+                arr = npy_format.read_array(fp, allow_pickle=False)
+            if arr.size == 0:
+                return []
+            raise ValueError(f"oof_npz_sequence_invalid_dtype:{key}:{arr.dtype}")
+    except zipfile.BadZipFile as exc:
+        raise ValueError(f"oof_npz_invalid_zip:{exc}") from exc

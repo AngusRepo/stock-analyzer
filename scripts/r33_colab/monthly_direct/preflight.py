@@ -27,7 +27,11 @@ import tempfile
 from typing import Any, Callable, Mapping, Sequence
 
 from scripts.r33_colab.poller.auth_store import derive_run_key, validate_sha256_hex
-from scripts.r33_colab.poller.c3_adapter import DetachedC3RunnerAdapter, is_runner_lock_held
+from scripts.r33_colab.poller.c3_adapter import (
+    DetachedC3RunnerAdapter,
+    is_runner_lock_held,
+    plan_stage_objects_for_request,
+)
 from scripts.r33_colab.poller.keychain import validate_shared_boot_ledger_permissions
 from scripts.r33_colab.poller.poller import (
     ExternalRequest,
@@ -1101,6 +1105,10 @@ def run_preflight(
     for err in adapter_errs:
         if err not in errors:
             errors.append(err)
+    if "stage_items_gcs_missing" in adapter_errs:
+        planned, _ = plan_stage_objects_for_request(request, gcs_store)
+        missing = [obj.gcs_path for obj in planned if not gcs_store.exists(obj.gcs_path)]
+        errors.append(f"stage_items_missing_files:count={len(missing)}:first={missing[:10]}")
 
     # 9. Monthly mutex check (runner lock + sibling active lock).
     try:
@@ -1164,6 +1172,13 @@ def run_preflight(
                 roster_models=loaded.models,
                 equivalence_table_path=equiv_table_path,
             )
+            from services.alpha_model_roster import R33_CANDIDATE_MODELS
+
+            unknown = sorted(
+                set(resolve_canonical_model_names(loaded.models, repo_root=config.repo_root)) - set(R33_CANDIDATE_MODELS)
+            )
+            if unknown:
+                errors.append(f"unknown_roster_models:{','.join(unknown)}")
             cross_env_guard["equivalence_source"] = equiv_source
             cross_env_guard["equivalence_table_sha256"] = equiv_sha256
             cross_env_guard["operator_notice"] = FULL_FIT_GPU_TYPE_OPERATOR_NOTICE

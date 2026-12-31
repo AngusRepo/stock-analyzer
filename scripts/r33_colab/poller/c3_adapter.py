@@ -331,7 +331,6 @@ _MARKET_ARM_TO_BLOCKS: Mapping[str, tuple[str, ...]] = {
     "mkt18o": ("history", "capture_extra", "us_credit", "official_flow"),
 }
 _MARKET_ARM_SUFFIX_RE = re.compile(r"(?:^|_)(mkt(?:0|9|16o|18o|16|18))$", re.IGNORECASE)
-_R33_PROFILE_SCHEMA = "r33-active8-profiles-v1"
 _PRICE_MANIFEST_SUFFIX = "daily_price_full_vintage/manifest.json"
 _OFFICIAL_FLOW_FOLDER = "institutional_amount_summary_full_vintage"
 _US_QUOTE_REQUIRED_FIELDS: tuple[str, ...] = ("sox", "gspc", "vix", "dxy")
@@ -387,24 +386,16 @@ def _resolve_required_market_blocks(request: ExternalRequest) -> tuple[str, ...]
                     tokens.append(tok)
 
     # Load canonical challenger slot/base maps from ml-controller when available.
-    slots_map: dict[str, str] = {}
-    retired_slots: set[str] = set()
-    r33_profile = _R33_PROFILE_SCHEMA
-    try:
-        ctrl_root = str(Path(__file__).resolve().parents[3] / "ml-controller")
-        if ctrl_root not in sys.path:
-            sys.path.insert(0, ctrl_root)
-        from services.alpha_model_roster import (
-            R33_CHALLENGER_SLOTS,
-            R33_RETIRED_CHALLENGER_SLOTS,
-        )
-        from services.formal_feature_contract import R33_PROFILE
+    # Fail closed: a roster import error must stop planning, never shrink the market file list.
+    ctrl_root = str(Path(__file__).resolve().parents[3] / "ml-controller")
+    if ctrl_root not in sys.path:
+        sys.path.insert(0, ctrl_root)
+    from services.alpha_model_roster import R33_CHALLENGER_SLOTS, R33_RETIRED_CHALLENGER_SLOTS
+    from services.formal_feature_contract import R33_PROFILE
 
-        slots_map = dict(R33_CHALLENGER_SLOTS)
-        retired_slots = set(R33_RETIRED_CHALLENGER_SLOTS.keys())
-        r33_profile = str(R33_PROFILE)
-    except Exception:
-        pass
+    slots_map = dict(R33_CHALLENGER_SLOTS)
+    retired_slots = set(R33_RETIRED_CHALLENGER_SLOTS)
+    r33_profile = str(R33_PROFILE)
 
     if request.request_kind == "oof":
         _extend_tokens(payload.get("models"))
@@ -887,6 +878,12 @@ def plan_stage_objects_for_request(
                         errors=errors,
                     )
 
+        if idx_prep == 0:
+            # Required prep metadata read by training & sequence runtimes (Card #1066 CR r1 Suggestion 1):
+            # explicitly require both so preflight blocks BEFORE boot if either is missing from GCS.
+            for required_prep_meta in ("feature_names.json", "symbol_market.json"):
+                meta_path = f"{prep_prefix}/prep/{required_prep_meta}"
+                _add_obj(meta_path, category=_prep_category_for(meta_path), counts_as_data=True)
         for obj_path in gcs_store.list_paths(f"{prep_prefix}/prep/"):
             if obj_path.endswith("/"):
                 continue

@@ -25,6 +25,7 @@ Implements SPEC §2.4 (OOF verification) + CR r1 hardening (B1-B4, M1-M2):
 from __future__ import annotations
 
 import json
+import pickle
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Mapping
@@ -124,8 +125,51 @@ class _SingleBlobOverrideBucket:
         return self._base.list_blobs(*args, **kwargs)
 
 
+class _TrustedStagedInputsBlob:
+    """Read-only blob backed strictly by `staged_inputs_dir` (NEVER reads `outbox_dir`)."""
+
+    def __init__(self, base_dir: Path, name: str) -> None:
+        self._base_dir = base_dir
+        self.name = normalize_rel_path(name)
+
+    def _resolve_path(self) -> Path | None:
+        candidate = (self._base_dir / self.name).resolve()
+        try:
+            candidate.relative_to(self._base_dir)
+        except ValueError as exc:
+            raise VerificationError(
+                "invalid_relative_path",
+                f"Staged input path escapes staged_inputs_dir: {self.name}",
+            ) from exc
+        return candidate if candidate.is_file() else None
+
+    def exists(self) -> bool:
+        return self._resolve_path() is not None
+
+    def download_as_bytes(self) -> bytes:
+        path = self._resolve_path()
+        if path is None:
+            raise FileNotFoundError(f"staged_input_object_missing:{self.name}")
+        return path.read_bytes()
+
+    def download_as_text(self, encoding: str = "utf-8") -> str:
+        return self.download_as_bytes().decode(encoding)
+
+
+class _TrustedStagedInputsBucket:
+    """Read-only bucket consulting strictly `staged_inputs_dir` (NEVER Colab `outbox_dir`)."""
+
+    name = "<redacted-staged-inputs>"
+
+    def __init__(self, staged_inputs_dir: Path) -> None:
+        self._base_dir = Path(staged_inputs_dir).resolve()
+
+    def blob(self, name: str) -> _TrustedStagedInputsBlob:
+        return _TrustedStagedInputsBlob(self._base_dir, name)
+
+
 class _ReadOnlyCompositeBucket:
-    """Read-only overlay consulting primary bucket (outbox + staged inputs) then optional source bucket."""
+    """Read-only overlay consulting primary trusted staged inputs then optional source bucket."""
 
     def __init__(self, primary: Any, fallback: Any | None) -> None:
         self._primary = primary
@@ -263,6 +307,7 @@ def verify_oof_outbox(
     from services.formal_feature_contract import R33_PROFILE
     from services.oof_expected_rows import (
         SEQUENCE_BUNDLE_OOF_MODELS,
+        SequenceBundleReadError,
         derive_prep_expected_keys_by_fold,
         derive_sequence_expected_keys,
         resolve_sequence_min_coverage,
@@ -413,25 +458,62 @@ def verify_oof_outbox(
         )
     anchored_expected_sha = next(iter(producer_sha_anchors.values()))
 
+    # 1. Recompute Mac sha256 for every file in outbox and match VM sha256 manifest.
+    # Runs BEFORE reading any prep/sequence inputs so stray/poisoned outbox files are rejected immediately.
+    mac_sha_map, parsed_vm = verify_outbox_sha256_manifest(
+        outbox_dir,
+        vm_sha256_manifest,
+        ignore_paths=ignore_outbox_paths,
+    )
+    if norm_manifest_path not in mac_sha_map:
+        raise VerificationError(
+            "oof_manifest_not_in_outbox",
+            f"OOF manifest {norm_manifest_path!r} is missing from verified outbox files",
+        )
+
+    # 1b. Early prefix whitelist + M7 Artifact Format Gate (B2 & M7):
+    # Runs BEFORE any ml-controller validator or prep/sequence reader touches any files
+    # (blocks out-of-scope files, dtype=object .npz, and forbidden extensions).
+    allowed_prefixes = _derive_oof_allowed_prefixes(oof_request, req_cohort_id)
+    validate_outbox_upload_scope(
+        mac_sha_map.keys(),
+        allowed_prefixes=allowed_prefixes,
+        outbox_dir=outbox_dir,
+    )
+
     # 2. Point GCS shim/adapter at local outbox (+ optional read-only staged inputs for prep/manifest.json).
+    # CRITICAL (Card #1066 CR r1 Must-Fix 1): `inputs_read_bucket` used to derive expected rows/keys
+    # MUST read ONLY from trusted `staged_inputs_dir` and/or read-only `source_bucket` — NEVER `outbox_dir`!
     read_bucket = bucket if bucket is not None else LocalOutboxBucket(
         outbox_dir,
         staged_inputs_dir=staged_inputs_dir,
     )
-    inputs_read_bucket = (
-        _ReadOnlyCompositeBucket(read_bucket, source_bucket)
-        if source_bucket is not None
-        else read_bucket
+    staged_only_bucket = (
+        _TrustedStagedInputsBucket(staged_inputs_dir)
+        if staged_inputs_dir is not None
+        else None
     )
+    if staged_only_bucket is not None and source_bucket is not None:
+        inputs_read_bucket: Any = _ReadOnlyCompositeBucket(staged_only_bucket, source_bucket)
+    elif staged_only_bucket is not None:
+        inputs_read_bucket = staged_only_bucket
+    else:
+        inputs_read_bucket = source_bucket
 
     # Card #1066 Item 6: Derive expected canonical prep rows & exact keys per fold if prep shards are
-    # accessible via staged_inputs_dir or read-only source_bucket (no manual fill required).
-    derived_prep = derive_prep_expected_keys_by_fold(
-        inputs_read_bucket,
-        prep_gcs_prefix=req_prep_prefix,
-        windows=raw_req_windows,
-        batch_count=int(oof_request.get("batch_count") or 0) or None,
-    )
+    # accessible via trusted staged_inputs_dir or read-only source_bucket (NEVER outbox_dir!).
+    try:
+        derived_prep = derive_prep_expected_keys_by_fold(
+            inputs_read_bucket,
+            prep_gcs_prefix=req_prep_prefix,
+            windows=raw_req_windows,
+            batch_count=int(oof_request.get("batch_count") or 0) or None,
+        )
+    except (ValueError, pickle.UnpicklingError, OSError) as exc:
+        raise VerificationError(
+            "oof_prep_bundle_read_failed",
+            f"Failed to read trusted prep bundle shards: {exc}",
+        ) from exc
     derived_prep_counts: dict[str, int] | None = derived_prep[0] if derived_prep is not None else None
     derived_prep_keys: dict[str, set[tuple[str, str]]] | None = derived_prep[1] if derived_prep is not None else None
 
@@ -492,27 +574,6 @@ def verify_oof_outbox(
             details={"anchors": rows_anchors},
         )
     anchored_expected_rows_per_family = next(iter(rows_anchors.values()))
-
-    # 1. Recompute Mac sha256 for every file in outbox and match VM sha256 manifest.
-    mac_sha_map, parsed_vm = verify_outbox_sha256_manifest(
-        outbox_dir,
-        vm_sha256_manifest,
-        ignore_paths=ignore_outbox_paths,
-    )
-    if norm_manifest_path not in mac_sha_map:
-        raise VerificationError(
-            "oof_manifest_not_in_outbox",
-            f"OOF manifest {norm_manifest_path!r} is missing from verified outbox files",
-        )
-
-    # 1b. Early prefix whitelist + M7 Artifact Format Gate (B2 & M7):
-    # Runs BEFORE any ml-controller validator touches outbox files (blocks dtype=object .npz & forbidden extensions).
-    allowed_prefixes = _derive_oof_allowed_prefixes(oof_request, req_cohort_id)
-    validate_outbox_upload_scope(
-        mac_sha_map.keys(),
-        allowed_prefixes=allowed_prefixes,
-        outbox_dir=outbox_dir,
-    )
 
     # 3. Parse manifest and verify independent 4-way SHA anchor + request binding + REAL validator.
     try:
@@ -936,16 +997,22 @@ def verify_oof_outbox(
     seq_family_models = tuple(m for m in family_models if m in SEQUENCE_BUNDLE_OOF_MODELS)
     full_pool_family_models = tuple(m for m in family_models if m not in SEQUENCE_BUNDLE_OOF_MODELS)
 
-    derived_seq_keys = derive_sequence_expected_keys(
-        inputs_read_bucket,
-        prep_gcs_prefix=req_prep_prefix,
-        sequence_gcs_prefix=req_seq_prefix or str(manifest.get("sequence_gcs_prefix") or "").strip() or None,
-        windows=raw_req_windows,
-        models=seq_family_models,
-        sequence_batch_count=int(oof_request.get("sequence_batch_count") or manifest.get("sequence_batch_count") or 0) or None,
-        profile_schema_version=req_profile_schema or str(manifest.get("model_profile_schema_version") or "").strip() or None,
-        legacy_nf_unaligned=legacy_nf_unaligned,
-    )
+    try:
+        derived_seq_keys = derive_sequence_expected_keys(
+            inputs_read_bucket,
+            prep_gcs_prefix=req_prep_prefix,
+            sequence_gcs_prefix=req_seq_prefix or str(manifest.get("sequence_gcs_prefix") or "").strip() or None,
+            windows=raw_req_windows,
+            models=seq_family_models,
+            sequence_batch_count=int(oof_request.get("sequence_batch_count") or manifest.get("sequence_batch_count") or 0) or None,
+            profile_schema_version=req_profile_schema or str(manifest.get("model_profile_schema_version") or "").strip() or None,
+            legacy_nf_unaligned=legacy_nf_unaligned,
+        )
+    except (SequenceBundleReadError, ValueError, pickle.UnpicklingError, OSError) as exc:
+        raise VerificationError(
+            "oof_sequence_bundle_read_failed",
+            f"Sequence bundle file exists/declared but failed to read or parse (refusing coverage fallback): {exc}",
+        ) from exc
     verification_warnings: list[str] = []
 
     for window in windows:

@@ -5061,7 +5061,7 @@ test('Card #1044 SA #1: learningMirrorRecorder outbox writer stays pinned to OPS
   const env: any = {
     KV: kv,
     OPS_DB: opsD1,
-    HYPERDRIVE: { connectionString: 'postgres://unused:unused@127.0.0.1:5432/unused' },
+    HYPERDRIVE: { connectionString: 'postgres://unused@127.0.0.1:5432/unused' },
     MULTI_D1_ACTIVE_DOMAINS: 'ops,learning',
     MULTI_D1_STRICT: 'true',
     ML_CONTROLLER_URL: 'https://controller.invalid',

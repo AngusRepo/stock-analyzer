@@ -1329,7 +1329,7 @@ test('Card #1044 SA #1: drainKvLostMarkersToOutbox stays pinned to OPS D1 when o
     KV: kv as unknown as KVNamespace,
     OPS_DB: opsD1,
     DB: opsD1,
-    HYPERDRIVE: { connectionString: 'postgres://unused:unused@127.0.0.1:5432/unused' },
+    HYPERDRIVE: { connectionString: 'postgres://unused@127.0.0.1:5432/unused' },
     MULTI_D1_ACTIVE_DOMAINS: 'ops,learning',
     MULTI_D1_STRICT: 'true',
   }

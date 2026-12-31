@@ -31,6 +31,7 @@ import argparse
 import ast
 from collections import defaultdict
 from dataclasses import dataclass, field
+import functools
 import gzip
 import hashlib
 import importlib.util
@@ -1897,13 +1898,38 @@ _MARKER_NAME_RE = re.compile(r"\$?\{\s*([A-Za-z_]\w*)\s*\}")
 class SourceScalars:
     """What `${NAME}` may stand for: the literal bound to NAME, else only tokens written in the production source."""
 
-    def __init__(self, repo_root: Path, rel_path: str) -> None:
+    def __init__(
+        self,
+        repo_root: Path,
+        rel_path: str,
+        *,
+        text_cache: dict[str, str] | None = None,
+        consts_cache: dict[str, dict[str, set[str]]] | None = None,
+        imports_cache: dict[str, list[str]] | None = None,
+    ) -> None:
         self.consts: dict[str, set[str]] = {}
         texts: list[str] = []
-        for rel in [rel_path, *_resolve_direct_local_imports(repo_root, rel_path)]:
-            text = (repo_root / rel).read_text(encoding="utf-8-sig")
+        if imports_cache is not None and rel_path in imports_cache:
+            direct_imports = imports_cache[rel_path]
+        else:
+            direct_imports = _resolve_direct_local_imports(repo_root, rel_path)
+            if imports_cache is not None:
+                imports_cache[rel_path] = direct_imports
+        for rel in [rel_path, *direct_imports]:
+            if text_cache is not None and rel in text_cache:
+                text = text_cache[rel]
+            else:
+                text = (repo_root / rel).read_text(encoding="utf-8-sig")
+                if text_cache is not None:
+                    text_cache[rel] = text
             texts.append(text)
-            for name, values in self._file_consts(rel, text).items():
+            if consts_cache is not None and rel in consts_cache:
+                f_consts = consts_cache[rel]
+            else:
+                f_consts = self._file_consts(rel, text)
+                if consts_cache is not None:
+                    consts_cache[rel] = f_consts
+            for name, values in f_consts.items():
                 self.consts.setdefault(name, values)  # the file itself wins over its imports
         self.text = "\n".join(texts)
         self.computed_numbers = rel_path in COMPUTED_NUMBER_FILES
@@ -1983,11 +2009,13 @@ class SourceScalars:
         return True
 
 
-def _marker_texts(literal: str) -> list[str]:
-    return [txt for is_m, txt in _split_template_markers(literal) if is_m]
+@functools.lru_cache(maxsize=65536)
+def _marker_texts(literal: str) -> tuple[str, ...]:
+    return tuple(txt for is_m, txt in _split_template_markers(literal) if is_m)
 
 
-def _split_template_markers(literal: str) -> list[tuple[bool, str]]:
+@functools.lru_cache(maxsize=65536)
+def _split_template_markers(literal: str) -> tuple[tuple[bool, str], ...]:
     """Split `literal` into `(is_marker, text)` chunks, supporting nested braces inside `${...}`."""
     parts: list[tuple[bool, str]] = []
     buf: list[str] = []
@@ -2036,9 +2064,10 @@ def _split_template_markers(literal: str) -> list[tuple[bool, str]]:
         i += 1
     if buf:
         parts.append((False, "".join(buf)))
-    return parts
+    return tuple(parts)
 
 
+@functools.lru_cache(maxsize=65536)
 def _has_template_marker(literal: str) -> bool:
     return any(is_m for is_m, _ in _split_template_markers(literal))
 
@@ -2092,6 +2121,7 @@ def _resolve_direct_local_imports(repo_root: Path, rel_path: str) -> list[str]:
     return imports
 
 
+@functools.lru_cache(maxsize=65536)
 def _template_regex(literal: str, *, greedy: bool = False) -> str:
     """Compile a template literal into a regex whose markers allow optional empty clauses cleanly."""
     parts = _split_template_markers(literal)
@@ -2657,16 +2687,39 @@ def verify_production_fidelity(
     """Direction 2: Verify EVERY registry D1 SQL still exists in its live production file."""
     errors: list[str] = []
     file_cache: dict[str, tuple[list[str], list[str], list[str], SourceScalars]] = {}
+    raw_frag_cache: dict[str, list[str]] = {}
+    raw_imports_cache: dict[str, list[str]] = {}
+    raw_text_cache: dict[str, str] = {}
+    raw_consts_cache: dict[str, dict[str, set[str]]] = {}
+
+    def _get_frags(rel: str) -> list[str]:
+        if rel not in raw_frag_cache:
+            raw_frag_cache[rel] = _extract_file_string_fragments(repo_root, rel)
+        return raw_frag_cache[rel]
+
+    def _get_imports(rel: str) -> list[str]:
+        if rel not in raw_imports_cache:
+            raw_imports_cache[rel] = _resolve_direct_local_imports(repo_root, rel)
+        return raw_imports_cache[rel]
 
     def _get_file_data(rel_path: str) -> tuple[list[str], list[str], list[str], SourceScalars]:
         if rel_path not in file_cache:
             norms = _extract_file_production_sql_norms(repo_root, rel_path)
-            frags = _extract_file_string_fragments(repo_root, rel_path)
+            frags = _get_frags(rel_path)
             imp_frags_set: set[str] = set()
-            for imp_rel in _resolve_direct_local_imports(repo_root, rel_path):
-                imp_frags_set.update(_extract_file_string_fragments(repo_root, imp_rel))
+            for imp_rel in _get_imports(rel_path):
+                imp_frags_set.update(_get_frags(imp_rel))
             file_cache[rel_path] = (
-                norms, frags, sorted(imp_frags_set, key=len, reverse=True), SourceScalars(repo_root, rel_path)
+                norms,
+                frags,
+                sorted(imp_frags_set, key=len, reverse=True),
+                SourceScalars(
+                    repo_root,
+                    rel_path,
+                    text_cache=raw_text_cache,
+                    consts_cache=raw_consts_cache,
+                    imports_cache=raw_imports_cache,
+                ),
             )
         return file_cache[rel_path]
 
@@ -2682,11 +2735,15 @@ def verify_production_fidelity(
                 for sib in sorted(full.parent.glob("*.ts")):
                     if sib == full or ".test." in sib.name:
                         continue
-                    stxt = sib.read_text(encoding="utf-8-sig")
+                    sib_rel = sib.relative_to(repo_root).as_posix()
+                    if sib_rel in raw_text_cache:
+                        stxt = raw_text_cache[sib_rel]
+                    else:
+                        stxt = sib.read_text(encoding="utf-8-sig")
+                        raw_text_cache[sib_rel] = stxt
                     if stem in stxt:
                         texts.append(stxt)
-                        sib_rel = sib.relative_to(repo_root).as_posix()
-                        frags_set.update(_extract_file_string_fragments(repo_root, sib_rel))
+                        frags_set.update(_get_frags(sib_rel))
                 # For generic retention row helpers (`retentionExactRows.ts`), column/index names
                 # come from `worker/domain-schemas/*.sql` via `PRAGMA table_info` / retention configs.
                 if stem == "retentionExactRows":

@@ -8,6 +8,7 @@ from pathlib import Path
 import shutil
 import sys
 import tempfile
+from typing import Any
 import unittest
 
 TESTS_DIR = Path(__file__).resolve().parent
@@ -23,6 +24,51 @@ from services import pg_sql_registry_loader as loader  # noqa: E402
 
 
 class TestPgSqlRegistryGenerator(unittest.TestCase):
+    _LIVE_CHECK_CACHE: tuple[bool, dict[str, Any], reg.RegistryBuildResult, dict[str, Any]] | None = None
+
+    @classmethod
+    def _get_live_repo_check(cls) -> tuple[bool, dict[str, Any], reg.RegistryBuildResult, dict[str, Any]]:
+        """Run one immutable live-repo bidirectional check and share it across read-only tests
+        that do not mutate any repo files (PR #1028 CR r3 #3). Mutating tests never use this cache."""
+        if cls._LIVE_CHECK_CACHE is None:
+            result = reg.build_registry(REPO_ROOT)
+            errors = list(result.errors)
+            errors.extend(reg.check_generated_freshness(REPO_ROOT, result))
+            errors.extend(reg.verify_production_fidelity(REPO_ROOT, result))
+            errors.extend(reg.validate_exempt_configuration(REPO_ROOT, result))
+            accounting = reg.compute_inventory_accounting(REPO_ROOT, result)
+            errors.extend(accounting["migrated_regressions"])
+            summary = {
+                "ok": len(errors) == 0,
+                "loaded_catalogs": list(result.loaded_catalogs),
+                "static_entries": len(result.static_entries),
+                "template_entries": len(result.template_entries),
+                "optional_where_templates": len(result.optional_where_templates),
+                "adapter_unservable": result.unservable,
+                "inventory": {
+                    "total_statements": accounting["total_statements"],
+                    "registered": accounting["registered"],
+                    "exempt": accounting["exempt"],
+                    "missing": accounting["missing"],
+                    "locked_writes": accounting.get("locked_writes", 0),
+                    "by_domain": {
+                        k: {
+                            "total": v["total"],
+                            "registered": v["registered"],
+                            "exempt": v["exempt"],
+                            "missing": v["missing"],
+                            "shared_missing": v.get("shared_missing", 0),
+                            "effective_missing": v.get("effective_missing", v["missing"]),
+                            "locked_writes": v.get("locked_writes", 0),
+                        }
+                        for k, v in accounting["by_domain"].items()
+                    },
+                },
+                "errors": errors,
+            }
+            cls._LIVE_CHECK_CACHE = (len(errors) == 0, summary, result, accounting)
+        return cls._LIVE_CHECK_CACHE
+
     def test_canonicalize_unifies_whitespace_and_preserves_string_literals(self) -> None:
         raw = "\n   SELECT  a,   b\tFROM   stocks\n WHERE  note = 'keep   two  spaces'  AND  id = ?  \n"
         canon = reg.canonicalize_d1_sql(raw)
@@ -32,7 +78,7 @@ class TestPgSqlRegistryGenerator(unittest.TestCase):
         self.assertEqual(loader.d1_sql_sha8(raw), reg.sha8_of_canonical(canon))
 
     def test_bidirectional_check_passes_on_live_repo_and_cutover_gates(self) -> None:
-        ok, summary = reg.run_bidirectional_check(REPO_ROOT)
+        ok, summary, _result, accounting = self._get_live_repo_check()
         self.assertTrue(ok, f"Expected live repo check pass, got errors: {summary['errors']}")
         self.assertIn("p0_pilot_sql_catalog.py", summary["loaded_catalogs"])
         self.assertGreaterEqual(summary["static_entries"], 79)
@@ -43,33 +89,28 @@ class TestPgSqlRegistryGenerator(unittest.TestCase):
         # Card #1044 Req #3: cross-domain multi_domain/system_meta gaps count into every affected domain
         self.assertGreater(summary["inventory"]["by_domain"]["execution"]["shared_missing"], 0)
         self.assertGreater(summary["inventory"]["by_domain"]["research"]["shared_missing"], 0)
-        ok_gate, gate_summary = reg.run_bidirectional_check(
-            REPO_ROOT,
-            require_zero_missing=("execution", "research"),
-        )
-        self.assertFalse(ok_gate)
+        gate_errors = reg.cutover_gate_errors(accounting, ("execution", "research"))
+        self.assertTrue(gate_errors)
         self.assertTrue(
-            any(e.startswith("cutover_gate_shared_missing_nonzero:execution:") for e in gate_summary["errors"]),
-            gate_summary["errors"],
+            any(e.startswith("cutover_gate_shared_missing_nonzero:execution:") for e in gate_errors),
+            gate_errors,
         )
         self.assertTrue(
-            any(e.startswith("cutover_gate_shared_missing_nonzero:research:") for e in gate_summary["errors"]),
-            gate_summary["errors"],
+            any(e.startswith("cutover_gate_shared_missing_nonzero:research:") for e in gate_errors),
+            gate_errors,
         )
 
     def test_cutover_gate_fails_red_when_domain_has_missing_statements(self) -> None:
-        ok, summary = reg.run_bidirectional_check(
-            REPO_ROOT,
-            require_zero_missing=("paper",),
-        )
-        self.assertFalse(ok)
+        _ok, _summary, _result, accounting = self._get_live_repo_check()
+        gate_errors = reg.cutover_gate_errors(accounting, ("paper",))
+        self.assertTrue(gate_errors)
         self.assertTrue(
-            any(e.startswith("cutover_gate_missing_nonzero:paper:") for e in summary["errors"]),
-            summary["errors"],
+            any(e.startswith("cutover_gate_missing_nonzero:paper:") for e in gate_errors),
+            gate_errors,
         )
 
     def test_lock_metadata_propagated_from_sql_write_locks(self) -> None:
-        res = reg.build_registry(REPO_ROOT)
+        _ok, _summary, res, _accounting = self._get_live_repo_check()
         self.assertEqual(res.errors, [])
         backfill = [
             e
@@ -472,14 +513,15 @@ def load_custom_secondary_variants(repo_root):
         self.assertEqual(hit["expected_params"], 2)
         self.assertNotIn("param_map", hit)
 
-        for bad_id, bad_d1, bad_pg in (
+        bad_specs = (
             ("bad.zero", "SELECT ?0", "SELECT $1"),
             ("bad.leading_zero", "SELECT ?01", "SELECT $1"),
             ("bad.gap", "SELECT ?1, ?3", "SELECT $1, $2"),
             ("bad.mixed", "SELECT ?, ?1", "SELECT $1, $2"),
             ("bad.dyn_numbered", "SELECT * FROM t WHERE id IN (?, ?) AND d <= ?1", "SELECT * FROM market.t WHERE id IN ($1, $2) AND d <= $1"),
-        ):
-            bad_pair = reg.RawCatalogPair(
+        )
+        bad_pairs = [
+            reg.RawCatalogPair(
                 catalog_module="test_cat.py",
                 statement_id=bad_id,
                 inventory_key=None,
@@ -491,7 +533,10 @@ def load_custom_secondary_variants(repo_root):
                 d1_sql=bad_d1,
                 pg_sql=bad_pg,
             )
-            bad_res = reg.build_registry(REPO_ROOT, extra_pairs=[bad_pair])
+            for bad_id, bad_d1, bad_pg in bad_specs
+        ]
+        bad_res = reg.build_registry(REPO_ROOT, extra_pairs=bad_pairs)
+        for bad_id, _bad_d1, _bad_pg in bad_specs:
             self.assertTrue(
                 any(bad_id in err and "numbered_placeholder" in err for err in bad_res.errors),
                 f"Expected numbered_placeholder rejection for {bad_id}, got {bad_res.errors}",

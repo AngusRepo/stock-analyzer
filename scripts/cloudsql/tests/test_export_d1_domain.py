@@ -165,6 +165,86 @@ class TestExportD1DomainUnit(unittest.TestCase):
             fresh_p.write_text('{"state": "PAUSED"}', encoding="utf-8")
             self.assertTrue(exp.check_export_window(now_tw=sun_dt, allow_sunday=True, sunday_drain_proof=fresh_p)[0])
 
+    def test_card_1063_approved_holiday_window_2027_01_01_and_guards(self) -> None:
+        """Card #1063: 2027-01-01 09:30-13:30 TW allowed ONLY when all 3 conditions hold:
+        (1) in APPROVED_HOLIDAY_WINDOWS, (2) equals current TW date, (3) --allow-holiday-date passed.
+        """
+        self.assertEqual(exp.APPROVED_HOLIDAY_WINDOWS, frozenset({"2027-01-01"}))
+
+        # Exact boundary checks on 2027-01-01 (Friday, TW holiday) with --allow-holiday-date 2027-01-01
+        self.assertFalse(
+            exp.check_export_window(
+                now_tw=dt.datetime(2027, 1, 1, 9, 29, tzinfo=TW_TZ),
+                allow_holiday_date="2027-01-01",
+            )[0],
+            "2027-01-01 09:29 MUST be rejected",
+        )
+        ok_start, msg_start = exp.check_export_window(
+            now_tw=dt.datetime(2027, 1, 1, 9, 30, tzinfo=TW_TZ),
+            allow_holiday_date="2027-01-01",
+        )
+        self.assertTrue(ok_start, f"2027-01-01 09:30 MUST be allowed, got: {msg_start}")
+        ok_end, msg_end = exp.check_export_window(
+            now_tw=dt.datetime(2027, 1, 1, 13, 29, tzinfo=TW_TZ),
+            allow_holiday_date="2027-01-01",
+        )
+        self.assertTrue(ok_end, f"2027-01-01 13:29 MUST be allowed, got: {msg_end}")
+        self.assertFalse(
+            exp.check_export_window(
+                now_tw=dt.datetime(2027, 1, 1, 13, 30, tzinfo=TW_TZ),
+                allow_holiday_date="2027-01-01",
+            )[0],
+            "2027-01-01 13:30 MUST be rejected",
+        )
+
+        # Without --allow-holiday-date: 2027-01-01 10:00 MUST be rejected as weekday
+        self.assertFalse(
+            exp.check_export_window(now_tw=dt.datetime(2027, 1, 1, 10, 0, tzinfo=TW_TZ))[0],
+            "2027-01-01 without --allow-holiday-date MUST be rejected",
+        )
+
+        # Unapproved weekday 2027-01-04: rejected both with 2027-01-04 and with 2027-01-01
+        self.assertFalse(
+            exp.check_export_window(
+                now_tw=dt.datetime(2027, 1, 4, 10, 0, tzinfo=TW_TZ),
+                allow_holiday_date="2027-01-04",
+            )[0],
+            "2027-01-04 with --allow-holiday-date 2027-01-04 MUST be rejected",
+        )
+        self.assertFalse(
+            exp.check_export_window(
+                now_tw=dt.datetime(2027, 1, 4, 10, 0, tzinfo=TW_TZ),
+                allow_holiday_date="2027-01-01",
+            )[0],
+            "2027-01-04 with --allow-holiday-date 2027-01-01 (not today!) MUST be rejected",
+        )
+
+        # BLOCKED_DATES 2027-01-02 and 2027-01-03 remain blocked EVEN with --allow-holiday-date
+        for blocked_dt in (
+            dt.datetime(2027, 1, 2, 10, 0, tzinfo=TW_TZ),
+            dt.datetime(2027, 1, 3, 10, 0, tzinfo=TW_TZ),
+        ):
+            for arg in (blocked_dt.date().isoformat(), "2027-01-01"):
+                ok_blk, reason_blk = exp.check_export_window(now_tw=blocked_dt, allow_holiday_date=arg)
+                self.assertFalse(ok_blk, f"BLOCKED date {blocked_dt} with arg={arg} MUST stay rejected")
+                self.assertIn("BLOCKED date", reason_blk)
+
+        # CLI main() forwards --allow-holiday-date to export_domain
+        with tempfile.TemporaryDirectory() as td:
+            schema_p = Path(td) / "schema.json"
+            schema_p.write_text(json.dumps(_sample_logical_schema()), encoding="utf-8")
+            with mock.patch.object(exp, "export_domain", return_value={"tables_count": 2, "dry_run_rows_read": 0}) as m_exp:
+                rc = exp.main([
+                    "--logical-schema", str(schema_p),
+                    "--db", "stockvision-learning-db",
+                    "--out-dir", td,
+                    "--local",
+                    "--dry-run",
+                    "--allow-holiday-date", "2027-01-01",
+                ])
+                self.assertEqual(rc, exp.EXIT_OK)
+                self.assertEqual(m_exp.call_args.kwargs["allow_holiday_date"], "2027-01-01")
+
     def test_f2_f3_f7_keyset_sql_scalar_minmax_and_explain_gate_in_loop(self) -> None:
         lschema = _sample_logical_schema()
         ev = lschema["tables"][0]

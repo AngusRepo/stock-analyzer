@@ -107,6 +107,10 @@ BLOCKED_DATES: dict[str, str] = {
     "2027-01-03": "SPEC §8: monthly retrain freeze",
 }
 
+# Card #1063: Explicit Wei-approved holiday export windows (aligned with gap_reload_learning.py;
+# 09:30-13:30 TW half-open, requires date in this set AND equals today's TW date AND --allow-holiday-date).
+APPROVED_HOLIDAY_WINDOWS: frozenset[str] = frozenset({"2027-01-01"})
+
 # Suggestion #1: broadened wide-table column hints covering *_json, payload, content, metadata, snapshot, report
 WIDE_JSON_COL_HINTS = (
     "_json",
@@ -490,8 +494,10 @@ def check_export_window(
     allow_sunday: bool = False,
     sunday_drain_proof: Path | None = None,
     proof_max_age_sec: int = SUNDAY_PROOF_MAX_AGE_SEC,
+    allow_holiday_date: str | None = None,
 ) -> tuple[bool, str]:
-    """Enforce E2 weekend whitelist (Sat 09:30–13:30 TW; Sun 09:30–13:30 ONLY with --allow-sunday + fresh PAUSED JSON)."""
+    """Enforce E2 weekend whitelist (Sat 09:30–13:30 TW; Sun 09:30–13:30 ONLY with --allow-sunday + fresh PAUSED JSON;
+    or explicit Wei-approved holiday date 09:30–13:30 TW when in APPROVED_HOLIDAY_WINDOWS, equals today, and --allow-holiday-date is passed)."""
     if now_tw is not None:
         if now_tw.tzinfo is None:
             raise ValueError("now_tw must be timezone-aware")
@@ -504,11 +510,34 @@ def check_export_window(
     if date_iso in BLOCKED_DATES:
         return False, f"BLOCKED date {date_iso}: {BLOCKED_DATES[date_iso]}"
 
+    hhmm = now.hour * 60 + now.minute
     wd = now.weekday()  # Mon=0 .. Fri=4, Sat=5, Sun=6
+
+    holiday_arg = str(allow_holiday_date).strip() if allow_holiday_date is not None else ""
+    if holiday_arg:
+        if holiday_arg not in APPROVED_HOLIDAY_WINDOWS:
+            return (
+                False,
+                f"BLOCKED holiday date {holiday_arg!r}: not in approved holiday windows {sorted(APPROVED_HOLIDAY_WINDOWS)}",
+            )
+        if date_iso != holiday_arg:
+            return (
+                False,
+                f"BLOCKED holiday date mismatch: current TW date {date_iso} != --allow-holiday-date {holiday_arg}",
+            )
+        if wd == 6:
+            if not allow_sunday:
+                return False, f"BLOCKED Sunday ({stamp}): pass --allow-sunday with --sunday-drain-proof (drain PAUSED)"
+            ok, detail = verify_sunday_drain_paused_proof(sunday_drain_proof, max_age_sec=proof_max_age_sec)
+            if not ok:
+                return False, f"BLOCKED Sunday ({stamp}): {detail}"
+        if not (SAT_WHITELIST_START <= hhmm < SAT_WHITELIST_END):
+            return False, f"OUTSIDE approved holiday window (09:30-13:30 TW); now={stamp}"
+        return True, f"Approved holiday 09:30-13:30 TW whitelist ({stamp})"
+
     if wd < 5:
         return False, f"BLOCKED weekday ({stamp}); export allowed ONLY Sat 09:30-13:30 TW (or Sun with --allow-sunday + PAUSED proof)"
 
-    hhmm = now.hour * 60 + now.minute
     for blk_start, blk_end, blk_label in BLOCKED_WEEKEND_WINDOWS:
         if blk_start <= hhmm < blk_end:
             return False, f"BLOCKED weekend window: {blk_label}; now={stamp}"
@@ -973,6 +1002,7 @@ def export_domain(
     sleep_sec: float = MIN_SLEEP_SECONDS,
     allow_sunday: bool = False,
     sunday_drain_proof: Path | None = None,
+    allow_holiday_date: str | None = None,
     now_fn: Callable[[], dt.datetime] = now_tw_clock,
     skip_window_for_local: bool = False,
     max_rows_read_budget: int | None = None,
@@ -1005,6 +1035,7 @@ def export_domain(
             now_tw=now_fn(),
             allow_sunday=allow_sunday,
             sunday_drain_proof=sunday_drain_proof,
+            allow_holiday_date=allow_holiday_date,
         )
         if not ok:
             raise WindowClosedError(reason)
@@ -1356,6 +1387,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--sleep-sec", type=float, default=MIN_SLEEP_SECONDS)
     parser.add_argument("--allow-sunday", action="store_true")
     parser.add_argument("--sunday-drain-proof", type=Path, default=None)
+    parser.add_argument(
+        "--allow-holiday-date",
+        default=None,
+        help="Explicit Wei-approved holiday date (YYYY-MM-DD, e.g. 2027-01-01) for 09:30-13:30 TW export window.",
+    )
     parser.add_argument("--max-rows-read-budget", type=int, default=None, help="Required for remote mode (exit 6 at >2x).")
     parser.add_argument("--tables", default=None, help="Optional comma-separated table subset.")
     parser.add_argument("--force-resume-cooldown", action="store_true")
@@ -1391,6 +1427,7 @@ def main(argv: list[str] | None = None) -> int:
             sleep_sec=args.sleep_sec,
             allow_sunday=args.allow_sunday,
             sunday_drain_proof=args.sunday_drain_proof,
+            allow_holiday_date=args.allow_holiday_date,
             skip_window_for_local=args.skip_window_for_local,
             max_rows_read_budget=args.max_rows_read_budget,
             selected_tables=selected,

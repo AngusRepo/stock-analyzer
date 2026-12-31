@@ -1,15 +1,16 @@
-# R33 Colab A100 Equivalence Evidence — 30 Models (`fold: w6`, Card `#726`)
+# R33 Colab A100 Equivalence Evidence — 30 Models (`fold: w6`, Card `#726` + Card `#1062`)
 
 ## 1. Scope & Frozen Digests
 
 - **GPU Type**: `A100`
 - **Equivalence Table Key**: `a9057a1ab7976e93ae8e2b92e39b5ad3b7959c40d2f18074806d1e766c4d1628|A100`
-- **Evaluated Fold**: `w6` only (all 30 of 30 `R33_CANDIDATE_MODELS`: `old9` + `new15` = 24 models, plus `trees6` = 6 tree models)
-- **Pinned `lock_sha256`**: `a9057a1ab7976e93ae8e2b92e39b5ad3b7959c40d2f18074806d1e766c4d1628`
-- **24-Model `grades.json` SHA-256** (`old9` + `new15`): `22c94ce1bd1d725bb6f9a3696cc6efb29d5b6d69eb1df2b9dc56bb0e714fdb44` ([grades.json](grades.json))
+- **Evaluated Fold**: `w6` only (all 30 of 30 `R33_CANDIDATE_MODELS`: Card `#726` `old9` + `new15` = 24 models + `trees6` = 6 tree models; `GNN` 3-seed updated to `R` by Card `#1062`)
+- **Pinned `lock_sha256`**: `a9057a1ab7976e93ae8e2b92e39b5ad3b7959c40d2f18074806d1e766c4d1628`（註：此 lock 僅涵蓋 Card `#726` 之其餘 29 支模型，**不涵蓋** Card `#1062` GNN 兩次互比這筆；GNN 版本差異與 12/31 正式環境演練補比對詳見第 6 節）
+- **24-Model `grades.json` SHA-256** (`old9` + `new15`, Card `#726`): `22c94ce1bd1d725bb6f9a3696cc6efb29d5b6d69eb1df2b9dc56bb0e714fdb44` ([grades.json](grades.json))
 - **24-Model `source_equivalence_sha256`**: `a31a4e18a8a9896f81228cbbaecb4a37fb89013ffb37d4a71d1783d252b69852`
-- **6-Model `grades-trees6.json` SHA-256** (`trees6`): `3ada174200f06ca492975478fa627a102ccbf8f36610dddd080362ac7ea517f5` ([grades-trees6.json](grades-trees6.json))
+- **6-Model `grades-trees6.json` SHA-256** (`trees6`, Card `#726`): `3ada174200f06ca492975478fa627a102ccbf8f36610dddd080362ac7ea517f5` ([grades-trees6.json](grades-trees6.json))
 - **6-Model `source_equivalence_sha256`** (`trees6`): `caca3d8e9a7aaee533e5a1ccd0b4b068b1b116edcf81a0867711ac8eabd1dce2`
+- **GNN（3-seed）等級 `R` 依據（Card `#1062`）**：**A100 訓練兩次互比**（依 Wei 2026-12-31 核准規則，互斥三種子獨立訓練兩次、21 交易日每日排名 Spearman 中位數 `>= 0.80` 合格；**非與 Modal 比對**），比較收據 SHA-256：`edfc167d999ee81c1bb14c9012248db85962e18c4b7b228e8c1fa42ca6e51f3c`（開頭 `edfc167d999e`）；正式版 vs 研究版 Mac CPU 同三種子逐位元比對收據 SHA-256：`87d00f7a79a40275e3d8854ded9828f1329475af75e340910b4db671f69e319c`
 - **L4 Table Row**: Untouched (`a9057a1ab7976e93ae8e2b92e39b5ad3b7959c40d2f18074806d1e766c4d1628`)
 
 ## 2. Grade Summary (30 Models, `fold: w6`)
@@ -18,9 +19,9 @@
 |---|---:|---|---|
 | `E` | 10 | Eligible | `LightGBM`, `LightGBM_CHIPFUND`, `LightGBM_CHIPFUND_MKT16O`, `LightGBM_H20`, `LightGBM_H20_MKT16O`, `LightGBM_MKT0`, `LightGBM_NOETF`, `LightGBM_NOETF_CRASH`, `LightGBM_NOTECH`, `LightGBM_NOTECH_MKT16O` |
 | `N` | 7 | Eligible | `ExtraTrees`, `ExtraTrees_MKT0`, `ExtraTrees_MKT9`, `ExtraTrees_MKT16`, `ExtraTrees_MKT16O`, `ExtraTrees_MKT18`, `ExtraTrees_MKT18O` |
-| `R` | 9 | Eligible (A100 OOF + A100 full-fit + matching lock only; blocked on Modal full-fit) | `ALSTM`, `MASTER`, `MASTER_MKT16O`, `MASTER_RESID3`, `MASTER_RESID3_MKT16O`, `ModernNCA`, `ModernNCA_MKT16O`, `TabM`, `TabM_MKT9` |
-| `D` | 4 | **Blocked** (`r33_cross_env_full_fit_blocked`) | `GNN`, `PatchTST`, `TimeXer`, `iTransformer` |
-| **Total Populated** | **30** | **26 Eligible (`E`/`N`/`R`) + 4 Blocked (`D`)** | **100% of `R33_CANDIDATE_MODELS`** |
+| `R` | 10 | Eligible (A100 OOF + A100 full-fit + matching lock only; blocked on Modal full-fit) | `ALSTM`, `GNN`（Card `#1062`：A100 訓練兩次互比，收據 `edfc167d999e`）, `MASTER`, `MASTER_MKT16O`, `MASTER_RESID3`, `MASTER_RESID3_MKT16O`, `ModernNCA`, `ModernNCA_MKT16O`, `TabM`, `TabM_MKT9` |
+| `D` | 3 | **Blocked** (`r33_cross_env_full_fit_blocked`) | `PatchTST`, `TimeXer`, `iTransformer` |
+| **Total Populated** | **30** | **27 Eligible (`E`/`N`/`R`) + 3 Blocked (`D`)** | **100% of `R33_CANDIDATE_MODELS`** |
 
 ## 3. `trees6` Batch Grades (`fold: w6`, Completed 2026-12-30)
 
@@ -75,3 +76,30 @@ Source: `grades.json` (`schema: card726-a100-grades-v1`). `LightGBM` was include
 | `new15` | `18.69 CU` | — |
 | `trees6` | `8.14 CU` | — |
 | **Cumulative** | **`51.00 CU`** | **`70 CU`** |
+
+## 6. Card `#1062` GNN（3-Seed）等級 `R` 依據：A100 訓練兩次互比
+
+- **依據類型**：**A100 訓練兩次互比**（依 Wei 2026-12-31 核准規則，同模型在 NVIDIA A100 上以互斥種子獨立訓練兩次，比較每日股票排名相似度；**非與 Modal 比對**）。
+- **環境版本說明（非正式 lock 環境）**：GNN 兩次 A100 獨立互比**不是在正式環境（lock `a9057a1a…`）跑的**（詳見下表套件版本對照）；**正式環境的比對由 2026-12-31 月訓演練補上**（以正式環境 A100 三種子訓練前三折，與卡 `#1051` A100 三種子相同 63 交易日 `2026-04-27`～`2026-07-27` 直接互比每日排名相似度，中位數須 `>= 0.80` 才保留 `R`，否則改回 `D`）。
+
+| 套件 | lock（月訓會用的正式環境） | 第二次訓練（收據 `edfc167d999e`） |
+|---|---|---|
+| Python | `3.12.10` | `3.13.18` |
+| `torch` | `2.14.0` | `2.14.1` |
+| `numpy` | `1.26.4` | `2.4.6` |
+| `scipy` | `1.17.1` | `1.16.3` |
+| `torch-geometric`、`neuralforecast`、`polars` | 相同 | 相同 |
+
+（第一次訓練的 `torch` 亦為 `2.14.1`；原收據未記錄第一次之 Python 與 `numpy` 版本。）
+- **比較收據 SHA-256**：`edfc167d999ee81c1bb14c9012248db85962e18c4b7b228e8c1fa42ca6e51f3c`（開頭 `edfc167d999e`；schema `card1062-a100-retrain2-receipt-v1`）。
+- **正式版 vs 研究版逐位元一致比對**：Card `#1062` 第 2 項（CR APPROVE）已驗證正式版（PR `#1021` / `main` `d39f8843f`）與研究版在 Mac CPU 同三種子分數逐位元相同（`max_abs_diff = 0.0`），比對收據 SHA-256：`87d00f7a79a40275e3d8854ded9828f1329475af75e340910b4db671f69e319c`。
+- **歷史紀錄註記**：第 4 節 `grades.json` 之 `old9/GNN = D` 為 Card `#726` 舊單種子 Modal vs A100 歷史紀錄（保留不改）；`ml-controller/services/r33_colab_equivalence_v1.json` 僅將 `<lock_sha256>|A100` 的 `GNN` 更新為 `R`，`PatchTST`、`TimeXer`、`iTransformer` 維持 `D`，其餘 29 支 A100 模型與 L4 列逐位元不變。
+
+| 項目 | 數值 |
+|---|---|
+| Canonical Model | `GNN`（3-seed ensemble，`mean_raw`） |
+| Fold / 交易日數 | `w6`（`2026-10-30`～`2026-11-27`，`21 / 21` 天完整） |
+| Run 1 種子 / 檔案 SHA-256 | `(48, 1048, 2048)` / `dadb1357831e80f98adc745cdebab609fd0a055b9770a6bb64cee45bd1adf2cf` |
+| Run 2 種子 / 檔案 SHA-256 | `(7048, 8048, 9048)` / `f97aa1376d2b48015476ec901539ef0864dff11eb48edc7d985a64cd73567a3a`（互斥） |
+| 每日排名 Spearman（中位數 / 最低 / 最高） | `0.866918` / `0.717136` / `0.928978`（僅兩次排名相似度，非績效） |
+| 合格門檻 / 判定 / 寫入等級 | `median >= 0.80` / `ELIGIBLE` / **`R`** |

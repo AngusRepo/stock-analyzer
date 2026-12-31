@@ -1,9 +1,10 @@
-"""Card #996 §4 & Card #726: A100 equivalence table, Grade R full-fit guard, pre-seal check, and Modal new-cohort guard.
+"""Card #996 §4, Card #726 & Card #1062: A100 equivalence table, Grade R full-fit guard, pre-seal check, and Modal new-cohort guard.
 
-Covers SPEC §4 & §測試 4–5 + Card #726 30-model A100 equivalence table:
-- Default r33_colab_equivalence_v1.json retains L4 row byte-identical and holds all 30 `<lock>|A100` grades (10 E + 7 N + 9 R + 4 D; 100% of `R33_CANDIDATE_MODELS`).
-- Grade D models (`GNN`, `TimeXer`, `PatchTST`, `iTransformer`) and unknown/missing models are blocked before dispatch/boot on A100 (no fallback to L4).
-- All 26 eligible A100 models (`E`/`N`/`R`, including all 6 `trees6` tree variants) pass the A100 equivalence gate.
+Covers SPEC §4 & §測試 4–5 + Card #726 / Card #1062 30-model A100 equivalence table:
+- Default r33_colab_equivalence_v1.json retains L4 row byte-identical and holds all 30 `<lock>|A100` grades (10 E + 7 N + 10 R + 3 D; 100% of `R33_CANDIDATE_MODELS`).
+- `GNN` (3-seed, Card #1062 A100-vs-A100 retrain comparison, receipt `edfc167d999e`) is Grade R and passes on A100 OOF + A100 full-fit + matching lock (still blocked on Modal full-fit).
+- Grade D models (`TimeXer`, `PatchTST`, `iTransformer`) and unknown/missing models are blocked before dispatch/boot on A100 (no fallback to L4).
+- All 27 eligible A100 models (`E`/`N`/`R`, including `GNN` and all 6 `trees6` tree variants) pass the A100 equivalence gate.
 - Legacy execution_receipt without `gpu_type` defaults to L4 (100% backward-compatible).
 - Grade R allowed ONLY when OOF Colab A100 + full-fit Colab A100 + matching `lock_sha256` (non-tree models only).
 - Full-fit on Modal with any Grade R model -> blocked with `r33_mixed_gpu_full_fit_blocked`.
@@ -41,6 +42,9 @@ A100_GRADES_JSON_SHA256 = "22c94ce1bd1d725bb6f9a3696cc6efb29d5b6d69eb1df2b9dc56b
 A100_SOURCE_EQUIVALENCE_SHA256 = "a31a4e18a8a9896f81228cbbaecb4a37fb89013ffb37d4a71d1783d252b69852"
 A100_TREES6_GRADES_JSON_SHA256 = "3ada174200f06ca492975478fa627a102ccbf8f36610dddd080362ac7ea517f5"
 A100_TREES6_SOURCE_EQUIVALENCE_SHA256 = "caca3d8e9a7aaee533e5a1ccd0b4b068b1b116edcf81a0867711ac8eabd1dce2"
+CARD1062_GNN_A100_RECEIPT_SHA256 = "edfc167d999ee81c1bb14c9012248db85962e18c4b7b228e8c1fa42ca6e51f3c"
+CARD1062_GNN_A100_RECEIPT_PREFIX = "edfc167d999e"
+PRE_CARD1062_EQUIVALENCE_TABLE_SHA256 = "89551848bf383f0b33228c6e1447649f5dc63b5f05cbfb6da10c24145de9172e"
 A100_EXPECTED_GRADES: dict[str, str] = {
     "ALSTM": "R",
     "ExtraTrees": "N",
@@ -50,7 +54,7 @@ A100_EXPECTED_GRADES: dict[str, str] = {
     "ExtraTrees_MKT18": "N",
     "ExtraTrees_MKT18O": "N",
     "ExtraTrees_MKT9": "N",
-    "GNN": "D",
+    "GNN": "R",
     "LightGBM": "E",
     "LightGBM_CHIPFUND": "E",
     "LightGBM_CHIPFUND_MKT16O": "E",
@@ -73,7 +77,7 @@ A100_EXPECTED_GRADES: dict[str, str] = {
     "TimeXer": "D",
     "iTransformer": "D",
 }
-A100_GRADE_D_MODELS = ("GNN", "TimeXer", "PatchTST", "iTransformer")
+A100_GRADE_D_MODELS = ("TimeXer", "PatchTST", "iTransformer")
 A100_TREES6_EXPECTED_GRADES: dict[str, str] = {
     "ExtraTrees_MKT0": "N",
     "ExtraTrees_MKT9": "N",
@@ -150,7 +154,13 @@ def test_default_equivalence_table_keeps_l4_row_byte_identical_and_matches_card7
     assert "GNN" not in raw[SHADOW_A_LOCK]
     assert raw[SHADOW_A_LOCK]["evidence"] == "audits/r33-colab-shadow-a-20261219/REPORT.md"
 
-    # 2) A100 entry exists in `<lock_sha256>|A100` format with all 30 Card #726 models (10 E + 7 N + 9 R + 4 D)
+    # 2) A100 entry exists in `<lock_sha256>|A100` format with all 30 models (10 E + 7 N + 10 R + 3 D)
+    #    and EVERY OTHER BYTE of r33_colab_equivalence_v1.json outside the single `"GNN": "D" -> "R"` edit
+    #    remains byte-for-byte identical to pre-Card-#1062 main (`PRE_CARD1062_EQUIVALENCE_TABLE_SHA256`).
+    assert raw_text.count('    "GNN": "R",\n') == 1
+    reverted_bytes = raw_text.replace('    "GNN": "R",\n', '    "GNN": "D",\n', 1).encode("utf-8")
+    assert hashlib.sha256(reverted_bytes).hexdigest() == PRE_CARD1062_EQUIVALENCE_TABLE_SHA256
+
     a100_key = f"{SHADOW_A_LOCK}|A100"
     assert a100_key in raw
     table, err = life.load_colab_equivalence_table()
@@ -163,11 +173,12 @@ def test_default_equivalence_table_keeps_l4_row_byte_identical_and_matches_card7
     assert populated_models == A100_EXPECTED_GRADES
     assert sum(1 for g in populated_models.values() if g == "E") == 10
     assert sum(1 for g in populated_models.values() if g == "N") == 7
-    assert sum(1 for g in populated_models.values() if g == "R") == 9
-    assert sum(1 for g in populated_models.values() if g == "D") == 4
+    assert sum(1 for g in populated_models.values() if g == "R") == 10
+    assert sum(1 for g in populated_models.values() if g == "D") == 3
     assert set(populated_models) == set(R33_CANDIDATE_MODELS)
 
-    # 3) Audit evidence files (24-model grades.json + 6-model grades-trees6.json) match table + frozen SHA-256 digests
+    # 3) Audit evidence files (Card #726 frozen 24-model grades.json + 6-model grades-trees6.json) stay untouched;
+    #    only GNN is overridden from historical 1-seed "D" to Card #1062 3-seed "R".
     report_path = repo_root / A100_AUDIT_REPORT_REL
     grades_path = repo_root / A100_AUDIT_GRADES_REL
     trees6_path = repo_root / A100_AUDIT_TREES6_GRADES_REL
@@ -182,6 +193,7 @@ def test_default_equivalence_table_keeps_l4_row_byte_identical_and_matches_card7
     assert grades_doc["fold"] == "w6"
     assert grades_doc["lock_sha256"] == SHADOW_A_LOCK
     assert grades_doc["source_equivalence_sha256"] == A100_SOURCE_EQUIVALENCE_SHA256
+    assert grades_doc["grades"]["GNN"] == "D"
 
     trees6_bytes = trees6_path.read_bytes()
     assert hashlib.sha256(trees6_bytes).hexdigest() == A100_TREES6_GRADES_JSON_SHA256
@@ -193,11 +205,14 @@ def test_default_equivalence_table_keeps_l4_row_byte_identical_and_matches_card7
     assert trees6_doc["grades"] == A100_TREES6_EXPECTED_GRADES
 
     assert set(grades_doc["grades"]).isdisjoint(set(trees6_doc["grades"]))
-    assert {**grades_doc["grades"], **trees6_doc["grades"]} == populated_models
+    assert {**grades_doc["grades"], **trees6_doc["grades"], "GNN": "R"} == populated_models
 
     report_text = report_path.read_text(encoding="utf-8")
     assert A100_TREES6_GRADES_JSON_SHA256 in report_text
     assert A100_TREES6_SOURCE_EQUIVALENCE_SHA256 in report_text
+    assert "A100 訓練兩次互比" in report_text
+    assert CARD1062_GNN_A100_RECEIPT_PREFIX in report_text
+    assert CARD1062_GNN_A100_RECEIPT_SHA256 in report_text
 
 
 def test_empty_a100_table_row_fails_closed_without_l4_fallback(tmp_path: Path, monkeypatch):
@@ -368,16 +383,17 @@ def test_live_a100_table_blocks_unknown_model_fail_closed():
     assert guard["blocked_models"] == {unknown: "missing_from_table"}
 
 
-def test_live_a100_table_passes_all_26_eligible_models_and_materializes_subset(monkeypatch):
+def test_live_a100_table_passes_all_27_eligible_models_and_materializes_subset(monkeypatch):
     a100_key = f"{SHADOW_A_LOCK}|A100"
     receipt = {
         "producer": "colab",
         "gpu_type": "A100",
         "lock_sha256": SHADOW_A_LOCK,
     }
-    # 1) All 26 eligible E/N/R models together PASS the A100 equivalence gate
-    assert len(A100_ELIGIBLE_MODELS) == 26
-    guard_all26 = life.evaluate_cross_env_full_fit_guard(
+    # 1) All 27 eligible E/N/R models (including Card #1062 Grade-R GNN) together PASS the A100 equivalence gate
+    assert len(A100_ELIGIBLE_MODELS) == 27
+    assert "GNN" in A100_ELIGIBLE_MODELS
+    guard_all27 = life.evaluate_cross_env_full_fit_guard(
         roster=A100_ELIGIBLE_MODELS,
         execution_receipt=receipt,
         oof_producer="colab",
@@ -385,18 +401,18 @@ def test_live_a100_table_passes_all_26_eligible_models_and_materializes_subset(m
         full_fit_gpu_type="A100",
         full_fit_lock_sha256=SHADOW_A_LOCK,
     )
-    assert guard_all26["triggered"] is True
-    assert guard_all26["allowed"] is True
-    assert guard_all26["blocked_models"] == {}
-    assert guard_all26["table_key"] == a100_key
-    assert guard_all26["evidence"] == A100_AUDIT_REPORT_REL
-    assert guard_all26["has_rank_similar_models"] is True
-    assert guard_all26["requires_full_fit_a100_seal_check"] is True
-    assert guard_all26["grades"] == {m: A100_EXPECTED_GRADES[m] for m in A100_ELIGIBLE_MODELS}
+    assert guard_all27["triggered"] is True
+    assert guard_all27["allowed"] is True
+    assert guard_all27["blocked_models"] == {}
+    assert guard_all27["table_key"] == a100_key
+    assert guard_all27["evidence"] == A100_AUDIT_REPORT_REL
+    assert guard_all27["has_rank_similar_models"] is True
+    assert guard_all27["requires_full_fit_a100_seal_check"] is True
+    assert guard_all27["grades"] == {m: A100_EXPECTED_GRADES[m] for m in A100_ELIGIBLE_MODELS}
 
-    # 2) Same live table STILL blocks Grade R models if full-fit is dispatched on Modal
+    # 2) Same live table STILL blocks Grade R models (including GNN) if full-fit is dispatched on Modal
     guard_modal_r = life.evaluate_cross_env_full_fit_guard(
-        roster=("LightGBM", "TabM", "MASTER"),
+        roster=("LightGBM", "TabM", "MASTER", "GNN"),
         execution_receipt=receipt,
         oof_producer="colab",
         full_fit_producer="modal",
@@ -404,9 +420,10 @@ def test_live_a100_table_passes_all_26_eligible_models_and_materializes_subset(m
     assert guard_modal_r["allowed"] is False
     assert guard_modal_r["reason"] == life.MIXED_GPU_BLOCKED_REASON
     assert guard_modal_r["detail"] == "grade_R_blocked_for_modal_full_fit"
+    assert guard_modal_r["blocked_models"]["GNN"] == "grade_R_blocked_for_modal_full_fit"
 
-    # 3) End-to-end lifecycle materializes a multi-grade (E + N + R) eligible A100 subset
-    selected = ["LightGBM", "ExtraTrees", "TabM", "ALSTM", "ModernNCA", "MASTER"]
+    # 3) End-to-end lifecycle materializes a multi-grade (E + N + R including GNN) eligible A100 subset
+    selected = ["LightGBM", "ExtraTrees", "TabM", "ALSTM", "ModernNCA", "MASTER", "GNN"]
     bucket = Bucket()
     bucket.store[RECEIPT_PATH] = json.dumps(receipt).encode()
     bucket.store[FULL_FIT_RECEIPT_PATH] = json.dumps(receipt).encode()
@@ -434,9 +451,116 @@ def test_live_a100_table_passes_all_26_eligible_models_and_materializes_subset(m
     assert res["status"] == "materialized"
     assert res["cross_env_guard"]["allowed"] is True
     assert res["cross_env_guard"]["table_key"] == a100_key
+    assert res["cross_env_guard"]["grades"]["GNN"] == "R"
     assert res["full_fit_gpu_verification"]["allowed"] is True
     assert len(calls["dispatch"]) == 1
     assert BUNDLE_PATH in bucket.store
+
+
+def test_card1062_gnn_a100_grade_r_allows_a100_blocks_modal_and_keeps_three_seq_models_grade_d(monkeypatch):
+    """Card #1062 Item 3: GNN A100=R passes A100 formal training; iTransformer/PatchTST/TimeXer stay D & blocked; all other rows byte-identical."""
+    a100_key = f"{SHADOW_A_LOCK}|A100"
+    a100_receipt = {
+        "producer": "colab",
+        "gpu_type": "A100",
+        "lock_sha256": SHADOW_A_LOCK,
+    }
+
+    # 1) GNN solo passes A100 equivalence guard and full-fit lifecycle materialization on A100 + matching lock
+    gnn_guard = life.evaluate_cross_env_full_fit_guard(
+        roster=["GNN"],
+        execution_receipt=a100_receipt,
+        oof_producer="colab",
+        full_fit_producer="colab",
+        full_fit_gpu_type="A100",
+        full_fit_lock_sha256=SHADOW_A_LOCK,
+    )
+    assert gnn_guard["triggered"] is True
+    assert gnn_guard["allowed"] is True
+    assert gnn_guard["blocked_models"] == {}
+    assert gnn_guard["table_key"] == a100_key
+    assert gnn_guard["grades"] == {"GNN": "R"}
+    assert gnn_guard["has_rank_similar_models"] is True
+    assert gnn_guard["requires_full_fit_a100_seal_check"] is True
+
+    bucket_gnn = Bucket()
+    bucket_gnn.store[RECEIPT_PATH] = json.dumps(a100_receipt).encode()
+    bucket_gnn.store[FULL_FIT_RECEIPT_PATH] = json.dumps(a100_receipt).encode()
+    reg = _subset_registry(bucket_gnn, ("GNN",))
+    reg["training_run_id"] = "run-1"
+    calls_gnn, _ = _patch_lifecycle(
+        monkeypatch,
+        selected=["GNN"],
+        full_fit={
+            "status": "completed",
+            "retry_required": False,
+            "run_id": "run-1",
+            "knowledge_cutoff_date": "2026-10-30",
+            "execution_receipt_path": FULL_FIT_RECEIPT_PATH,
+            "release_registry": reg,
+        },
+    )
+    res_gnn = _run_lifecycle(
+        bucket_gnn,
+        oof_producer="colab",
+        full_fit_producer="colab",
+        full_fit_gpu_type="A100",
+        full_fit_lock_sha256=SHADOW_A_LOCK,
+    )
+    assert res_gnn["status"] == "materialized"
+    assert res_gnn["cross_env_guard"]["allowed"] is True
+    assert res_gnn["cross_env_guard"]["grades"] == {"GNN": "R"}
+    assert res_gnn["full_fit_gpu_verification"]["allowed"] is True
+    assert len(calls_gnn["dispatch"]) == 1
+    assert BUNDLE_PATH in bucket_gnn.store
+
+    # 2) GNN Grade R still blocks Modal full-fit and legacy L4 OOF (no fallback)
+    gnn_modal = life.evaluate_cross_env_full_fit_guard(
+        roster=["GNN"],
+        execution_receipt=a100_receipt,
+        oof_producer="colab",
+        full_fit_producer="modal",
+    )
+    assert gnn_modal["allowed"] is False
+    assert gnn_modal["reason"] == life.MIXED_GPU_BLOCKED_REASON
+    assert gnn_modal["blocked_models"] == {"GNN": "grade_R_blocked_for_modal_full_fit"}
+
+    gnn_l4 = life.evaluate_cross_env_full_fit_guard(
+        roster=["GNN"],
+        execution_receipt={"producer": "colab", "gpu_type": "L4", "lock_sha256": SHADOW_A_LOCK},
+        oof_producer="colab",
+        full_fit_producer="colab",
+        full_fit_gpu_type="L4",
+        full_fit_lock_sha256=SHADOW_A_LOCK,
+    )
+    assert gnn_l4["allowed"] is False
+    assert gnn_l4["reason"] == life.CROSS_ENV_BLOCKED_REASON
+    assert gnn_l4["blocked_models"] == {"GNN": "missing_from_table"}
+
+    # 3) iTransformer, PatchTST, TimeXer remain Grade D and blocked before dispatch
+    table, err = life.load_colab_equivalence_table()
+    assert err is None and table is not None
+    for blocked_model in ("iTransformer", "PatchTST", "TimeXer"):
+        assert table[a100_key][blocked_model] == "D"
+        g_blocked = life.evaluate_cross_env_full_fit_guard(
+            roster=["GNN", blocked_model],
+            execution_receipt=a100_receipt,
+            oof_producer="colab",
+            full_fit_producer="colab",
+            full_fit_gpu_type="A100",
+            full_fit_lock_sha256=SHADOW_A_LOCK,
+        )
+        assert g_blocked["allowed"] is False
+        assert g_blocked["reason"] == life.CROSS_ENV_BLOCKED_REASON
+        assert g_blocked["blocked_models"] == {blocked_model: "grade_D"}
+
+    # 4) Exact byte-for-byte invariance for every row outside `"GNN": "R"` in r33_colab_equivalence_v1.json
+    raw_text = life.COLAB_EQUIVALENCE_TABLE_PATH.read_text(encoding="utf-8")
+    assert raw_text.count('    "GNN": "R",\n') == 1
+    assert (
+        hashlib.sha256(raw_text.replace('    "GNN": "R",\n', '    "GNN": "D",\n', 1).encode("utf-8")).hexdigest()
+        == PRE_CARD1062_EQUIVALENCE_TABLE_SHA256
+    )
 
 
 def test_legacy_receipt_without_gpu_type_defaults_to_l4(monkeypatch):

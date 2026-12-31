@@ -25,7 +25,7 @@
     "ExtraTrees_MKT18": "N",
     "ExtraTrees_MKT18O": "N",
     "ExtraTrees_MKT9": "N",
-    "GNN": "D",
+    "GNN": "R",
     "LightGBM": "E",
     "LightGBM_CHIPFUND": "E",
     "LightGBM_CHIPFUND_MKT16O": "E",

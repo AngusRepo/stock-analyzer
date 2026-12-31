@@ -245,6 +245,41 @@ class TestExportD1DomainUnit(unittest.TestCase):
                 self.assertEqual(rc, exp.EXIT_OK)
                 self.assertEqual(m_exp.call_args.kwargs["allow_holiday_date"], "2027-01-01")
 
+    def test_card_1063_holiday_export_pages_through_and_stops_at_1330(self) -> None:
+        """The per-page window re-check must honour --allow-holiday-date too, and still stop at 13:30."""
+        lschema = _sample_logical_schema()
+        lschema["tables"] = [t for t in lschema["tables"] if not t["without_rowid"]][:1]
+        pages = {"n": 0}
+
+        def _q(sql: str):
+            if sql.upper().startswith("EXPLAIN"):
+                return "", [{"detail": "SEARCH t USING INTEGER PRIMARY KEY (rowid>?)"}], 0
+            if "sqlite_sequence" in sql:
+                return "", [], 0
+            pages["n"] += 1
+            return "", ([{"__d1_rowid": pages["n"]}] if pages["n"] <= 2 else []), 1
+
+        def _run(td: str, times: list) -> dict:
+            clock = iter(times)
+            return exp.export_domain(
+                logical_schema=lschema, db_name="x", out_dir=Path(td), exclusions={}, page_size_override=1,
+                sleep_sec=0.5, max_rows_read_budget=100, allow_holiday_date="2027-01-01",
+                now_fn=lambda: next(clock), query_fn=_q,
+            )
+
+        def _at(h: int, m: int) -> dt.datetime:
+            return dt.datetime(2027, 1, 1, h, m, tzinfo=TW_TZ)
+
+        with tempfile.TemporaryDirectory() as td, \
+                mock.patch.object(exp, "validate_output_dir", side_effect=lambda p, **_: p), \
+                mock.patch.object(exp, "SHARED_D1_LOCK_PATH", Path(td) / "lock"), \
+                mock.patch.object(exp.time, "sleep"):
+            with self.assertRaises(exp.WindowClosedError):  # page 1 committed, 13:30 hits before page 2
+                _run(td, [_at(13, 28), _at(13, 29), _at(13, 30)])
+            self.assertFalse((Path(td) / "watermarks.json").exists())
+            res = _run(td, [_at(10, 0)] * 6)  # resume from the committed page
+            self.assertEqual(next(iter(res["tables"].values()))["rows"], 2)
+
     def test_f2_f3_f7_keyset_sql_scalar_minmax_and_explain_gate_in_loop(self) -> None:
         lschema = _sample_logical_schema()
         ev = lschema["tables"][0]

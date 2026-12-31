@@ -1283,6 +1283,7 @@ def export_domain(
                         now_tw=now_fn(),
                         allow_sunday=allow_sunday,
                         sunday_drain_proof=sunday_drain_proof,
+                        allow_holiday_date=allow_holiday_date,
                     )
                     if not ok:
                         state["total_rows_read"] = total_rows_read

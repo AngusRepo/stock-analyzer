@@ -272,7 +272,12 @@ class TestP0PilotCoverageAndGuardsOffline(unittest.TestCase):
             self.assertTrue(
                 any(
                     marker in src
-                    for marker in ("freeze_flow_routing", "flow_routing_dependency", "parse_domain_routing_raw")
+                    for marker in (
+                        "freeze_flow_routing",
+                        "flow_routing_dependency",
+                        "parse_domain_routing_raw",
+                        "controller_db_routing_scope",
+                    )
                 ),
                 f"Entrypoint {rel} does not freeze or validate flow routing!",
             )

@@ -393,7 +393,7 @@ PAIRED_NAV_SEQ_NOMINATION_BY_KEY_PG_SQL = (
 
 PAIRED_NAV_SEQ_JOURNAL_EXISTS_PG_SQL = (
     'SELECT session_date FROM learning.paired_nav_daily_journal_v1 '
-    'WHERE pair_id = $1 LIMIT 1'
+    'WHERE pair_id = $1 ORDER BY session_date ASC LIMIT 1'
 )
 
 PAIRED_NAV_SEQ_MAX_FAMILY_ORDINAL_PG_SQL = (

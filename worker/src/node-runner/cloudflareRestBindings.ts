@@ -1,4 +1,5 @@
 import { allocatorContractGuardEnabled } from './allocatorContractGuard'
+import type { DataDomain } from '../lib/dataDomainRegistry'
 import type {
   EvidenceArtifactManifest,
   EvidenceArtifactReader,
@@ -6,6 +7,46 @@ import type {
   EvidenceArtifactWriter,
 } from '../lib/evidenceArtifactContract'
 import { sha256Text } from '../lib/datasetSnapshots'
+import {
+  classifyD1WriteErrorOutcome,
+  type D1WriteErrorOutcome,
+} from '../lib/learningMirrorRecorder'
+import type {
+  DomainRoutingDecision,
+  PgQueryExecutor,
+  PgQueryResult,
+  RawDomainRoutingMode,
+} from '../lib/pgNativeRouting'
+
+export const NODE_D1_PROXY_URL_ENV = 'NODE_D1_PROXY_URL'
+export const NODE_D1_PROXY_TOKEN_ENV = 'NODE_D1_PROXY_TOKEN'
+export const NODE_DB_ROUTING_JSON_ENV = 'NODE_DB_ROUTING_JSON'
+
+const NODE_PROXY_DOMAINS: readonly DataDomain[] = [
+  'core',
+  'market',
+  'learning',
+  'ops',
+  'execution',
+  'paper',
+  'research',
+]
+
+const VALID_RAW_MODES = new Set<RawDomainRoutingMode>([
+  'd1',
+  'd1_only',
+  'dual_write_read_d1',
+  'pg',
+  'pg_native',
+  'pg_only',
+])
+
+export interface FrozenNodeProxyRouting {
+  readonly proxyUrl: string
+  readonly proxyToken: string
+  readonly strict: boolean
+  readonly domains: Readonly<Record<DataDomain, DomainRoutingDecision>>
+}
 
 type D1RestResponse = {
   success?: boolean
@@ -28,6 +69,10 @@ type D1RestConfig = {
   rateLimitProcessDeadline?: RateLimitProcessDeadline
   /** Optional per-request AbortController timeout in ms (used by marker budget clients). */
   requestTimeoutMs?: number
+  /** SPEC §2.5 #2/#3: Optional local loopback proxy URL override (strictly 127.0.0.1 / localhost / [::1]). */
+  proxyUrl?: string
+  /** Target domain when routing via outer Python loopback proxy. */
+  domain?: DataDomain
 }
 
 type KVRestConfig = {
@@ -214,6 +259,267 @@ function firstSqlToken(sql: string): string {
 function isMutatingSql(sql: string): boolean {
   return new Set(['alter', 'create', 'delete', 'drop', 'insert', 'replace', 'truncate', 'update', 'vacuum'])
     .has(firstSqlToken(sql))
+}
+
+const PROXY_WRITE_KEYWORDS = new Set([
+  'alter',
+  'attach',
+  'begin',
+  'commit',
+  'create',
+  'delete',
+  'detach',
+  'drop',
+  'insert',
+  'merge',
+  'pragma',
+  'reindex',
+  'release',
+  'replace',
+  'rollback',
+  'savepoint',
+  'truncate',
+  'update',
+  'vacuum',
+])
+
+/**
+ * SPEC §2.5 #3: Strictly allow loopback URL overrides (`127.0.0.1`, `localhost`, `[::1]`)
+ * over plain `http:`. Rejects all non-loopback hosts, userinfo, and non-http schemes fail-closed.
+ */
+export function validateLoopbackProxyUrl(rawUrl: string): string {
+  const trimmed = String(rawUrl ?? '').trim()
+  if (!trimmed) {
+    throw new Error('d1_proxy_url_invalid')
+  }
+  let parsed: URL
+  try {
+    parsed = new URL(trimmed)
+  } catch {
+    throw new Error('d1_proxy_url_invalid')
+  }
+  if (parsed.protocol !== 'http:') {
+    throw new Error('d1_proxy_url_must_be_http_loopback')
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('d1_proxy_url_userinfo_forbidden')
+  }
+  const host = parsed.hostname.toLowerCase()
+  if (host !== '127.0.0.1' && host !== 'localhost' && host !== '::1' && host !== '[::1]') {
+    throw new Error('d1_proxy_url_non_loopback_forbidden')
+  }
+  parsed.pathname = parsed.pathname.replace(/\/+$/, '')
+  parsed.search = ''
+  parsed.hash = ''
+  return parsed.toString().replace(/\/$/, '')
+}
+
+/**
+ * SPEC §2.5 #5: Fail-closed read-only SQL classifier for local loopback proxy retry policy.
+ * Returns `true` ONLY when `sql` is provably a single read-only `SELECT` (or `WITH ... SELECT`)
+ * containing zero write keywords outside string literals and comments. Any write, multi-statement,
+ * or unrecognized SQL returns `false` so writes are NEVER retried on proxy error/disconnect.
+ */
+export function isReadOnlyProxySql(sql: string): boolean {
+  if (typeof sql !== 'string') return false
+  // Mask string literals, double-quoted identifiers, and comments while preserving statement structure.
+  const tokens: string[] = []
+  let sawTrailingStatementAfterSemicolon = false
+  let sawSemicolon = false
+  const n = sql.length
+  let i = 0
+  while (i < n) {
+    const ch = sql[i]
+    if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n') {
+      i += 1
+      continue
+    }
+    if (ch === '-' && i + 1 < n && sql[i + 1] === '-') {
+      const nl = sql.indexOf('\n', i + 2)
+      i = nl < 0 ? n : nl + 1
+      continue
+    }
+    if (ch === '/' && i + 1 < n && sql[i + 1] === '*') {
+      const end = sql.indexOf('*/', i + 2)
+      i = end < 0 ? n : end + 2
+      continue
+    }
+    if (ch === "'" || ch === '"') {
+      const quote = ch
+      i += 1
+      while (i < n) {
+        if (sql[i] === quote) {
+          if (i + 1 < n && sql[i + 1] === quote) {
+            i += 2
+            continue
+          }
+          i += 1
+          break
+        }
+        i += 1
+      }
+      if (sawSemicolon) sawTrailingStatementAfterSemicolon = true
+      continue
+    }
+    if (ch === ';') {
+      sawSemicolon = true
+      i += 1
+      continue
+    }
+    if (sawSemicolon) {
+      sawTrailingStatementAfterSemicolon = true
+      break
+    }
+    if (/[A-Za-z_]/.test(ch)) {
+      let end = i + 1
+      while (end < n && /[A-Za-z0-9_]/.test(sql[end])) end += 1
+      tokens.push(sql.slice(i, end).toLowerCase())
+      i = end
+      continue
+    }
+    i += 1
+  }
+  if (sawTrailingStatementAfterSemicolon || tokens.length === 0) return false
+  const first = tokens[0]
+  if (first !== 'select' && first !== 'with') return false
+  for (const tok of tokens) {
+    if (PROXY_WRITE_KEYWORDS.has(tok)) return false
+  }
+  return tokens.includes('select')
+}
+
+/**
+ * SPEC §2.5 #5: Local loopback proxy retry ceiling.
+ * - Writes: strictly `0` retries (never resend on proxy error or disconnect).
+ * - Reads: at most `1` retry on transient proxy disconnect/5xx error.
+ */
+export function resolveLocalProxyMaxRetries(isWrite: boolean, configuredMaxRetries: number): number {
+  if (isWrite) return 0
+  const bounded = Number.isFinite(configuredMaxRetries) ? Math.max(0, Math.floor(configuredMaxRetries)) : 1
+  return Math.min(bounded, 1)
+}
+
+function attachLocalProxyCommitOutcome<T>(error: T, outcome: D1WriteErrorOutcome): T {
+  if (error && typeof error === 'object') {
+    const rec = error as {
+      d1CommitOutcome?: D1WriteErrorOutcome
+      commitOutcomeUncertain?: boolean
+    }
+    rec.d1CommitOutcome = outcome
+    rec.commitOutcomeUncertain = outcome === 'commit_unknown'
+  }
+  return error
+}
+
+/**
+ * SPEC §2.5 #1/#2: Parse the outer Python frozen routing snapshot and loopback proxy credentials.
+ * - All-D1 fast path: when neither `NODE_D1_PROXY_URL` nor `NODE_DB_ROUTING_JSON` is set, returns `null`
+ *   so Node executes the exact unchanged Cloudflare D1 REST behavior.
+ * - Mixed / PG mode: validates loopback URL, non-empty bearer token, and all 7 domain decisions fail-closed.
+ */
+export function readFrozenNodeProxyRouting(
+  env: NodeJS.ProcessEnv = process.env,
+): FrozenNodeProxyRouting | null {
+  const rawUrl = (env[NODE_D1_PROXY_URL_ENV] ?? '').trim()
+  const rawJson = (env[NODE_DB_ROUTING_JSON_ENV] ?? '').trim()
+  const rawToken = (env[NODE_D1_PROXY_TOKEN_ENV] ?? '').trim()
+
+  if (!rawUrl && !rawJson) {
+    return null
+  }
+  if (!rawUrl || !rawJson || !rawToken) {
+    throw new Error('node_d1_proxy_config_incomplete')
+  }
+  const proxyUrl = validateLoopbackProxyUrl(rawUrl)
+
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(rawJson)
+  } catch {
+    throw new Error('node_db_routing_json_invalid')
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('node_db_routing_json_invalid_shape')
+  }
+  const rec = parsed as Record<string, unknown>
+  const rawDomains = rec.domains
+  if (!rawDomains || typeof rawDomains !== 'object' || Array.isArray(rawDomains)) {
+    throw new Error('node_db_routing_json_missing_domains')
+  }
+  const domainMap = rawDomains as Record<string, unknown>
+  const decisions = {} as Record<DataDomain, DomainRoutingDecision>
+  for (const domain of NODE_PROXY_DOMAINS) {
+    const entry = domainMap[domain]
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      throw new Error(`node_db_routing_json_missing_domain:${domain}`)
+    }
+    const item = entry as Record<string, unknown>
+    const engine = item.engine
+    const rawMode = item.raw_mode
+    if (engine !== 'd1' && engine !== 'pg') {
+      throw new Error(`node_db_routing_json_invalid_engine:${domain}`)
+    }
+    if (typeof rawMode !== 'string' || !VALID_RAW_MODES.has(rawMode as RawDomainRoutingMode)) {
+      throw new Error(`node_db_routing_json_invalid_mode:${domain}`)
+    }
+    decisions[domain] = Object.freeze({
+      domain,
+      engine,
+      rawMode: rawMode as RawDomainRoutingMode,
+      updatedAt: typeof item.updated_at === 'string' ? item.updated_at : null,
+      releaseRef: typeof item.release_ref === 'string' ? item.release_ref : null,
+    })
+  }
+  return Object.freeze({
+    proxyUrl,
+    proxyToken: rawToken,
+    strict: rec.strict === true,
+    domains: Object.freeze(decisions),
+  })
+}
+
+/**
+ * Create a `PgQueryExecutor` backed by outer Python's loopback proxy `/pg-registered` endpoint
+ * for PR #895 `routed*` callers running inside Node jobs (e.g. `strategyPortfolioMetrics.ts`).
+ */
+export function createNodeProxyPgExecutor(
+  domain: DataDomain,
+  routing: FrozenNodeProxyRouting,
+  env: NodeJS.ProcessEnv = process.env,
+): PgQueryExecutor {
+  const envKeyByDomain: Record<DataDomain, string> = {
+    core: 'CF_D1_CORE_DB_ID',
+    market: 'CF_D1_MARKET_DB_ID',
+    learning: 'CF_D1_LEARNING_DB_ID',
+    ops: 'CF_D1_OPS_DB_ID',
+    execution: 'CF_D1_EXECUTION_DB_ID',
+    paper: 'CF_D1_PAPER_DB_ID',
+    research: 'CF_D1_RESEARCH_DB_ID',
+  }
+  const accountId = (env.CF_ACCOUNT_ID ?? '').trim() || 'local-proxy'
+  const databaseId = (env[envKeyByDomain[domain]] ?? '').trim() || `pg-domain-${domain}`
+  const db = new RestD1Database({
+    accountId,
+    databaseId,
+    apiToken: routing.proxyToken,
+    maxRetries: optionalIntEnv('D1_CLIENT_MAX_RETRIES', 3),
+    proxyUrl: routing.proxyUrl,
+    domain,
+  })
+  const sendRegistered = async <T = Record<string, unknown>>(
+    sql: string,
+    params: readonly unknown[],
+  ): Promise<PgQueryResult<T>> => {
+    const res = await db.executePgRegistered<T>(sql, [...params])
+    return {
+      rows: res.results ?? [],
+      rowCount: Number(res.meta?.changes ?? res.results?.length ?? 0),
+    }
+  }
+  return {
+    query: (sql, params) => sendRegistered(sql, params),
+    execute: (sql, params) => sendRegistered(sql, params),
+  }
 }
 
 function noopD1Result<T>(changes = 1): D1Result<T> {
@@ -675,9 +981,20 @@ function rawRows<T>(rows: any[] | { columns?: string[]; rows?: any[][] } | undef
 
 export class RestD1Database implements D1Database {
   private readonly baseUrl: string
+  readonly isLocalProxy: boolean
 
   constructor(private readonly config: D1RestConfig) {
-    this.baseUrl = `https://api.cloudflare.com/client/v4/accounts/${config.accountId}/d1/database/${config.databaseId}`
+    if (config.proxyUrl !== undefined) {
+      const validatedProxyUrl = validateLoopbackProxyUrl(config.proxyUrl)
+      if (!config.apiToken || !config.apiToken.trim()) {
+        throw new Error('d1_proxy_token_missing')
+      }
+      this.baseUrl = `${validatedProxyUrl}/client/v4/accounts/${config.accountId}/d1/database/${config.databaseId}`
+      this.isLocalProxy = true
+    } else {
+      this.baseUrl = `https://api.cloudflare.com/client/v4/accounts/${config.accountId}/d1/database/${config.databaseId}`
+      this.isLocalProxy = false
+    }
   }
 
   static fromEnv(databaseIdEnv = 'CF_D1_DB_ID'): RestD1Database {
@@ -686,6 +1003,33 @@ export class RestD1Database implements D1Database {
       databaseId: requiredEnv(databaseIdEnv),
       apiToken: requiredEnv('CF_API_TOKEN'),
       maxRetries: optionalIntEnv('D1_CLIENT_MAX_RETRIES', 3),
+    })
+  }
+
+  /**
+   * SPEC §2.5 #1/#2: Domain-aware env factory.
+   * - When `frozenRouting` is `null` or `domain` is routed to `'d1'`: delegates verbatim to `fromEnv()`
+   *   (zero-change Cloudflare D1 REST path).
+   * - When `domain` is routed to `'pg'`: connects to outer Python's validated loopback proxy with
+   *   the one-time bearer token (never using `CF_API_TOKEN`).
+   */
+  static fromEnvForDomain(
+    databaseIdEnv: string,
+    domain: DataDomain,
+    frozenRouting: FrozenNodeProxyRouting | null,
+  ): RestD1Database {
+    if (!frozenRouting || frozenRouting.domains[domain].engine !== 'pg') {
+      return RestD1Database.fromEnv(databaseIdEnv)
+    }
+    const accountId = process.env.CF_ACCOUNT_ID?.trim() || 'local-proxy'
+    const databaseId = process.env[databaseIdEnv]?.trim() || `pg-domain-${domain}`
+    return new RestD1Database({
+      accountId,
+      databaseId,
+      apiToken: frozenRouting.proxyToken,
+      maxRetries: optionalIntEnv('D1_CLIENT_MAX_RETRIES', 3),
+      proxyUrl: frozenRouting.proxyUrl,
+      domain,
     })
   }
 
@@ -706,7 +1050,32 @@ export class RestD1Database implements D1Database {
       maxRetries: 0,
       rateLimitPolicy: null,
       requestTimeoutMs: Math.max(1, Math.floor(timeoutMs)),
+      proxyUrl: this.config.proxyUrl,
+      domain: this.config.domain,
     })
+  }
+
+  private validateProxyBindParams(params: unknown[]): void {
+    if (!this.isLocalProxy) return
+    for (const value of params) {
+      if (value === undefined) {
+        throw new Error('pg_bind_undefined_param')
+      }
+    }
+  }
+
+  private finalizeMeta(rawMeta: Record<string, unknown> | undefined): Record<string, unknown> {
+    const meta = rawMeta ? { ...rawMeta } : {}
+    if (this.isLocalProxy && !Object.prototype.hasOwnProperty.call(meta, 'last_row_id')) {
+      Object.defineProperty(meta, 'last_row_id', {
+        configurable: true,
+        enumerable: false,
+        get() {
+          throw new Error('pg_last_row_id_unavailable')
+        },
+      })
+    }
+    return meta
   }
 
   prepare(query: string): D1PreparedStatement {
@@ -719,24 +1088,32 @@ export class RestD1Database implements D1Database {
       console.warn(`[AllocatorContractGuard] D1 batch() no-op statements=${statements.length}`)
       return statements.map(() => noopD1Result<T>(1))
     }
-    const chunkSize = Math.max(1, Math.min(optionalIntEnv('SCREENER_D1_RAW_BATCH_SIZE', 250), 500))
+    // SPEC §2.5 #4: Local loopback PG proxy MUST receive the entire batch in ONE HTTP request
+    // so all statements execute inside ONE atomic PostgreSQL transaction.
+    const chunkSize = this.isLocalProxy
+      ? statements.length
+      : Math.max(1, Math.min(optionalIntEnv('SCREENER_D1_RAW_BATCH_SIZE', 250), 500))
     const out: D1Result<T>[] = []
     let priorChunkCommitted = false
     for (let i = 0; i < statements.length; i += chunkSize) {
       const chunk = statements.slice(i, i + chunkSize)
-      const payload = {
-        batch: chunk.map((statement) => {
-          const restStatement = statement as unknown as { sql?: string; params?: unknown[] }
-          if (!restStatement.sql) {
-            throw new Error('RestD1Database.batch received a non-REST prepared statement')
-          }
-          return { sql: restStatement.sql, params: restStatement.params ?? [] }
-        }),
-      }
+      const batchItems = chunk.map((statement) => {
+        const restStatement = statement as unknown as { sql?: string; params?: unknown[] }
+        if (!restStatement.sql) {
+          throw new Error('RestD1Database.batch received a non-REST prepared statement')
+        }
+        const params = restStatement.params ?? []
+        this.validateProxyBindParams(params)
+        return { sql: restStatement.sql, params }
+      })
+      const payload = { batch: batchItems }
+      const isWrite = this.isLocalProxy
+        ? batchItems.some((item) => !isReadOnlyProxySql(item.sql))
+        : false
       let data: D1RestResponse
       let priorAttemptUnknown = false
       try {
-        const res = await this.postQueryWithOutcome(payload)
+        const res = await this.postQueryWithOutcome(payload, { isWrite })
         data = res.data
         priorAttemptUnknown = res.priorAttemptUnknown
       } catch (error) {
@@ -752,7 +1129,7 @@ export class RestD1Database implements D1Database {
         const entry: D1Result<T> = {
           results: queryRows<T>(item.results),
           success: item.success !== false,
-          meta: item.meta ?? {},
+          meta: this.finalizeMeta(item.meta),
           error: item.error,
         }
         if (entry.success === false && effectivePriorUnknown) {
@@ -768,6 +1145,9 @@ export class RestD1Database implements D1Database {
   }
 
   async exec(query: string): Promise<D1ExecResult> {
+    if (this.isLocalProxy) {
+      throw new Error('pg_exec_not_supported')
+    }
     const result = await this.execute(query, [])
     return {
       count: Number(result.meta?.changes ?? result.meta?.rows_written ?? 0),
@@ -780,12 +1160,14 @@ export class RestD1Database implements D1Database {
       console.warn(`[AllocatorContractGuard] D1 execute() no-op op=${firstSqlToken(sql)}`)
       return noopD1Result<T>(1)
     }
-    const { data, priorAttemptUnknown } = await this.postQueryWithOutcome({ sql, params })
+    this.validateProxyBindParams(params)
+    const isWrite = this.isLocalProxy ? !isReadOnlyProxySql(sql) : false
+    const { data, priorAttemptUnknown } = await this.postQueryWithOutcome({ sql, params }, { isWrite })
     const item = data.result?.[0] ?? {}
     const entry: D1Result<T> = {
       results: queryRows<T>(item.results),
       success: item.success !== false,
-      meta: item.meta ?? {},
+      meta: this.finalizeMeta(item.meta),
       error: item.error,
     }
     if (entry.success === false && priorAttemptUnknown) {
@@ -795,7 +1177,9 @@ export class RestD1Database implements D1Database {
   }
 
   async executeRaw<T = unknown[]>(sql: string, params: unknown[]): Promise<T[]> {
-    const { data, priorAttemptUnknown } = await this.postRawWithOutcome({ sql, params })
+    this.validateProxyBindParams(params)
+    const isWrite = this.isLocalProxy ? !isReadOnlyProxySql(sql) : false
+    const { data, priorAttemptUnknown } = await this.postRawWithOutcome({ sql, params }, { isWrite })
     const item = data.result?.[0] ?? {}
     if (item.success === false) {
       throw attachPriorAttemptUnknown(
@@ -806,63 +1190,106 @@ export class RestD1Database implements D1Database {
     return rawRows<T>(item.results)
   }
 
-  private async postQueryWithOutcome(body: Record<string, unknown>): Promise<{ data: D1RestResponse; priorAttemptUnknown: boolean }> {
-    return this.postJsonWithOutcome(`${this.baseUrl}/query`, body)
+  async executePgRegistered<T = unknown>(sql: string, params: unknown[]): Promise<D1Result<T>> {
+    if (!this.isLocalProxy) {
+      throw new Error('pg_registered_requires_local_proxy')
+    }
+    this.validateProxyBindParams(params)
+    const isWrite = !isReadOnlyProxySql(sql)
+    const { data } = await this.postJsonWithOutcome(`${this.baseUrl}/pg-registered`, { sql, params }, { isWrite })
+    const item = data.result?.[0] ?? {}
+    return {
+      results: queryRows<T>(item.results),
+      success: item.success !== false,
+      meta: this.finalizeMeta(item.meta),
+      error: item.error,
+    }
   }
 
-  private async postRawWithOutcome(body: Record<string, unknown>): Promise<{ data: D1RestResponse; priorAttemptUnknown: boolean }> {
-    return this.postJsonWithOutcome(`${this.baseUrl}/raw`, body)
+  private async postQueryWithOutcome(
+    body: Record<string, unknown>,
+    options: { isWrite?: boolean } = {},
+  ): Promise<{ data: D1RestResponse; priorAttemptUnknown: boolean }> {
+    return this.postJsonWithOutcome(`${this.baseUrl}/query`, body, options)
+  }
+
+  private async postRawWithOutcome(
+    body: Record<string, unknown>,
+    options: { isWrite?: boolean } = {},
+  ): Promise<{ data: D1RestResponse; priorAttemptUnknown: boolean }> {
+    return this.postJsonWithOutcome(`${this.baseUrl}/raw`, body, options)
   }
 
   private async postJsonWithOutcome(
     url: string,
     body: Record<string, unknown>,
+    options: { isWrite?: boolean } = {},
   ): Promise<{ data: D1RestResponse; priorAttemptUnknown: boolean }> {
+    const isLocalProxyWrite = this.isLocalProxy && (options.isWrite ?? true)
+    const effectiveMaxRetries = this.isLocalProxy
+      ? resolveLocalProxyMaxRetries(isLocalProxyWrite, this.config.maxRetries)
+      : this.config.maxRetries
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${this.config.apiToken}`,
+      'Content-Type': 'application/json',
+    }
+    if (this.isLocalProxy && this.config.domain) {
+      headers['X-SV-Domain'] = this.config.domain
+    }
     const retryOutcome: FetchRetryOutcome = { priorAttemptUnknown: false }
-    const res = await fetchWithRetry(url, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${this.config.apiToken}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(body),
-    }, this.config.maxRetries, {
-      rateLimit: this.config.rateLimitPolicy === undefined
-        ? CLOUDFLARE_API_RATE_LIMIT_POLICY
-        : (this.config.rateLimitPolicy ?? undefined),
-      processDeadline: this.config.rateLimitProcessDeadline,
-      timeoutMs: this.config.requestTimeoutMs,
-      retryOutcome,
-    })
-    let text: string
     try {
-      text = await res.text()
-    } catch (error) {
-      throw attachPriorAttemptUnknown(error, true)
-    }
-    if (!res.ok) {
-      const err = new Error(`D1 REST HTTP ${res.status}: ${text.slice(0, 300)}`) as Error & {
-        status?: number
-        d1PriorAttemptUnknown?: boolean
+      const res = await fetchWithRetry(url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(body),
+      }, effectiveMaxRetries, {
+        rateLimit: this.isLocalProxy
+          ? undefined
+          : (this.config.rateLimitPolicy === undefined
+            ? CLOUDFLARE_API_RATE_LIMIT_POLICY
+            : (this.config.rateLimitPolicy ?? undefined)),
+        processDeadline: this.isLocalProxy ? undefined : this.config.rateLimitProcessDeadline,
+        timeoutMs: this.config.requestTimeoutMs,
+        retryOutcome,
+      })
+      let text: string
+      try {
+        text = await res.text()
+      } catch (error) {
+        throw attachPriorAttemptUnknown(error, true)
       }
-      err.status = res.status
-      throw attachPriorAttemptUnknown(err, retryOutcome.priorAttemptUnknown)
-    }
-    let data: D1RestResponse
-    try {
-      data = JSON.parse(text) as D1RestResponse
-    } catch (error) {
-      throw attachPriorAttemptUnknown(error, true)
-    }
-    if (!data.success) {
-      const err = new Error(`D1 REST unsuccessful: ${JSON.stringify(data.errors ?? data).slice(0, 300)}`) as Error & {
-        status?: number
-        d1PriorAttemptUnknown?: boolean
+      if (!res.ok) {
+        const err = new Error(`D1 REST HTTP ${res.status}: ${text.slice(0, 300)}`) as Error & {
+          status?: number
+          d1PriorAttemptUnknown?: boolean
+        }
+        err.status = res.status
+        throw attachPriorAttemptUnknown(err, retryOutcome.priorAttemptUnknown)
       }
-      err.status = res.status
-      throw attachPriorAttemptUnknown(err, retryOutcome.priorAttemptUnknown)
+      let data: D1RestResponse
+      try {
+        data = JSON.parse(text) as D1RestResponse
+      } catch (error) {
+        throw attachPriorAttemptUnknown(error, true)
+      }
+      if (!data.success) {
+        const err = new Error(`D1 REST unsuccessful: ${JSON.stringify(data.errors ?? data).slice(0, 300)}`) as Error & {
+          status?: number
+          d1PriorAttemptUnknown?: boolean
+        }
+        err.status = res.status
+        throw attachPriorAttemptUnknown(err, retryOutcome.priorAttemptUnknown)
+      }
+      return { data, priorAttemptUnknown: retryOutcome.priorAttemptUnknown }
+    } catch (error) {
+      if (isLocalProxyWrite) {
+        // SPEC §2.5 #5: Write error/disconnect on local proxy MUST NOT retry and MUST classify
+        // commit outcome strictly per `scripts/cloudsql/d1_commit_outcome_rules.json`.
+        const outcome = classifyD1WriteErrorOutcome(error)
+        throw attachLocalProxyCommitOutcome(error, outcome)
+      }
+      throw error
     }
-    return { data, priorAttemptUnknown: retryOutcome.priorAttemptUnknown }
   }
 }
 

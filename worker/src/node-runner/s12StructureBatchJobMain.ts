@@ -6,10 +6,14 @@ import {
   RestEvidenceArtifactWriter,
   RestKVNamespace,
   createNoopQueue,
+  createNodeProxyPgExecutor,
+  readFrozenNodeProxyRouting,
+  type FrozenNodeProxyRouting,
 } from './cloudflareRestBindings'
 import {
   runS12ResearchStructureSnapshots,
 } from '../lib/s12ResearchStructureSnapshots'
+import { runWithDbRouting } from '../lib/pgD1Adapter'
 import { withNodeSpoolLearningMirror } from '../lib/learningMirrorNodeSpool'
 import { NODE_S12_LEARNING_WRITE_TABLES } from '../lib/learningMirrorRouting'
 
@@ -36,17 +40,17 @@ function twToday(): string {
   return new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10)
 }
 
-function buildBindings(): Bindings {
+function buildBindings(frozenRouting: FrozenNodeProxyRouting | null): Bindings {
   const env = process.env
   return {
     DB: RestD1Database.optionalFromEnv(),
-    CORE_DB: RestD1Database.fromEnv('CF_D1_CORE_DB_ID'),
-    MARKET_DB: RestD1Database.fromEnv('CF_D1_MARKET_DB_ID'),
-    LEARNING_DB: RestD1Database.fromEnv('CF_D1_LEARNING_DB_ID'),
-    OPS_DB: RestD1Database.fromEnv('CF_D1_OPS_DB_ID'),
-    EXECUTION_DB: RestD1Database.fromEnv('CF_D1_EXECUTION_DB_ID'),
-    PAPER_DB: RestD1Database.fromEnv('CF_D1_PAPER_DB_ID'),
-    RESEARCH_DB: RestD1Database.fromEnv('CF_D1_RESEARCH_DB_ID'),
+    CORE_DB: RestD1Database.fromEnvForDomain('CF_D1_CORE_DB_ID', 'core', frozenRouting),
+    MARKET_DB: RestD1Database.fromEnvForDomain('CF_D1_MARKET_DB_ID', 'market', frozenRouting),
+    LEARNING_DB: RestD1Database.fromEnvForDomain('CF_D1_LEARNING_DB_ID', 'learning', frozenRouting),
+    OPS_DB: RestD1Database.fromEnvForDomain('CF_D1_OPS_DB_ID', 'ops', frozenRouting),
+    EXECUTION_DB: RestD1Database.fromEnvForDomain('CF_D1_EXECUTION_DB_ID', 'execution', frozenRouting),
+    PAPER_DB: RestD1Database.fromEnvForDomain('CF_D1_PAPER_DB_ID', 'paper', frozenRouting),
+    RESEARCH_DB: RestD1Database.fromEnvForDomain('CF_D1_RESEARCH_DB_ID', 'research', frozenRouting),
     MULTI_D1_ACTIVE_DOMAINS: env.MULTI_D1_ACTIVE_DOMAINS ?? 'learning',
     MULTI_D1_STRICT: env.MULTI_D1_STRICT ?? 'true',
     KV: RestKVNamespace.fromEnv(),
@@ -91,16 +95,31 @@ async function main(): Promise<void> {
     if (!Array.isArray(parsed)) throw new Error('invalid_s12_structure_symbols_json')
     symbols = Array.from(new Set(parsed.map((value) => String(value).trim()).filter(Boolean)))
   }
-  const baseBindings = buildBindings()
+  const frozenRouting = readFrozenNodeProxyRouting()
+  const baseBindings = buildBindings(frozenRouting)
+  const routingOptions = frozenRouting
+    ? {
+        frozenNodeProxyRouting: {
+          strict: frozenRouting.strict,
+          domains: frozenRouting.domains,
+          pgExecutorResolver: (domain: Parameters<typeof createNodeProxyPgExecutor>[0]) => (
+            frozenRouting.domains[domain].engine === 'pg'
+              ? createNodeProxyPgExecutor(domain, frozenRouting)
+              : null
+          ),
+        },
+      }
+    : {}
   const researchSymbols = symbols.length > 0
     ? symbols.map((symbol) => ({ symbol }))
     : undefined
-  const summary = await withNodeSpoolLearningMirror(
+  const summary = await runWithDbRouting(baseBindings, 'job:node-s12-structure', () => withNodeSpoolLearningMirror(
     baseBindings,
     {
       source: 'node:s12',
       runId,
       jobTables: NODE_S12_LEARNING_WRITE_TABLES,
+      outboxDb: RestD1Database.fromEnv('CF_D1_OPS_DB_ID'),
     },
     (bindings) =>
       runS12ResearchStructureSnapshots(bindings, runDate, {
@@ -111,7 +130,7 @@ async function main(): Promise<void> {
           : 's12_research_structure_snapshot',
         pendingRunId: runId,
       }),
-  )
+  ), routingOptions)
   console.log(JSON.stringify({
     task: 's12-structure-batch',
     status: 'success',

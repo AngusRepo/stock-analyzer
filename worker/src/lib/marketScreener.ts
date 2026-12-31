@@ -974,7 +974,7 @@ ON CONFLICT (artifact_id) DO UPDATE SET
   created_at = to_char(CURRENT_TIMESTAMP AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')`
 
 export const STRATEGY_REDUNDANCY_CANONICAL_HEAD_PG_SQL =
-  'SELECT run_id FROM ops.canonical_run_heads WHERE logical_run_key = $1 LIMIT 1'
+  'SELECT run_id FROM ops.canonical_run_heads WHERE logical_run_key = $1 ORDER BY logical_run_key ASC LIMIT 1'
 
 export const STRATEGY_REDUNDANCY_MATRIX_RUN_PG_SQL = `SELECT mr.producer_run_id, mr.status, mr.strategy_count, mr.expected_cell_count,
        mr.persisted_cell_count, mr.strategy_registry_checksum, mr.labeler_version,
@@ -1143,6 +1143,10 @@ ON CONFLICT (run_id) DO UPDATE SET
   metadata = EXCLUDED.metadata,
   debug_log = EXCLUDED.debug_log`
 
+export const SCREENER_FUNNEL_ITEMS_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+export const SCREENER_FUNNEL_ITEMS_ADVISORY_LOCK_PG_SQL =
+  "SELECT pg_advisory_xact_lock(hashtextextended('ops:screener_funnel_items:' || $1::text || ':' || $2::text, 0))"
+
 export const SCREENER_FUNNEL_ITEMS_INSERT_PG_SQL = `INSERT INTO ops.screener_funnel_items
   (run_id, date, symbol, name, stage, decision, reason_code, score_before, score_after, rank, evidence)
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`
@@ -1303,17 +1307,8 @@ ON CONFLICT (date, sector) DO UPDATE SET
   momentum = EXCLUDED.momentum,
   top_stocks = EXCLUDED.top_stocks`
 
-export const SCREENER_INDUSTRY_MAPPING_PG_SQL = `SELECT symbol, tag
-  FROM (
-    SELECT symbol, tag,
-           ROW_NUMBER() OVER (
-             PARTITION BY symbol ORDER BY sv_compat.sqlite_date(as_of_date) DESC NULLS LAST, tag ASC
-           ) AS rn
-      FROM market.finlab_taxonomy_tags
-     WHERE tag_type = 'industry' AND source = 'finlab.security_categories'
-  ) AS ranked
- WHERE rn = 1
- ORDER BY symbol ASC`
+export const SCREENER_INDUSTRY_MAPPING_PG_SQL =
+  "SELECT symbol, tag FROM (SELECT symbol, tag, ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY sv_compat.sqlite_date(as_of_date) DESC NULLS LAST, tag ASC) AS rn FROM market.finlab_taxonomy_tags WHERE tag_type = 'industry' AND source = 'finlab.security_categories') AS ranked WHERE rn = 1 ORDER BY symbol ASC"
 
 export const SCREENER_MARKET_LATEST_PRICE_DATE_PG_SQL =
   'SELECT MAX(date) AS d FROM market.stock_prices WHERE date <= $1'

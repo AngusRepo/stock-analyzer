@@ -35,6 +35,8 @@ import {
   type PgMirrorParityKvState,
 } from './pgMirrorTriggerTasks'
 import { logSchedulerResult } from './schedulerRunLogger'
+import { runWithDbRouting } from './pgD1Adapter'
+import { databaseForDataDomain } from './dataDomainRegistry'
 import { processUpdateBatch } from './updateOrchestrator'
 
 const WORKER_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
@@ -1308,4 +1310,53 @@ test('SPEC §15-7 (S3): parity HTTP 429 rate-limit preserves cursor and schedule
     (err: unknown) => isPgMirrorParityTerminalError(err) && /error_class=d1_overload_7429/.test(String(err)),
   )
   assert.equal(sent7429.length, 0)
+})
+
+test('Card #1044 SA #1: drainKvLostMarkersToOutbox stays pinned to OPS D1 when ops routes to pg_only', async () => {
+  const opsSqlite = createOpsOutboxSqliteDb()
+  const opsD1 = createSqliteD1Wrapper(opsSqlite)
+  const kv = new FakeKvNamespace(true)
+  kv.store.set('db:routing:strict', 'true')
+  for (const dom of ['core', 'market', 'execution', 'paper', 'research']) {
+    kv.store.set(`db:routing:v1:${dom}`, JSON.stringify({ mode: 'd1_only' }))
+  }
+  kv.store.set('db:routing:v1:ops', JSON.stringify({ mode: 'pg_only' }))
+  const lostKey = buildPgMirrorLostKvKey('20261230', 'sa1lost01')
+  kv.store.set(lostKey, serializePgMirrorLostValue(['predictions']))
+
+  let pgOpens = 0
+  const env: any = {
+    KV: kv as unknown as KVNamespace,
+    OPS_DB: opsD1,
+    DB: opsD1,
+    HYPERDRIVE: { connectionString: 'postgres://unused@127.0.0.1:5432/unused' },
+    MULTI_D1_ACTIVE_DOMAINS: 'ops,learning',
+    MULTI_D1_STRICT: 'true',
+  }
+  try {
+    const drained = await runWithDbRouting(
+      env,
+      'test:sa1-kv-lost-drain',
+      async () => {
+        assert.notEqual(databaseForDataDomain(env, 'ops'), opsD1)
+        return drainKvLostMarkersToOutbox(env, { nowUtc: '2026-12-30 10:00:00' })
+      },
+      {
+        clientFactory: async () => {
+          pgOpens += 1
+          throw new Error('PG must NEVER be opened for drainKvLostMarkersToOutbox')
+        },
+      },
+    )
+    assert.equal(pgOpens, 0)
+    assert.equal(drained.converted, 1)
+    assert.equal(drained.failed, 0)
+    assert.equal(kv.store.has(lostKey), false)
+    const rows = opsSqlite.prepare('SELECT kind, error_class, tables_json FROM pg_mirror_outbox_v1').all() as any[]
+    assert.equal(rows.length, 1)
+    assert.equal(rows[0].kind, 'table_dirty')
+    assert.equal(rows[0].error_class, 'kv_lost')
+  } finally {
+    opsSqlite.close()
+  }
 })

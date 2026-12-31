@@ -90,7 +90,8 @@ WALK_SKIP_DIRS: frozenset[str] = frozenset(
 SKIP_PATH_RE = re.compile(
     r"(\.test\.|/tests?/|_test\.py$|/test_|/fixtures/|/__tests__/|"
     r"domain-migrations/|/migrations/|domain-schemas/|\.d\.ts$|"
-    r"\.testSupport\.ts$|^scripts/cloudsql/|/node_modules/|/\.venv/|/vendor/|/worker-dist/)"
+    r"\.testSupport\.ts$|^scripts/cloudsql/|^worker/src/generated/|^ml-controller/services/generated/|"
+    r"/node_modules/|/\.venv/|/vendor/|/worker-dist/)"
 )
 
 STATIC_OR_DYNAMIC_SQL_RE = re.compile(

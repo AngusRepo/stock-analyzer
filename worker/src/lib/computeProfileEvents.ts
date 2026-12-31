@@ -1,5 +1,6 @@
 import type { Bindings } from '../types'
 import { databaseForDataDomain } from './dataDomainRegistry'
+import { isMissingTableError } from './d1ErrorClassification'
 
 export interface ComputeProfileEventInput {
   eventDate?: string | null
@@ -68,10 +69,6 @@ function encodeJson(value: unknown): string {
 function dateFrom(value: unknown): string {
   if (typeof value === 'string' && value.length >= 10) return value.slice(0, 10)
   return new Date().toISOString().slice(0, 10)
-}
-
-function isMissingTableError(error: unknown): boolean {
-  return /no such table/i.test(String(error))
 }
 
 async function runSafely(action: () => Promise<unknown>, label: string): Promise<void> {

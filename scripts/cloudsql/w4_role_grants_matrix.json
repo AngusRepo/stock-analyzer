@@ -93,11 +93,11 @@
       "ml-controller/services/broker_execution_repository.py",
       "ml-controller/services/d1_domain_client.py"
     ],
-    "packaged_python_files_count": 20,
+    "packaged_python_files_count": 22,
     "paper_isolation_evidence": "All 20 packaged Python files in Dockerfile.execution-gateway inspected; only broker_execution_repository.py executes SQL (3 tables in execution schema). finlab_execution_adapter.py explicitly documents never writing paper-trade lifecycle rows; shadow/live services validate HMAC-signed packets without querying paper DB.",
     "paper_tables_accessed": []
   },
-  "inventory_sha256": "29c11d65b12992331ff0424a9fa0402976f7ad4d68775765fb53d19b4a1baaa6",
+  "inventory_sha256": "07b3339c90855c30e055ede558c25e2d76c1e2b8e84aa51539be469c3dc5db61",
   "inventory_source": "scripts/cloudsql/all_sql_inventory.json",
   "inventory_statement_count": 3374,
   "roles": {
@@ -6423,7 +6423,7 @@
               "SELECT"
             ],
             "sequence_columns": [],
-            "source_file_count": 2
+            "source_file_count": 1
           },
           "r33_roster_selection_v1": {
             "object_type": "table",
@@ -6529,7 +6529,7 @@
               "SELECT"
             ],
             "sequence_columns": [],
-            "source_file_count": 2
+            "source_file_count": 1
           },
           "concept_buzz": {
             "object_type": "table",
@@ -6577,7 +6577,7 @@
               "SELECT"
             ],
             "sequence_columns": [],
-            "source_file_count": 2
+            "source_file_count": 1
           },
           "technical_indicators": {
             "object_type": "table",
@@ -6585,7 +6585,7 @@
               "SELECT"
             ],
             "sequence_columns": [],
-            "source_file_count": 2
+            "source_file_count": 1
           },
           "theme_signals": {
             "object_type": "table",
@@ -6643,7 +6643,7 @@
               "SELECT"
             ],
             "sequence_columns": [],
-            "source_file_count": 2
+            "source_file_count": 1
           },
           "scheduler_execution_tickets_v1": {
             "object_type": "table",

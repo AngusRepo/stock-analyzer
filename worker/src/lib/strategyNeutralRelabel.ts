@@ -3292,7 +3292,7 @@ SELECT strategy_id, version, name, status, owner, alpha_bucket,
    WHEN 'shadow' THEN 2
    WHEN 'research' THEN 3
    ELSE 4
- END, strategy_id ASC, updated_at DESC, legacy_rowid ASC
+ END ASC, strategy_id ASC, updated_at DESC, legacy_rowid ASC
 `.trim()
 
 export const STRATEGY_NEUTRAL_RELABEL_MARK_REBUILD_PENDING_PG_SQL = `

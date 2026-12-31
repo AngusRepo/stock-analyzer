@@ -1,7 +1,12 @@
 name = "stockvision-worker"
 main = "src/index.ts"
-compatibility_date = "2024-07-01"
-compatibility_flags = ["nodejs_compat"]
+compatibility_date = "2024-09-23"
+# SPEC §2.6: ignore_custom_ports + internal_writable_stream_abort_does_not_clear_queue for Hyperdrive/PG over workerd.
+compatibility_flags = [
+  "nodejs_compat",
+  "ignore_custom_ports",
+  "internal_writable_stream_abort_does_not_clear_queue",
+]
 
 [version_metadata]
 binding = "CF_VERSION_METADATA"

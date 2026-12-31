@@ -569,8 +569,10 @@ class SqliteOpsD1Executor:
 
 
 def _default_ops_d1_executor() -> D1ExecutorProtocol:
-    from services.d1_domain_client import D1DataDomain, DomainD1Client
-    return DomainD1Client(D1DataDomain.OPS)
+    # SPEC §8.1 #6 / Card #1044 SA #1: pg_mirror_outbox_v1 stays on OPS D1 permanently,
+    # even when `ops` is routed to PostgreSQL (`pg_only`).
+    from services.d1_domain_client import d1_mirror_outbox_client
+    return d1_mirror_outbox_client()
 
 
 def _row_to_entry(row: Mapping[str, Any]) -> OutboxEntry:

@@ -11,7 +11,8 @@
  * Never logs or returns DSNs, tokens, secrets, SQL payloads, or raw exception messages.
  */
 import { isoStamp } from './chain'
-import { isIsoDate, type MonitoringEnv } from './env'
+import { isMissingTableError } from '../lib/d1ErrorClassification'
+import { isIsoDate, monitoringPgMirrorOutboxDb, type MonitoringEnv } from './env'
 
 export const PG_MIRROR_DOMAIN = 'learning' as const
 export const PG_MIRROR_ROUTING_LEARNING_KEY = 'db:routing:v1:learning' as const
@@ -433,7 +434,7 @@ async function readParityKv(
 
 function isMissingOutboxTableError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err ?? '')
-  return /no such table\s*:\s*pg_mirror_outbox_v1/i.test(msg)
+  return /no such table\s*:\s*pg_mirror_outbox_v1/i.test(msg) || isMissingTableError(err)
 }
 
 function emptyOutbox(status: 'not_enabled' | 'unknown', reason: string): PgMirrorOutboxReport {
@@ -553,7 +554,7 @@ export async function pgMirrorLearningReport(
 ): Promise<PgMirrorLearningReport> {
   const [routing, outbox, daily, weekly] = await Promise.all([
     readRoutingKv(env.KV),
-    readOutboxState(env.OPS_DB, nowMs),
+    readOutboxState(monitoringPgMirrorOutboxDb(env), nowMs),
     readParityKv(env.KV, 'daily', nowMs),
     readParityKv(env.KV, 'weekly', nowMs),
   ])

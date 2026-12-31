@@ -324,7 +324,7 @@ export const LOAD_CHIP_RECONCILE_CANONICAL_ROWS_PG_SQL =
   'SELECT stock_id, foreign_net, trust_net, dealer_net FROM market.canonical_chip_daily WHERE date = $1'
 
 export const LOAD_CHIP_RECONCILE_STOCKS_PG_SQL =
-  'SELECT id, symbol FROM core.stocks'
+  'SELECT id, symbol FROM core.stocks ORDER BY id ASC'
 
 export function buildLoadChipReconcileReceiptsPgSql(dateCount: number): string {
   if (dateCount < 1) throw new Error('dateCount must be >= 1')

@@ -11,7 +11,7 @@ def build_load_stock_identities_by_symbols_pg_sql(symbol_count: int) -> str:
     if symbol_count < 1:
         raise ValueError("symbol_count must be >= 1")
     placeholders = ", ".join(f"${idx}" for idx in range(1, symbol_count + 1))
-    return f"SELECT id, symbol FROM core.stocks WHERE symbol IN ({placeholders})"
+    return f"SELECT id, symbol FROM core.stocks WHERE symbol IN ({placeholders}) ORDER BY id ASC"
 
 
 def build_load_latest_closes_by_stock_ids_pg_sql(stock_id_count: int) -> str:

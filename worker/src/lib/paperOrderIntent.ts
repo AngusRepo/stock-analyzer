@@ -1,12 +1,9 @@
 import { paperAccountId, paperExecutionDate } from './paperExecutionScope'
 import type { Bindings } from '../types'
+import { isMissingTableError } from './d1ErrorClassification'
 import { paperDomainDatabase } from './paperDomainDatabase'
 import { readL4EntryContinuation } from './l4EntryContinuation'
 
-
-function isMissingTableError(error: unknown): boolean {
-  return /no such table/i.test(String(error))
-}
 
 export interface PaperOrderIntent {
   acquired: boolean

@@ -33,40 +33,48 @@ def _extract_terminal(stdout: str) -> dict:
 
 
 def _run_node(run_date: str, run_id: str, source: str) -> dict:
+    from services.node_pg_proxy import node_pg_proxy_session
+
     entrypoint = Path(os.environ.get(
         "S12_STRUCTURE_NODE_ENTRYPOINT",
         "/app/worker-dist/src/node-runner/s12StructureBatchJobMain.js",
     ))
     if not entrypoint.exists():
         raise RuntimeError(f"s12 structure node entrypoint not found: {entrypoint}")
-    spool_dir, spool_path = pg_mirror_apply.create_spool_file()
-    child_env = pg_mirror_apply.prepare_node_child_env(os.environ, spool_path=spool_path)
-    try:
-        completed = subprocess.run(
-            [
-                os.environ.get("S12_STRUCTURE_NODE_COMMAND", "node"),
-                str(entrypoint),
-                "--date", run_date,
-                "--run-id", run_id,
-                "--source", source,
-            ],
-            env=child_env,
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=int(os.environ.get("S12_STRUCTURE_JOB_TIMEOUT_SECONDS", "21600")),
-        )
-    finally:
-        pg_mirror_apply.apply_spool_file(
-            spool_path,
-            source="node:s12",
-            job_tables=pg_mirror_apply.load_process_tables(
-                "node:s12",
-                fallback=pg_mirror_apply.S12_NODE_TABLES,
-            ),
-            spool_dir=spool_dir,
-            cleanup=True,
-        )
+    with node_pg_proxy_session(os.environ) as proxy_session:
+        spool_dir: Path | None = None
+        spool_path: Path | None = None
+        if not proxy_session.learning_is_pg:
+            spool_dir, spool_path = pg_mirror_apply.create_spool_file()
+        child_env = pg_mirror_apply.prepare_node_child_env(os.environ, spool_path=spool_path)
+        child_env = proxy_session.prepare_child_env(child_env)
+        try:
+            completed = subprocess.run(
+                [
+                    os.environ.get("S12_STRUCTURE_NODE_COMMAND", "node"),
+                    str(entrypoint),
+                    "--date", run_date,
+                    "--run-id", run_id,
+                    "--source", source,
+                ],
+                env=child_env,
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=int(os.environ.get("S12_STRUCTURE_JOB_TIMEOUT_SECONDS", "21600")),
+            )
+        finally:
+            if spool_path is not None:
+                pg_mirror_apply.apply_spool_file(
+                    spool_path,
+                    source="node:s12",
+                    job_tables=pg_mirror_apply.load_process_tables(
+                        "node:s12",
+                        fallback=pg_mirror_apply.S12_NODE_TABLES,
+                    ),
+                    spool_dir=spool_dir,
+                    cleanup=True,
+                )
     if completed.stdout:
         logger.info("node stdout tail:\n%s", completed.stdout[-3000:])
     if completed.stderr:
@@ -128,8 +136,13 @@ async def _run() -> int:
 
 
 def main() -> None:
+    from pg_mirror import connect as _pg_connect
+    from services.pg_d1_adapter import controller_db_routing_scope, register_default_pg_connect_fn
+
     install_pg_mirror_hook(source="controller:s12-structure-batch")
-    raise SystemExit(asyncio.run(_run()))
+    register_default_pg_connect_fn(_pg_connect.connect)
+    with controller_db_routing_scope("job:s12-structure-batch"):
+        raise SystemExit(asyncio.run(_run()))
 
 
 if __name__ == "__main__":

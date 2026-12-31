@@ -435,7 +435,7 @@ export function buildStocksBySymbolsPgSql(symbolCount: number): string {
     throw new Error('symbolCount must be a positive integer')
   }
   const ph = Array.from({ length: symbolCount }, (_, i) => `$${i + 1}`).join(',')
-  return `SELECT id, symbol FROM core.stocks WHERE symbol IN (${ph}) ORDER BY symbol ASC`
+  return `SELECT id, symbol FROM core.stocks WHERE symbol IN (${ph}) ORDER BY id ASC`
 }
 
 export function buildDailyBarsPricesPgSql(stockCount: number): string {

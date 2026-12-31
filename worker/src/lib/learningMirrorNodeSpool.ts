@@ -47,6 +47,7 @@ import {
   type OpsOutboxWriterOptions,
 } from './learningMirrorRecorder'
 import { resolveLearningMirrorRouting, type LearningMirrorEnv } from './learningMirrorRouting'
+import { currentDbRoutingScope } from './pgD1Adapter'
 import { sanitizePgMirrorTableNames } from './pgMirrorSign'
 
 export const NODE_SPOOL_MAX_BYTES = 256 * 1024 * 1024 // 256 MiB (SPEC §3.3 #3, §10-3)
@@ -441,6 +442,8 @@ export function createNodeSpoolMirrorSink(options: NodeSpoolMirrorSinkOptions): 
 export interface WithNodeSpoolLearningMirrorOptions {
   source: 'node:screener' | 'node:s12' | string
   runId?: string
+  /** Required OPS D1 over direct REST for the outbox: under ops=pg_only the job's `OPS_DB` is the PG proxy (SPEC §8.1 #6). */
+  outboxDb: D1Database
   jobTables: readonly string[]
   spoolPath?: string | null
   atomicCheckpointDir?: string | null
@@ -449,14 +452,6 @@ export interface WithNodeSpoolLearningMirrorOptions {
   now?: () => number
   logger?: LearningMirrorLogger
   metrics?: LearningMirrorMetrics
-}
-
-function resolveOpsDbForNode(env: LearningMirrorEnv): D1Database | null {
-  try {
-    return databaseForDataDomain(env as Pick<Bindings, 'DB'> & Partial<Bindings>, 'ops')
-  } catch {
-    return env.OPS_DB ?? null
-  }
 }
 
 /**
@@ -472,9 +467,44 @@ export async function withNodeSpoolLearningMirror<TEnv extends LearningMirrorEnv
   options: WithNodeSpoolLearningMirrorOptions,
   fn: (effectiveEnv: TEnv) => Promise<TResult>,
 ): Promise<TResult> {
-  const routing = await resolveLearningMirrorRouting(baseEnv, { logger: options.logger })
-  if (!routing.enabled || !baseEnv?.LEARNING_DB) {
-    return await fn(baseEnv)
+  if (!options?.outboxDb) {
+    throw new Error('pg_mirror_outbox_db_required')
+  }
+  // SPEC §2.5 #2 & #8:
+  // - When `learning` is routed to PG (via frozen routing scope), NEVER write to the D1 mirror
+  //   spool or inflight marker (prevents duplicating PG writes into the D1 mirror spool).
+  // - When running under outer Python's frozen Node proxy routing, NEVER re-read KV for
+  //   `db:routing:v1:learning` — use the exact frozen `rawMode` supplied by outer Python.
+  const activeScope = currentDbRoutingScope()
+  if (activeScope) {
+    let learningEngine: 'd1' | 'pg' | null = null
+    let learningRawMode: string | null = null
+    try {
+      learningEngine = activeScope.getEngine('learning')
+      learningRawMode = activeScope.getRawMode('learning')
+    } catch {
+      learningEngine = null
+    }
+    if (learningEngine === 'pg') {
+      return await fn(baseEnv)
+    }
+    if (activeScope.isNodeProxy && learningRawMode !== null) {
+      if (learningRawMode !== 'dual_write_read_d1' || !baseEnv?.LEARNING_DB) {
+        return await fn(baseEnv)
+      }
+      // `dual_write_read_d1` in mixed node_proxy mode (e.g. market=pg, learning=dual_write_read_d1):
+      // proceed directly to spool setup without re-reading KV.
+    } else {
+      const routing = await resolveLearningMirrorRouting(baseEnv, { logger: options.logger })
+      if (!routing.enabled || !baseEnv?.LEARNING_DB) {
+        return await fn(baseEnv)
+      }
+    }
+  } else {
+    const routing = await resolveLearningMirrorRouting(baseEnv, { logger: options.logger })
+    if (!routing.enabled || !baseEnv?.LEARNING_DB) {
+      return await fn(baseEnv)
+    }
   }
 
   const metrics = options.metrics ?? createEmptyLearningMirrorMetrics()
@@ -488,7 +518,7 @@ export async function withNodeSpoolLearningMirror<TEnv extends LearningMirrorEnv
     source: options.source,
     spoolPath,
     jobTables: options.jobTables,
-    opsDb: resolveOpsDbForNode(baseEnv),
+    opsDb: options.outboxDb,
     kv: baseEnv.KV ?? null,
     atomicCheckpointDir,
     maxSpoolBytes: options.maxSpoolBytes,

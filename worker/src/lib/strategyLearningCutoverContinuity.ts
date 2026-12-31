@@ -1,5 +1,5 @@
 import type { Bindings } from '../types'
-import { activeDataDomains } from './dataDomainRegistry'
+import { activeDataDomains, shadowDatabaseForDataDomain } from './dataDomainRegistry'
 import { requireLegacyShadowSource } from './legacyDatabase'
 import {
   ensureStrategyLearningTables,
@@ -239,13 +239,14 @@ export async function repairStrategyLearningCutoverContinuity(
   if (!activeDataDomains(env).has('learning')) {
     throw new Error('strategy_learning_cutover_continuity_requires_active_learning_domain')
   }
-  if (!env.LEARNING_DB) throw new Error('strategy_learning_cutover_continuity_learning_binding_missing')
-  if (!env.OPS_DB) throw new Error('strategy_learning_cutover_continuity_ops_binding_missing')
+  const learningDb = shadowDatabaseForDataDomain(env, 'learning')
+  if (!learningDb) throw new Error('strategy_learning_cutover_continuity_learning_binding_missing')
+  const opsDb = shadowDatabaseForDataDomain(env, 'ops')
+  if (!opsDb) throw new Error('strategy_learning_cutover_continuity_ops_binding_missing')
 
   // Migration-era parity check against the frozen legacy source.
   const legacyDb = requireLegacyShadowSource(env, 'strategy_learning_cutover_continuity')
-  const learningDb = env.LEARNING_DB
-  const heads = await loadCanonicalHeads(env.OPS_DB, input.startDate, input.asOfDate)
+  const heads = await loadCanonicalHeads(opsDb, input.startDate, input.asOfDate)
   const canonicalRunIds = Object.fromEntries(heads.map((row) => [row.signal_date, row.run_id]))
   const legacyRouteRows = await loadLegacyRouteRows(
     legacyDb, input.startDate, input.asOfDate, canonicalRunIds,

@@ -142,14 +142,14 @@ def build_active8_nav_baseline_registry_by_ids_pg_sql(count: int) -> str:
     if count < 1:
         raise ValueError('active8_nav_baseline_empty_in_list')
     slots = ', '.join(f'${i}' for i in range(1, count + 1))
-    return f'SELECT {_ACTIVE8_NAV_BASELINE_REGISTRY_COLS} FROM learning.model_artifact_registry WHERE artifact_id IN ({slots})'
+    return f'SELECT {_ACTIVE8_NAV_BASELINE_REGISTRY_COLS} FROM learning.model_artifact_registry WHERE artifact_id IN ({slots}) ORDER BY artifact_id ASC'
 
 
 def build_active8_nav_baseline_pointers_by_models_pg_sql(count: int) -> str:
     if count < 1:
         raise ValueError('active8_nav_baseline_empty_in_list')
     slots = ', '.join(f'${i}' for i in range(1, count + 1))
-    return f'SELECT {_ACTIVE8_NAV_BASELINE_POINTER_COLS} FROM learning.model_champion_pointers WHERE model_name IN ({slots})'
+    return f'SELECT {_ACTIVE8_NAV_BASELINE_POINTER_COLS} FROM learning.model_champion_pointers WHERE model_name IN ({slots}) ORDER BY model_name ASC'
 
 
 def build_active8_nav_baseline_open_history_by_models_pg_sql(count: int) -> str:

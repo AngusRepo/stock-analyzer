@@ -15,7 +15,7 @@
     "core.stocks_route.by_id_post_insert": "6e887119014712a494ec5f6507a794c06795a57eb1234ec443ef1f3e679d362b",
     "core.stocks_route.by_id_post_update": "6e887119014712a494ec5f6507a794c06795a57eb1234ec443ef1f3e679d362b",
     "core.stocks_route.by_id_refresh": "6e887119014712a494ec5f6507a794c06795a57eb1234ec443ef1f3e679d362b",
-    "core.stocks_route.by_symbols_2": "34937836c9fb1016c0b4b06021b7a98eb143df6153f3cd9b2730aa7470f944d6",
+    "core.stocks_route.by_symbols_2": "326e9ec2f97872e6430a177c48f6920a622e4e72555befdee891e6361cadb3ea",
     "core.stocks_route.deactivate_watchlist": "899241c9efd9afa0288743a98f3f9b701b5c57dd48c2843efd7ddd5f71ff3ad8",
     "core.stocks_route.find_by_symbol": "15b153e97061b635b56f34960a0b354ea90736edfcd1ee5400f5ef3246d57cd9",
     "core.stocks_route.identity_by_id": "088e144d5ba3a84843f1c2f172bc6ec5996c7053ab0c7168d31cc8df0ed455d7",

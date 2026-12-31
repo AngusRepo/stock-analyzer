@@ -15,6 +15,7 @@ from typing import Any
 import polars as pl
 
 from services.d1_domain_client import D1DataDomain, client_for_domain, client_proxy_for_domain
+from services.pg_native_routing import bind_flow_routing
 from services.dataset_snapshots import build_dataset_snapshot_manifest, upsert_dataset_snapshot_manifest
 from services.news_sentiment_buckets import (
     NEWS_BACKFILL_LIKE, cutoff_tw_time, fold_read_start, fold_sentiment_groups, sentiment_cutoff_utc, sentiment_group_sql,
@@ -150,7 +151,7 @@ def _query_date_range(
     workers = 1 if observation_active() else max(1, min(limit, len(chunks)))
     if workers > 1:
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            frames = [frame for frame in pool.map(read, chunks) if frame is not None]
+            frames = [frame for frame in pool.map(bind_flow_routing(read), chunks) if frame is not None]
     else:
         frames = [frame for frame in map(read, chunks) if frame is not None]
     query_count = len(chunks) + first_date_queries
@@ -723,7 +724,7 @@ def _query_canonical_fundamentals_hot(sql: str, end_date: str) -> list[dict]:
     if workers == 1:
         return [row for part in map(read, chunks) for row in part]
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        return [row for part in pool.map(read, chunks) for row in part]
+        return [row for part in pool.map(bind_flow_routing(read), chunks) for row in part]
 
 
 def _query_canonical_fundamentals(end_date: str) -> pl.DataFrame:

@@ -530,7 +530,10 @@ SELECT ${PG_MANIFEST_COLUMNS}, ${PG_END_EXPR} AS coverage_end_key, ${PG_START_EX
 export const RETENTION_PREDICTIONS_HOT_IDS_PG_SQL = `
 SELECT id
   FROM learning.predictions
- WHERE id IN (SELECT value::bigint FROM jsonb_array_elements_text($1::jsonb) AS j(value))
+ WHERE id IN (
+   SELECT value::bigint
+     FROM jsonb_array_elements_text($1::text::jsonb) AS t(value)
+ )
 `.trim()
 
 export const RETENTION_PREDICTIONS_RELEASE_PROOF_PG_SQL = `

@@ -35,11 +35,6 @@ GITHUB_TOKEN  = os.environ.get("GITHUB_TOKEN",   "")
 GITHUB_REPO_VAULT = os.environ.get("GITHUB_REPO_VAULT", "")  # e.g. "AngusRepo/stockvision-brain"
 GITHUB_REPO_MAIN  = os.environ.get("GITHUB_REPO_MAIN",  "")  # e.g. "AngusRepo/stock-analyzer"
 
-D1_API = (
-    f"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT_ID}/d1/database/{CF_D1_DB_ID}/query"
-    if CF_ACCOUNT_ID and CF_D1_DB_ID
-    else ""
-)
 GITHUB_API = "https://api.github.com"
 
 TEMPLATES_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "templates")
@@ -300,7 +295,7 @@ PG_OBSIDIAN_POSITIONS_SQL = (
 PG_OBSIDIAN_DECISION_LOGS_SQL = (
     "SELECT * FROM paper.decision_logs "
     "WHERE date = $1 "
-    "ORDER BY total_score DESC NULLS LAST"
+    "ORDER BY total_score DESC NULLS LAST, id ASC"
 )
 PG_OBSIDIAN_LATEST_WEEKLY_AUDIT_SQL = (
     "SELECT * FROM ops.weekly_audit_reports ORDER BY report_date DESC LIMIT 1"

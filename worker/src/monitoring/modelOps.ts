@@ -10,7 +10,7 @@
  *   degraded / recovery streaks against the 3-date thresholds of expected_return_serving_forward_guard.py. */
 import { publishedAlphaModelOrderProjected } from '../lib/alphaModelRoster'
 import { premarketPublicationCutoff } from '../lib/premarketPublicationWindow'
-import { addDays, TW_OFFSET_MS, twDate, type MonitoringEnv } from './env'
+import { addDays, monitoringDomainDb, TW_OFFSET_MS, twDate, type MonitoringEnv } from './env'
 import { PAPER_ACCOUNT_ID } from './paperNav'
 import { replayTableForSchema } from './opb'
 import { isTradingDay, previousTradingDay } from './tradingDay'
@@ -36,9 +36,10 @@ const REVIEWS_SQL = `SELECT trade_date, MIN(created_at) AS first_sealed_at, MAX(
 export async function policySealReport(env: MonitoringEnv, nowMs: number) {
   const today = twDate(nowMs)
   const since = addDays(today, -(SEAL_DAYS - 1))
+  const paperDb = monitoringDomainDb(env, 'paper')
   const [heads, reviews, days] = await Promise.all([
-    env.PAPER_DB.prepare(HEADS_SQL).bind(PAPER_ACCOUNT_ID, since, today).all<{ trade_date: string; plan_id: string }>(),
-    env.PAPER_DB.prepare(REVIEWS_SQL).bind(PAPER_ACCOUNT_ID, since, today)
+    paperDb.prepare(HEADS_SQL).bind(PAPER_ACCOUNT_ID, since, today).all<{ trade_date: string; plan_id: string }>(),
+    paperDb.prepare(REVIEWS_SQL).bind(PAPER_ACCOUNT_ID, since, today)
       .all<{ trade_date: string; first_sealed_at: string; last_revised_at: string; revision: number }>(),
     tradingDaysBetween(env, since, today),
   ])
@@ -122,8 +123,10 @@ async function tradingLag(env: MonitoringEnv, last: string | null, expected: str
 
 export async function opbLedgerReport(env: MonitoringEnv, nowMs: number) {
   const today = twDate(nowMs)
+  const paperDb = monitoringDomainDb(env, 'paper')
+  const learningDb = monitoringDomainDb(env, 'learning')
   const [plans, todayTrading] = await Promise.all([
-    env.PAPER_DB.prepare(LEDGER_PLANS_SQL).bind(PAPER_ACCOUNT_ID, addDays(today, -(LEDGER_PLAN_DAYS - 1)))
+    paperDb.prepare(LEDGER_PLANS_SQL).bind(PAPER_ACCOUNT_ID, addDays(today, -(LEDGER_PLAN_DAYS - 1)))
       .all<{ signal_date: string; activated: number; created_at: string; context_identity: string | null; schema_version: string | null }>(),
     isTradingDay(env, today),
   ])
@@ -133,7 +136,7 @@ export async function opbLedgerReport(env: MonitoringEnv, nowMs: number) {
   const context = latest?.context_identity ?? null
   const replayTable = replayTableForSchema(latest?.schema_version)
 
-  const tailPromise = env.LEARNING_DB
+  const tailPromise = learningDb
     .prepare(replayTable === 'v2' ? LEDGER_TAIL_V2_SQL : LEDGER_TAIL_V1_SQL)
     .bind(replayTable === 'v2' ? LEDGER_TAIL_ROWS_V2 : LEDGER_TAIL_ROWS)
     .first<{ last_known_date: string | null; last_signal_date: string | null; tail_rows: number }>()
@@ -141,7 +144,7 @@ export async function opbLedgerReport(env: MonitoringEnv, nowMs: number) {
   const countPromise = !context
     ? Promise.resolve<{ rows: number; signalDays: number | null; capped: boolean; lastSignalDate: string | null } | null>(null)
     : replayTable === 'v2'
-      ? env.LEARNING_DB.prepare(LEDGER_CONTEXT_DAYS_V2_SQL).bind(context, LEDGER_CONTEXT_DAY_CAP_V2)
+      ? learningDb.prepare(LEDGER_CONTEXT_DAYS_V2_SQL).bind(context, LEDGER_CONTEXT_DAY_CAP_V2)
           .all<{ signal_date: string; rows_in_day: number }>()
           .then((res) => {
             const dayRows = res.results ?? []
@@ -152,7 +155,7 @@ export async function opbLedgerReport(env: MonitoringEnv, nowMs: number) {
               lastSignalDate: dayRows.at(-1)?.signal_date ?? null,
             }
           })
-      : env.LEARNING_DB.prepare(LEDGER_CONTEXT_COUNT_V1_SQL).bind(context, LEDGER_CONTEXT_ROW_CAP)
+      : learningDb.prepare(LEDGER_CONTEXT_COUNT_V1_SQL).bind(context, LEDGER_CONTEXT_ROW_CAP)
           .first<{ rows_in_context: number }>()
           .then((row) => {
             const rows = Number(row?.rows_in_context ?? 0)
@@ -165,7 +168,7 @@ export async function opbLedgerReport(env: MonitoringEnv, nowMs: number) {
           })
 
   const newestPromise = context
-    ? env.LEARNING_DB
+    ? learningDb
         .prepare(replayTable === 'v2' ? LEDGER_CONTEXT_LAST_V2_SQL : LEDGER_CONTEXT_LAST_V1_SQL)
         .bind(context)
         .first<{ known_date: string }>()
@@ -227,7 +230,7 @@ type Champion = { model_name: string; version: string; effective_at: string }
 export async function modelServingReport(env: MonitoringEnv, nowMs: number) {
   const today = twDate(nowMs)
   const since = addDays(today, -(SERVING_DAYS - 1))
-  const db = env.LEARNING_DB
+  const db = monitoringDomainDb(env, 'learning')
   // Window start as the UTC instant of `since` 00:00 TW, in model_champion_history's ISO shape.
   const sinceUtc = new Date(Date.parse(`${since}T00:00:00Z`) - TW_OFFSET_MS).toISOString().slice(0, 19)
   const [models, days, prevTrading] = await Promise.all([
@@ -304,13 +307,14 @@ async function servingFusionIdentity(env: MonitoringEnv): Promise<{ artifact_id:
 }
 
 export async function servingGuardReport(env: MonitoringEnv, nowMs: number) {
-  const guard = await env.LEARNING_DB.prepare(GUARD_SQL).first<GuardRow>()
+  const learningDb = monitoringDomainDb(env, 'learning')
+  const guard = await learningDb.prepare(GUARD_SQL).first<GuardRow>()
   // pipelineDecisionMaturity: a guard row counts only when it is bound to the serving Fusion artifact and fingerprint.
   const serving = guard ? await servingFusionIdentity(env) : null
   const bound = Boolean(guard && serving?.artifact_id && serving.model_fingerprint
     && guard.artifact_id === serving.artifact_id && guard.model_fingerprint === serving.model_fingerprint)
   const evaluations = guard && bound
-    ? (await env.LEARNING_DB.prepare(GUARD_EVALUATIONS_SQL).bind(guard.artifact_id, guard.model_fingerprint, addDays(twDate(nowMs), -GUARD_EVALUATION_DAYS))
+    ? (await learningDb.prepare(GUARD_EVALUATIONS_SQL).bind(guard.artifact_id, guard.model_fingerprint, addDays(twDate(nowMs), -GUARD_EVALUATION_DAYS))
       .all<{ prediction_date: string; label_known_date: string; quality_decision: string; sample_count: number; corr_delta: number | null; spread_delta: number | null }>()).results ?? []
     : []
   const status = !guard ? 'not_applicable' : !bound ? 'mismatch' : guard.state === 'residual_bypass' ? 'bypass' : guard.degraded_streak > 0 ? 'warning' : 'monitoring'
@@ -448,7 +452,7 @@ type SignalBucketDbRow = {
 export async function signalBucketsReport(env: MonitoringEnv, nowMs: number) {
   const today = twDate(nowMs)
   const querySince = addDays(today, -SIGNAL_BUCKETS_LOOKBACK_CALENDAR_DAYS)
-  const res = await env.LEARNING_DB
+  const res = await monitoringDomainDb(env, 'learning')
     .prepare(SIGNAL_BUCKETS_SQL)
     .bind(SIGNAL_BUCKETS_SCHEME, querySince)
     .all<SignalBucketDbRow>()

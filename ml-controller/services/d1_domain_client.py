@@ -118,6 +118,7 @@ def database_id_for_domain(domain: D1DataDomain | str, *, require_specific: bool
 class DomainD1Client:
     domain: D1DataDomain
     require_specific: bool = False
+    pin_d1: bool = False
 
     def _uses_mining_gateway(self) -> bool:
         # Modal has a scoped Worker token, not direct database credentials.
@@ -196,6 +197,11 @@ class DomainD1Client:
         return self._query_raw(body, sql, timeout, observed_read, observation_active)
 
     def _query_raw(self, body, sql, timeout, observed_read, observation_active) -> list[dict]:
+        if not self.pin_d1:
+            from services.pg_d1_adapter import pg_query, resolve_pg_domain_if_routed
+            pg_domain = resolve_pg_domain_if_routed(domain=self.domain.value, entry_hint="d1_domain_client.query")
+            if pg_domain is not None:
+                return pg_query(pg_domain, sql, body.get("params"), timeout=timeout)
         if not observation_active():
             data = d1_client._post(body, timeout=timeout, database_id=self.database_id)
             results = data.get("result") or []
@@ -208,7 +214,7 @@ class DomainD1Client:
             results = data.get("result") or []
             return (results[0].get("results") or []) if results else []
         def batch_fetch(requests):
-            return d1_client.read_raw_batch(requests, database_id=database_id, timeout=timeout)
+            return d1_client.read_raw_batch(requests, database_id=database_id, timeout=timeout, domain=self.domain.value)
         return observed_read((database_id, json.dumps(request, sort_keys=True, allow_nan=False)),
                              sql, fetch, batch=((database_id, timeout), request, batch_fetch))
 
@@ -222,6 +228,11 @@ class DomainD1Client:
             return d1_client.execute(sql, params, timeout=timeout)
         if allocator_contract_guard_enabled():
             return {"success": True, "meta": d1_client._noop_write_meta(1), "results": []}
+        if not self.pin_d1:
+            from services.pg_d1_adapter import pg_execute, resolve_pg_domain_if_routed
+            pg_domain = resolve_pg_domain_if_routed(domain=self.domain.value, entry_hint="d1_domain_client.execute")
+            if pg_domain is not None:
+                return pg_execute(pg_domain, sql, params, timeout=timeout)
         body: dict[str, Any] = {"sql": sql}
         if params:
             body["params"] = params
@@ -252,6 +263,11 @@ class DomainD1Client:
                 "changes_total": total,
                 "mode": "allocator_contract_noop",
             }
+        if not self.pin_d1:
+            from services.pg_d1_adapter import pg_batch_execute, resolve_pg_domain_if_routed
+            pg_domain = resolve_pg_domain_if_routed(domain=self.domain.value, entry_hint="d1_domain_client.batch_execute")
+            if pg_domain is not None:
+                return pg_batch_execute(pg_domain, statements, timeout=timeout, atomic=False)
         return d1_client._raw_batch_execute(
             statements,
             timeout=timeout,
@@ -279,6 +295,12 @@ class DomainD1Client:
             raise RuntimeError(f"Atomic D1 batch exceeds 500 statements: {len(statements)}")
         if allocator_contract_guard_enabled():
             raise RuntimeError("Atomic D1 batch cannot run while allocator contract guard is enabled")
+
+        if not self.pin_d1:
+            from services.pg_d1_adapter import pg_batch_execute, resolve_pg_domain_if_routed
+            pg_domain = resolve_pg_domain_if_routed(domain=self.domain.value, entry_hint="d1_domain_client.atomic_batch_execute")
+            if pg_domain is not None:
+                return pg_batch_execute(pg_domain, statements, timeout=timeout, atomic=True)
 
         result = d1_client._raw_batch_execute(
             statements,
@@ -322,6 +344,11 @@ class ShadowDomainD1Client:
 
 def client_for_domain(domain: D1DataDomain | str) -> DomainD1Client:
     return DomainD1Client(D1DataDomain(domain))
+
+
+def d1_mirror_outbox_client() -> DomainD1Client:
+    """SPEC §8.1 #6 / Card #1044 SA #1: OPS D1 client permanently pinned to D1 for the learning mirror outbox table."""
+    return DomainD1Client(D1DataDomain.OPS, pin_d1=True)
 
 
 class DomainD1ClientProxy:

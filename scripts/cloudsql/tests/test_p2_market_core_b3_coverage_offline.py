@@ -433,6 +433,14 @@ class TestP2MarketCoreBatch3CoverageAndGuardsOffline(unittest.TestCase):
                 for forbidden in ("routedQuery", "routed_query", "routed_execute"):
                     self.assertFalse(forbidden in src, f"Phase 1 violation: {rel} must not wire {forbidden}")
                 continue
+            if rel == "ml-controller/services/dataset_snapshot_exporter.py":
+                # PR #969 propagates contextvars across ThreadPoolExecutor via bind_flow_routing;
+                # verify zero routedQuery/routed_query/routed_execute direct wiring.
+                src = (REPO_ROOT / rel).read_text(encoding="utf-8")
+                self.assertEqual(src.count("pg_native_routing"), 1, "Only bind_flow_routing propagation allowed")
+                for forbidden in ("routedQuery", "routed_query", "routed_execute"):
+                    self.assertFalse(forbidden in src, f"Phase 1 violation: {rel} must not wire {forbidden}")
+                continue
             src = (REPO_ROOT / rel).read_text(encoding="utf-8")
             for forbidden in ("pgNativeRouting", "pg_native_routing", "routedQuery", "routed_query", "routed_execute"):
                 self.assertFalse(forbidden in src, f"Phase 1 violation: {rel} must not wire {forbidden}")

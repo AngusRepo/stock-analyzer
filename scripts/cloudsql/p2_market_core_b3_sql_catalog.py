@@ -1015,9 +1015,15 @@ def load_all_batch3_sql_pairs(repo_root: Path = REPO_ROOT) -> dict[str, Batch3Sq
         direction: str,
         d1_sql: str,
         pg_sql: str,
+        *,
+        preserve_d1_newline: bool = False,
     ) -> None:
         if sid in pairs:
             raise ValueError(f"Duplicate Batch 3 statement_id: {sid}")
+        if preserve_d1_newline:
+            d1_norm = "\n".join(inv._normalize_sql_whitespace(line) for line in d1_sql.splitlines() if line.strip())
+        else:
+            d1_norm = inv._normalize_sql_whitespace(d1_sql)
         pairs[sid] = Batch3SqlPair(
             statement_id=sid,
             inventory_key=inv_key,
@@ -1026,7 +1032,7 @@ def load_all_batch3_sql_pairs(repo_root: Path = REPO_ROOT) -> dict[str, Batch3Sq
             file=rel_file,
             pg_symbol=pg_symbol,
             direction=direction,
-            d1_sql=inv._normalize_sql_whitespace(d1_sql),
+            d1_sql=d1_norm,
             pg_sql=inv._normalize_sql_whitespace(pg_sql),
         )
 
@@ -1743,10 +1749,16 @@ def load_all_batch3_sql_pairs(repo_root: Path = REPO_ROOT) -> dict[str, Batch3Sq
             repo_root,
         ),
     )
-    # Note: inventory_all_sql misclassified leading `-- ... SELECT` as market:write:e20a27488ee2b721;
-    # the real SQL is a pure read-only SELECT (strip leading SQLite single-line comment in normalized form).
+    # Preserve the leading `-- Daily sector evidence...` comment verbatim AND restore the newline
+    # between `-- ...` and `SELECT` so SQLite executes the query cleanly in live parity tests while
+    # `canonicalize_d1_sql` still matches `worker/src/lib/marketScreener.ts` verbatim at runtime.
     d1_sf_raw = d1["market:read:f1969be691d9cb38"]
-    d1_sf_select = d1_sf_raw[d1_sf_raw.upper().index("SELECT ") :]
+    sf_idx = d1_sf_raw.upper().index("SELECT ")
+    d1_sf_sql = (
+        f"{d1_sf_raw[:sf_idx].rstrip()}\n{d1_sf_raw[sf_idx:]}"
+        if sf_idx > 0 and d1_sf_raw.lstrip().startswith("--")
+        else d1_sf_raw
+    )
     add(
         "market.screener.strategy_raw_sector_flow_2",
         "market:read:f1969be691d9cb38",
@@ -1755,13 +1767,14 @@ def load_all_batch3_sql_pairs(repo_root: Path = REPO_ROOT) -> dict[str, Batch3Sq
         rel,
         "buildStrategyRawSectorFlowPgSql(2)",
         "read",
-        d1_sf_select.replace("${placeholders}", "?,?"),
+        d1_sf_sql.replace("${placeholders}", "?,?"),
         _eval_ts_return_template(
             rel,
             "buildStrategyRawSectorFlowPgSql",
             {"placeholders": "$1, $2", "pDate": "3"},
             repo_root,
         ),
+        preserve_d1_newline=True,
     )
     add(
         "market.screener.recent_price_days_count_2",

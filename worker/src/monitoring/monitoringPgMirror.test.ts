@@ -139,7 +139,13 @@ test('env.ts KV allowlist permits only least-privilege monitoring keys and rejec
     PG_MIRROR_PARITY_WEEKLY_KEY,
     'trading:config',
     'expected-return:serving-state:v1',
+    'db:routing:strict',
+    'db:routing:v1:core',
+    'db:routing:v1:market',
+    'db:routing:v1:ops',
     'db:routing:v1:execution',
+    'db:routing:v1:paper',
+    'db:routing:v1:research',
     'holiday:2026-12-30',
     'market:twse_adhoc_closure_check:v1:2026-12-30',
     'market:twse_holiday_schedule:v2:2026',
@@ -154,7 +160,7 @@ test('env.ts KV allowlist permits only least-privilege monitoring keys and rejec
   for (const denied of [
     'pg_mirror:lost:2026-12-30',
     'pg_mirror:parity:v1:secret',
-    'db:routing:v1:paper',
+    'db:routing:v1:unknown',
     'trading:risk_config',
     'paper:cooldown:2330',
     'admin:token',
@@ -523,4 +529,115 @@ test('healthy dual-write with 0 active outbox rows runs 1 query and reports stat
   assert.equal(body.outbox.oldest_pending_at, null)
   assert.equal(body.outbox.oldest_pending_age_min, null)
   assert.equal(queries.length, 1, 'skip oldest-pending query when pending == 0')
+})
+
+test('Card #1044: pgMirror outbox monitoring stays pinned to OPS D1 through createMonitoringHandler across ops=pg_only, strict, KV unreadable, and d1_only', async () => {
+  await fx.raw.OPS_DB.prepare(`DELETE FROM pg_mirror_outbox_v1`).run()
+  await insertRows(fx.raw.OPS_DB, 'pg_mirror_outbox_v1', [{
+    flush_id: 'f-d1-pin-1',
+    domain: 'learning',
+    source: 'worker',
+    kind: 'payload',
+    tables_json: '["predictions"]',
+    keys_json: null,
+    entry_count: 3,
+    payload_parts: 1,
+    payload_mac: 'mac1',
+    error_class: 'none',
+    state: 'pending',
+    attempts: 1,
+    created_at: '2026-12-30T11:30:00.000Z',
+    last_attempt_at: '2026-12-30T11:31:00.000Z',
+    resolved_at: null,
+  }])
+
+  const keys = await accessKeys()
+  const baseKv: Record<string, string> = {
+    [PG_MIRROR_ROUTING_LEARNING_KEY]: JSON.stringify({
+      mode: 'dual_write_read_d1',
+      updated_at: '2026-12-30T11:00:00Z',
+      release_ref: 'a4685b2',
+    }),
+    [PG_MIRROR_PARITY_DAILY_KEY]: JSON.stringify(validParitySummary({ mode: 'daily', status: 'ok' })),
+    [PG_MIRROR_PARITY_WEEKLY_KEY]: JSON.stringify(validParitySummary({ mode: 'weekly', status: 'ok' })),
+  }
+
+  for (const scenario of [
+    {
+      name: 'ops=pg_only',
+      kvMap: { ...baseKv, 'db:routing:v1:ops': JSON.stringify({ mode: 'pg_only', updated_at: '2026-12-30T11:00:00Z' }) },
+      kvThrows: false,
+      strict: false,
+    },
+    {
+      name: 'ops=pg_only+strict',
+      kvMap: {
+        ...baseKv,
+        'db:routing:strict': 'true',
+        'db:routing:v1:core': JSON.stringify({ mode: 'd1_only' }),
+        'db:routing:v1:market': JSON.stringify({ mode: 'd1_only' }),
+        'db:routing:v1:ops': JSON.stringify({ mode: 'pg_only' }),
+        'db:routing:v1:execution': JSON.stringify({ mode: 'd1_only' }),
+        'db:routing:v1:paper': JSON.stringify({ mode: 'd1_only' }),
+        'db:routing:v1:research': JSON.stringify({ mode: 'd1_only' }),
+      },
+      kvThrows: false,
+      strict: true,
+    },
+    {
+      name: 'kv_unreadable',
+      kvMap: {},
+      kvThrows: true,
+      strict: true,
+    },
+    {
+      name: 'ops=d1_only',
+      kvMap: { ...baseKv, 'db:routing:v1:ops': JSON.stringify({ mode: 'd1_only' }) },
+      kvThrows: false,
+      strict: false,
+    },
+  ]) {
+    const scenarioQueries: ExecutedQuery[] = []
+    let pgClientCreated = false
+    const handler = createMonitoringHandler({
+      now: () => NOW,
+      fetch: keys.fetcher,
+      cache: null,
+      onQuery: (q) => scenarioQueries.push(q),
+      pgClientFactory: () => {
+        pgClientCreated = true
+        throw new Error(`pgMirror MUST NOT open PG in scenario=${scenario.name}`)
+      },
+    })
+    const kv = {
+      get: async (key: string, type?: string) => {
+        if (scenario.kvThrows) throw new Error('kv_outage')
+        const val = scenario.kvMap[key] ?? null
+        if (val == null) return null
+        return type === 'json' ? JSON.parse(val) : val
+      },
+    } as unknown as KVNamespace
+    const env = {
+      ...fx.env,
+      KV: kv,
+      ACCESS_TEAM_DOMAIN: TEST_TEAM,
+      ACCESS_AUD: TEST_AUD,
+      MONITORING_READ_TOKEN: TEST_TOKEN,
+      HYPERDRIVE_MONITORING: { connectionString: 'postgres://readonly@127.0.0.1:5432/unused' },
+      ...(scenario.strict ? { DB_ROUTING_STRICT: 'true' } : {}),
+    } as unknown as MonitoringEnv
+
+    const resp = await handler(
+      new Request('https://monitoring.test/v1/pg-mirror/learning', { headers: await accessHeaders(keys, NOW) }),
+      env,
+    )
+    assert.equal(resp.status, 200, `scenario=${scenario.name} must return 200`)
+    const body = await resp.json() as any
+    assert.equal(pgClientCreated, false, `scenario=${scenario.name} must never open a PG client`)
+    assert.equal(body.outbox.table_present, true, `scenario=${scenario.name} must read OPS D1 outbox table`)
+    assert.equal(body.outbox.status, 'warn', `scenario=${scenario.name} outbox status must not degrade to unknown`)
+    assert.equal(body.outbox.pending, 1, `scenario=${scenario.name} must see pending=1 from OPS D1`)
+    assert.equal(body.outbox.oldest_pending_at, '2026-12-30T11:30:00.000Z')
+    assert.equal(scenarioQueries.length, 2, `scenario=${scenario.name} ReadLedger must observe 2 D1 queries`)
+  }
 })

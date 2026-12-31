@@ -1242,7 +1242,7 @@ class TestP2MarketCoreBatch2ParityLive(unittest.TestCase):
         )
         self.multi_scon.execute(
             "INSERT INTO predictions (id, stock_id, model_name, generated_at, direction_accuracy, verified_at, actual_return_pct) "
-            "VALUES (901, 910, 'catboost', ?, 0.72, ?, 0.035), (902, 910, 'catboost::challenger', ?, 0.79, ?, 0.035)",
+            "VALUES (901, 910, 'ResidualMLP', ?, 0.72, ?, 0.035), (902, 910, 'ResidualMLP::challenger', ?, 0.79, ?, 0.035)",
             (self.recent_ts, self.now_ts, self.recent_ts, self.now_ts),
         )
         self.multi_scon.commit()
@@ -1256,7 +1256,7 @@ class TestP2MarketCoreBatch2ParityLive(unittest.TestCase):
             )
             cur.execute(
                 "INSERT INTO learning.predictions (id, stock_id, model_name, generated_at, direction_accuracy, verified_at, actual_return_pct) "
-                "VALUES (901, 910, 'catboost', %s, 0.72, %s, 0.035), (902, 910, 'catboost::challenger', %s, 0.79, %s, 0.035)",
+                "VALUES (901, 910, 'ResidualMLP', %s, 0.72, %s, 0.035), (902, 910, 'ResidualMLP::challenger', %s, 0.79, %s, 0.035)",
                 (self.recent_ts, self.now_ts, self.recent_ts, self.now_ts),
             )
         pg.commit()

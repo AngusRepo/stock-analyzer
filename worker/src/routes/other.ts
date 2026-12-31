@@ -5687,7 +5687,7 @@ export const OTHER_DAILY_REC_COUNT_FOR_DATE_PG_SQL = `
 export const OTHER_DAILY_REC_PREV_DATE_PG_SQL = `
   SELECT date
     FROM core.daily_recommendations
-   WHERE date < $1 AND ${FINAL_RECOMMENDATION_WHERE_PG}
+   WHERE date < $1 AND signal IS NOT NULL AND confidence IS NOT NULL AND score_components ILIKE '%score_v2%'
    ORDER BY date DESC
    LIMIT 1
 `

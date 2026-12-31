@@ -556,7 +556,8 @@ VALUES (
     statementKey: 'ops:read:41935295434be524',
     pgSql: `SELECT status
   FROM ops.artifact_deletion_claims_v1
- WHERE artifact_id = $1 OR r2_key = $2`,
+ WHERE artifact_id = $1 OR r2_key = $2
+ ORDER BY CASE WHEN artifact_id = $1 THEN 0 ELSE 1 END ASC, legacy_rowid ASC`,
   },
   retireOldColdArchiveManifest: {
     statementKey: 'ops:write:def788a461e0dda9',

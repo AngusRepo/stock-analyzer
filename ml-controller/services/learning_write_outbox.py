@@ -1053,13 +1053,13 @@ SELECT part_no, payload_text
  ORDER BY part_no ASC
 """.strip()
 
-REPLAY_COLD_OBJECTS_INSERT_PG_SQL = """
-INSERT INTO learning.paired_nav_cold_objects_v1 (
-  snapshot_id, payload_checksum, object_key, payload_bytes, original_part_count,
-  view_kind, view_checksum, view_part_count, verified_at, retain_until
-) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-ON CONFLICT (snapshot_id) DO NOTHING
-""".strip()
+REPLAY_COLD_OBJECTS_INSERT_PG_SQL = (
+    "INSERT INTO learning.paired_nav_cold_objects_v1 "
+    "(snapshot_id, payload_checksum, object_key, payload_bytes, original_part_count, "
+    "view_kind, view_checksum, view_part_count, verified_at, retain_until) "
+    "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) "
+    "ON CONFLICT (snapshot_id) DO NOTHING"
+)
 
 REPLAY_COLD_OBJECTS_READBACK_PG_SQL = """
 SELECT snapshot_id, payload_checksum, object_key, payload_bytes, original_part_count,
@@ -1068,13 +1068,13 @@ SELECT snapshot_id, payload_checksum, object_key, payload_bytes, original_part_c
  WHERE snapshot_id = $1
 """.strip()
 
-REPLAY_FROZEN_MANIFEST_INSERT_PG_SQL = """
-INSERT INTO learning.paired_nav_frozen_manifests_v1 (
-  snapshot_id, signal_date, source_run_id, frozen_at, payload_checksum,
-  part_count, prospective, snapshot_kind, parent_snapshot_id
-) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-ON CONFLICT (snapshot_id) DO NOTHING
-""".strip()
+REPLAY_FROZEN_MANIFEST_INSERT_PG_SQL = (
+    "INSERT INTO learning.paired_nav_frozen_manifests_v1 "
+    "(snapshot_id, signal_date, source_run_id, frozen_at, payload_checksum, "
+    "part_count, prospective, snapshot_kind, parent_snapshot_id) "
+    "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) "
+    "ON CONFLICT (snapshot_id) DO NOTHING"
+)
 
 REPLAY_FROZEN_MANIFEST_READBACK_PG_SQL = """
 SELECT snapshot_id, signal_date, source_run_id, frozen_at, payload_checksum,
@@ -1133,6 +1133,7 @@ REPLAY_PREDICTIONS_EXISTING_STOCK_IDS_PG_SQL = f"""
 SELECT DISTINCT {COL_STOCK_ID} AS stock_id
   FROM learning.predictions
  WHERE {COL_PREDICTION_DATE} = $1
+ ORDER BY {COL_STOCK_ID} ASC
 """.strip()
 
 

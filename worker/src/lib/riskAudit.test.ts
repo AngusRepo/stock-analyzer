@@ -28,6 +28,7 @@ import { ExitPreconditionUnreadableError, pollIntradayStopLoss, runEODExit } fro
 import { runIntradayCheck } from './paperEntryTasks'
 import { setupMorningPendingBuys } from './pendingBuyOrchestrator'
 import { replacePendingBuyState } from './pendingBuyStore'
+import { runWithDbRouting } from './pgD1Adapter'
 import { buildChampionTradingConfig } from './tradingConfig'
 import { l4NativeFixture } from './l4NativeFixture.testSupport'
 import { RISK_CONFIG_FIXTURE } from './riskConfig.testSupport'
@@ -893,10 +894,11 @@ test('F6 Part 2 (CR r3): real E2E sell/buy flows across stop-loss, de-risk, EOD 
       nowIso: '2026-09-14T05:20:00Z', // 13:20 TW continuous session
       routingMode: mode,
     })
+    Object.assign(fx.f.env, { DB_ROUTING_STRICT: 'true' }) // cutover marker: unreadable KV must not mean D1
     fx.enableClock()
     try {
       const alerts: RiskAuditAlertEvent[] = []
-      await runEODExit(fx.f.env, { onAuditAlert: (a) => alerts.push(a) })
+      await runWithDbRouting(fx.f.env, 'fetch', () => runEODExit(fx.f.env, { onAuditAlert: (a) => alerts.push(a) }))
       assert.equal(fx.orderCounts().sells, 1, `runEODExit/${mode}: MUST execute 1 real sell order`)
       assert.equal(alerts.length, 1, `runEODExit/${mode}: MUST emit audit alert`)
       if (mode !== 'audit_d1_fail') {
@@ -931,7 +933,7 @@ test('F6 Part 2 (CR r3): real E2E sell/buy flows across stop-loss, de-risk, EOD 
               marketRiskLevel: 'red' as const,
             }
           : undefined
-        await pollIntradayStopLoss(fx.f.env, explicitRisk, undefined, { onAuditAlert: (a) => alerts.push(a) })
+        await runWithDbRouting(fx.f.env, 'fetch', () => pollIntradayStopLoss(fx.f.env, explicitRisk, undefined, { onAuditAlert: (a) => alerts.push(a) }))
         assert.equal(
           fx.orderCounts().sells,
           1,

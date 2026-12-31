@@ -21,6 +21,7 @@ import { runDailySnapshot, runPaperAutoTrade } from './lib/paperWorkerTasks'
 import { runEODExit } from './lib/paperExitTasks'
 import { handleScheduledCron } from './lib/cronOrchestrator'
 import { withOpsRuntimeScope } from './lib/opsRuntimeScope'
+import { runWithDbRouting } from './lib/pgD1Adapter'
 import { withWorkerLearningMirror } from './lib/learningMirrorRecorder'
 import { isPipelineStageLeaseBusy } from './lib/pipelineStageLease'
 import {
@@ -175,15 +176,18 @@ app.route('/',                    adminOptunaRoutes)
 app.route('/',                    finlabExecutionLoopRoutes)
 app.route('/',                    adminTriggerRoutes)
 app.get('/api/health', async (c) => c.json(await buildWorkerHealthResponse(c.env)))
-// Every entrypoint runs inside the observability request scope (env + scheduler ticket), so helpers
-// called without env (logSchedulerRunResult) still alert and record chain stage state.
+// Every entrypoint runs inside runWithDbRouting (reads all 7 domains' KV routing ONCE per
+// invocation and closes any lazily opened Hyperdrive PG connection in finally) and the
+// observability request scope (env + scheduler ticket).
 export default {
   fetch: (...args: Parameters<typeof app.fetch>) =>
-    withWorkerLearningMirror(
-      args[1] as Bindings,
-      args[2] as Pick<ExecutionContext, 'waitUntil'> | undefined,
-      (effectiveEnv) =>
-        withOpsRuntimeScope(effectiveEnv, () => app.fetch(args[0], effectiveEnv, args[2])),
+    runWithDbRouting(args[1] as Bindings, 'fetch', () =>
+      withWorkerLearningMirror(
+        args[1] as Bindings,
+        args[2] as Pick<ExecutionContext, 'waitUntil'> | undefined,
+        (effectiveEnv) =>
+          withOpsRuntimeScope(effectiveEnv, () => app.fetch(args[0], effectiveEnv, args[2])),
+      ),
     ),
 
   async scheduled(event: ScheduledEvent, env: Bindings, ctx: ExecutionContext) {
@@ -191,8 +195,10 @@ export default {
       console.warn(`[Cron] Cloudflare scheduled trigger ignored (${event.cron}); GCP Scheduler is the production owner.`)
       return
     }
-    await withWorkerLearningMirror(env, ctx, (effectiveEnv) =>
-      withOpsRuntimeScope(effectiveEnv, () => handleScheduledCron(event, effectiveEnv, ctx)),
+    await runWithDbRouting(env, 'scheduled', () =>
+      withWorkerLearningMirror(env, ctx, (effectiveEnv) =>
+        withOpsRuntimeScope(effectiveEnv, () => handleScheduledCron(event, effectiveEnv, ctx)),
+      ),
     )
   },
 
@@ -201,54 +207,56 @@ export default {
     env: Bindings,
     ctx: ExecutionContext,
   ): Promise<void> {
-    await withWorkerLearningMirror(env, ctx, async (effectiveEnv) => {
-      // One scope per message: a ticket bound while handling one message never leaks into the next.
-      for (const msg of batch.messages) {
-        await withOpsRuntimeScope(effectiveEnv, async () => {
-          try {
-            console.log('[Queue] Delivery received', JSON.stringify({
-              messageId: msg.id, type: msg.body?.type, date: msg.body?.triggerTime,
-              runId: msg.body?.runId, attempts: msg.attempts,
-            }))
-            if (msg.body.type === 'data_domain_shadow_backfill' && msg.body.dataDomain === 'ops') {
-              console.warn('[Queue] OPS shadow backfill moved to HTTP-isolated scheduler; acknowledging legacy message')
+    await runWithDbRouting(env, 'queue', () =>
+      withWorkerLearningMirror(env, ctx, async (effectiveEnv) => {
+        // One scope per message: a ticket bound while handling one message never leaks into the next.
+        for (const msg of batch.messages) {
+          await withOpsRuntimeScope(effectiveEnv, async () => {
+            try {
+              console.log('[Queue] Delivery received', JSON.stringify({
+                messageId: msg.id, type: msg.body?.type, date: msg.body?.triggerTime,
+                runId: msg.body?.runId, attempts: msg.attempts,
+              }))
+              if (msg.body.type === 'data_domain_shadow_backfill' && msg.body.dataDomain === 'ops') {
+                console.warn('[Queue] OPS shadow backfill moved to HTTP-isolated scheduler; acknowledging legacy message')
+                msg.ack()
+                return
+              }
+              await processUpdateBatch(msg.body, effectiveEnv, {
+                runMarketScreener,
+                runMarketScreenerAsync: runScreenerV2,
+                runMLAndRiskV2,
+              })
+              console.log('[Queue] Delivery completed', msg.id)
               msg.ack()
-              return
+            } catch (e) {
+              const attempts = Math.max(1, Number(msg.attempts ?? 1))
+              if (isPipelineStageLeaseBusy(e)) {
+                // Another owner's live stage lease: redeliver after it instead of acknowledging the message away.
+                console.warn(`[Queue] ${e.message} (attempt=${attempts})`)
+                msg.retry({ delaySeconds: e.delaySeconds })
+                return
+              }
+              console.error(`[Queue] Message failed, will retry (attempt=${attempts}):`, e)
+              if (msg.body.type === 'update_batch') {
+                await recordIndicatorQueueMessageFailure(effectiveEnv, msg.body, e, attempts).catch((logError) => {
+                  console.error('[Queue] Indicator failure receipt write failed:', logError)
+                })
+                const shardIndex = Number.isFinite(msg.body.shardIndex) ? Number(msg.body.shardIndex) : 0
+                msg.retry({ delaySeconds: indicatorQueueRetryDelaySeconds(attempts, shardIndex) })
+              } else if (msg.body.type === 'active8_callback_settlement') {
+                const { recordActive8CallbackSettlementFailure } = await import('./lib/active8CallbackSettlement')
+                await recordActive8CallbackSettlementFailure(effectiveEnv, msg.body, e, attempts).catch((alertError) => {
+                  console.error('[Queue] Active-8 settlement failure alert failed:', alertError)
+                })
+                msg.retry()
+              } else {
+                msg.retry()
+              }
             }
-            await processUpdateBatch(msg.body, effectiveEnv, {
-              runMarketScreener,
-              runMarketScreenerAsync: runScreenerV2,
-              runMLAndRiskV2,
-            })
-            console.log('[Queue] Delivery completed', msg.id)
-            msg.ack()
-          } catch (e) {
-            const attempts = Math.max(1, Number(msg.attempts ?? 1))
-            if (isPipelineStageLeaseBusy(e)) {
-              // Another owner's live stage lease: redeliver after it instead of acknowledging the message away.
-              console.warn(`[Queue] ${e.message} (attempt=${attempts})`)
-              msg.retry({ delaySeconds: e.delaySeconds })
-              return
-            }
-            console.error(`[Queue] Message failed, will retry (attempt=${attempts}):`, e)
-            if (msg.body.type === 'update_batch') {
-              await recordIndicatorQueueMessageFailure(effectiveEnv, msg.body, e, attempts).catch((logError) => {
-                console.error('[Queue] Indicator failure receipt write failed:', logError)
-              })
-              const shardIndex = Number.isFinite(msg.body.shardIndex) ? Number(msg.body.shardIndex) : 0
-              msg.retry({ delaySeconds: indicatorQueueRetryDelaySeconds(attempts, shardIndex) })
-            } else if (msg.body.type === 'active8_callback_settlement') {
-              const { recordActive8CallbackSettlementFailure } = await import('./lib/active8CallbackSettlement')
-              await recordActive8CallbackSettlementFailure(effectiveEnv, msg.body, e, attempts).catch((alertError) => {
-                console.error('[Queue] Active-8 settlement failure alert failed:', alertError)
-              })
-              msg.retry()
-            } else {
-              msg.retry()
-            }
-          }
-        })
-      }
-    })
+          })
+        }
+      }),
+    )
   },
 }

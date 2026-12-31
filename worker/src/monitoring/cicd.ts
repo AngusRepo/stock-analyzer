@@ -5,6 +5,7 @@
  * tip says whether that unit had anything to deploy (its job or deploy step skipped = nothing changed for it since live).
  * A read that fails never turns into a judgment: the unit reads 讀不到 GitHub (amber), never 落後 (red) or 一致.
  * Completed runs never change, so their jobs are memoized for a week; nothing here ever returns the token. */
+import { buildPgRoutingStatus } from '../lib/pgD1Adapter'
 import type { MonitoringEnv } from './env'
 
 export const CICD_REPO = 'AngusRepo/stock-analyzer'
@@ -518,6 +519,7 @@ export async function cicdReport(env: MonitoringEnv, nowMs: number, io: CicdIo):
     return { status: 'unconfigured', repo: CICD_REPO, errors: [], main: null, runs: [], waiting: [], gate: { rows: [], latest: null, red: null },
       units,
       runs_complete: false,
+      pg_routing: buildPgRoutingStatus(env, 'HYPERDRIVE_MONITORING'),
       summary: { units_behind: null, units_split: units.filter((u) => u.state === 'split').length, waiting: null, max_wait_min: null, gate_latest: null, gate_red: null, failures: null, gate_blocked: null, noop: null, manual: null } }
   }
   const gh = github(env, io, slot)
@@ -587,6 +589,7 @@ export async function cicdReport(env: MonitoringEnv, nowMs: number, io: CicdIo):
     status: errors.size ? 'partial' : 'ok', repo: CICD_REPO, errors: [...errors],
     main: main ? { sha: short(main.sha), committed_at: main.at } : null,
     units, runs, waiting, runs_complete: runsComplete,
+    pg_routing: buildPgRoutingStatus(env, 'HYPERDRIVE_MONITORING'),
     gate: { rows: gateRows, latest: gateLatest, red: gateRows.filter((row) => row.result === 'failure').length },
     summary: {
       units_behind: units.filter((u) => u.state === 'behind').length,

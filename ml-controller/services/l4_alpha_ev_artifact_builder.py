@@ -109,7 +109,7 @@ def build_load_l4_alpha_ev_stock_symbols_pg_sql(stock_id_count: int) -> str:
     if stock_id_count < 1:
         raise ValueError("stock_id_count must be >= 1")
     placeholders = ", ".join(f"${idx}" for idx in range(1, stock_id_count + 1))
-    return f"SELECT id, symbol FROM core.stocks WHERE id IN ({placeholders})"
+    return f"SELECT id, symbol FROM core.stocks WHERE id IN ({placeholders}) ORDER BY id ASC"
 
 
 def build_load_l4_alpha_ev_daily_recommendations_pg_sql(date_count: int) -> str:

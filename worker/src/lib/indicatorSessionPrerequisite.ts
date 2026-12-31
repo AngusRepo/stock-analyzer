@@ -12,7 +12,7 @@ export const INDICATOR_SESSION_UPSERT_PG_SQL = `
   ON CONFLICT (session_date) DO UPDATE SET
     source = EXCLUDED.source,
     sample_size = EXCLUDED.sample_size,
-    materialized_at = to_char(CURRENT_TIMESTAMP AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+    materialized_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
 `
 
 /** Refresh the source-verified calendar before risk/HMM reads it. No labels or models. */

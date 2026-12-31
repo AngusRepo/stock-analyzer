@@ -6373,7 +6373,7 @@ SELECT strategy_id, version, name, status, owner, alpha_bucket,
     WHEN 'shadow' THEN 2
     WHEN 'research' THEN 3
     ELSE 4
-  END ASC, strategy_id ASC
+  END ASC, strategy_id ASC, updated_at DESC, legacy_rowid ASC
 `.trim()
 
 export const STRATEGY_LEARNING_CANDIDATES_SINGLE_DB_PG_SQL = `
@@ -6523,6 +6523,7 @@ export function buildHydrateCandidateStockIdsPgSql(symbolCount: number): string 
 SELECT id, symbol
   FROM core.stocks
  WHERE symbol IN (${placeholders})
+ ORDER BY id ASC
 `.trim()
 }
 
@@ -6545,6 +6546,10 @@ SELECT stock_id, date, open, high, low, close, volume
  ORDER BY stock_id ASC, date DESC
 `.trim()
 }
+
+export const STRATEGY_CANDIDATE_CONTEXTS_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+export const STRATEGY_CANDIDATE_CONTEXTS_ADVISORY_LOCK_PG_SQL =
+  "SELECT pg_advisory_xact_lock(hashtextextended('learning:strategy_decision_grid_repair:' || $1::text, 0))"
 
 export const STRATEGY_CANDIDATE_CONTEXTS_INSERT_PG_SQL = `
 INSERT INTO learning.strategy_candidate_contexts (

@@ -207,6 +207,16 @@ INSERT INTO paper.exit_shadow_log
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
 `.trim()
 
+export const RECORD_SELL_SETTLEMENT_LAST_ORDER_PG_SQL = `
+SELECT id
+  FROM paper.paper_orders
+ WHERE account_id = $1
+   AND symbol = $2
+   AND side = 'sell'
+ ORDER BY id DESC
+ LIMIT 1
+`.trim()
+
 export const RECORD_SELL_SETTLEMENT_LAST_ORDER_FOR_SHARE_PG_SQL = `
 SELECT id
   FROM paper.paper_orders

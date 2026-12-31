@@ -232,4 +232,4 @@ def build_repair_load_stocks_pg_sql(symbol_count: int) -> str:
     if symbol_count <= 0:
         raise ValueError("symbol_count must be positive")
     placeholders = ",".join(f"${idx}" for idx in range(1, symbol_count + 1))
-    return f"SELECT id, symbol FROM core.stocks WHERE symbol IN ({placeholders})"
+    return f"SELECT id, symbol FROM core.stocks WHERE symbol IN ({placeholders}) ORDER BY id ASC"

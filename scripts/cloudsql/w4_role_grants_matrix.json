@@ -97,7 +97,7 @@
     "paper_isolation_evidence": "All 20 packaged Python files in Dockerfile.execution-gateway inspected; only broker_execution_repository.py executes SQL (3 tables in execution schema). finlab_execution_adapter.py explicitly documents never writing paper-trade lifecycle rows; shadow/live services validate HMAC-signed packets without querying paper DB.",
     "paper_tables_accessed": []
   },
-  "inventory_sha256": "29c11d65b12992331ff0424a9fa0402976f7ad4d68775765fb53d19b4a1baaa6",
+  "inventory_sha256": "c72ccefcda312703a9b69561b6efc55efa01b4424a7ea4286230de0449bb2271",
   "inventory_source": "scripts/cloudsql/all_sql_inventory.json",
   "inventory_statement_count": 3374,
   "roles": {

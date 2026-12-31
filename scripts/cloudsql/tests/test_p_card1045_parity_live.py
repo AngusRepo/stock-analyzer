@@ -182,6 +182,8 @@ def _seed_identical_fixtures(
             (d_today, "pipeline_progress", "run-today-1", "running", "stage-2", 1, f"{d_today} 05:00:00", f"{d_today} 05:01:00", None, f"{d_today} 05:02:00", None),
             (d_prev1, "pipeline_execution", "run-prev1-1", "success", None, 1, f"{d_prev1} 05:00:00", f"{d_prev1} 05:01:00", f"{d_prev1} 05:30:00", f"{d_prev1} 05:30:00", None),
             (d_prev1, "pipeline_batches:prepare_prediction_request", "run-prev1-1", "success", "req-ok", 1, f"{d_prev1} 04:30:00", f"{d_prev1} 04:31:00", f"{d_prev1} 04:35:00", f"{d_prev1} 04:35:00", None),
+            # CR r1 #3a: verify_v2 still waiting (all other fields match) — must NOT satisfy status='success'
+            (d_prev5, "verify_v2", "run-prev5-wait", "waiting", "prod-verify-wait", 1, f"{d_prev5} 05:20:00", f"{d_prev5} 05:21:00", None, f"{d_prev5} 05:22:00", None),
         ],
     )
 
@@ -203,6 +205,8 @@ def _seed_identical_fixtures(
         ["artifact_path", "generation", "sha256", "artifact_kind", "source_ref", "registered_by", "created_at"],
         [
             ("walk_forward/w1/hmm_detector.joblib", "1001", "a" * 64, "walk_forward_hmm", "run-w1", "modal", f"{d_today} 01:00:00"),
+            # CR r1 #3c: second generation for the exact same artifact_path
+            ("walk_forward/w1/hmm_detector.joblib", "1002", "8" * 64, "walk_forward_hmm", "run-w1b", "modal", f"{d_today} 01:05:00"),
         ],
     )
 
@@ -214,6 +218,8 @@ def _seed_identical_fixtures(
         [
             ("scr-run-canon", f"screener:{d_today}:TW:production:market_screener", "ops", d_today, "market_screener", "canonical", "fp-1", "v1", "cfg-1"),
             ("scr-run-old", f"screener:{d_prev1}:TW:production:market_screener", "ops", d_prev1, "market_screener", "superseded", "fp-2", "v1", "cfg-1"),
+            # CR r1 #3f: head points to non-canonical pipeline_runs row (must fall back to latest success funnel run)
+            ("scr-run-noncanon-40", f"screener:{d_prev40}:TW:production:market_screener", "ops", d_prev40, "market_screener", "superseded", "fp-40", "v1", "cfg-1"),
         ],
     )
     insert_both(
@@ -222,6 +228,7 @@ def _seed_identical_fixtures(
         ["logical_run_key", "run_id", "promoted_at", "updated_at"],
         [
             (f"screener:{d_today}:TW:production:market_screener", "scr-run-canon", f"{d_today} 06:00:00", f"{d_today} 06:00:00"),
+            (f"screener:{d_prev40}:TW:production:market_screener", "scr-run-noncanon-40", f"{d_prev40} 06:00:00", f"{d_prev40} 06:00:00"),
         ],
     )
     insert_both(
@@ -232,6 +239,12 @@ def _seed_identical_fixtures(
             ("scr-run-canon", d_today, "success", 25, 4, f"{d_today} 06:00:00"),
             ("scr-run-old", d_prev1, "success", 20, 3, f"{d_prev1} 05:00:00"),
             ("scr-run-prev1-latest", d_prev1, "success", 22, 5, f"{d_prev1} 06:30:00"),
+            # CR r1 SA #3: same-day, same-second tie with NO canonical head (lexically larger run_id inserted FIRST)
+            ("scr-tie-z-first", d_prev5, "success", 31, 6, f"{d_prev5} 06:00:00"),
+            ("scr-tie-a-second", d_prev5, "success", 19, 2, f"{d_prev5} 06:00:00"),
+            # CR r1 #3f: non-canonical head row vs fallback success row on d_prev40
+            ("scr-run-noncanon-40", d_prev40, "success", 11, 1, f"{d_prev40} 05:00:00"),
+            ("scr-run-fallback-40", d_prev40, "success", 18, 3, f"{d_prev40} 06:10:00"),
         ],
     )
     insert_both(
@@ -255,7 +268,14 @@ def _seed_identical_fixtures(
         [
             ("art-cold-1", "ten_year_cold_archive", "ready", "ops", d_prev5, "run-drain-1", "evidence/class=ten_year_cold_archive/a1.json", "b" * 64, 4096, "d1-retention-hot-window-drain-v1", f"{d_prev5} 07:00:00", f"{d_prev5} 08:00:00", None),
             ("art-cold-del", "ten_year_cold_archive", "payload_deleted", "ops", d_prev40, "run-drain-2", "evidence/class=ten_year_cold_archive/a2.json", "c" * 64, 2048, "d1-retention-hot-window-drain-v1", f"{d_prev40} 07:00:00", f"{d_prev40} 08:00:00", f"{d_prev5} 09:00:00"),
+            # CR r1 #3d: status='ready' but payload_deleted_at IS NOT NULL (differs ONLY in payload_deleted_at)
+            ("art-cold-del-ready", "ten_year_cold_archive", "ready", "ops", d_prev5, "run-drain-3", "evidence/class=ten_year_cold_archive/a3.json", "1" * 64, 4096, "d1-retention-hot-window-drain-v1", f"{d_prev5} 07:00:00", f"{d_prev5} 08:00:00", f"{d_prev5} 09:30:00"),
+            # CR r1 #3d: status='ready' & payload_deleted_at IS NULL, but checksum_verified_at IS NULL
+            ("art-cold-unverified", "ten_year_cold_archive", "ready", "ops", d_prev5, "run-drain-4", "evidence/class=ten_year_cold_archive/a4.json", "2" * 64, 4096, "d1-retention-hot-window-drain-v1", f"{d_prev5} 07:00:00", None, None),
             ("art-s12-1", "raw_market_unreferenced", "ready", "s12_research_minute_bars", d_prev1, "run-s12-1", "evidence/class=raw_market_unreferenced/domain=s12_research_minute_bars/bar1.json", "d" * 64, 8192, "s12-research-minute-bars-v3", f"{d_prev1} 07:00:00", f"{d_prev1} 08:00:00", None),
+            # CR r1 #3e: S12 v2 version (MUST match) and v1 version (MUST NOT match)
+            ("art-s12-v2", "raw_market_unreferenced", "ready", "s12_research_minute_bars", d_prev1, "run-s12-2", "evidence/class=raw_market_unreferenced/domain=s12_research_minute_bars/bar2_v2.json", "3" * 64, 4096, "s12-research-minute-bars-v2", f"{d_prev1} 07:05:00", f"{d_prev1} 08:05:00", None),
+            ("art-s12-v1", "raw_market_unreferenced", "ready", "s12_research_minute_bars", d_prev1, "run-s12-0", "evidence/class=raw_market_unreferenced/domain=s12_research_minute_bars/bar0_v1.json", "4" * 64, 4096, "s12-research-minute-bars-v1", f"{d_prev1} 07:05:00", f"{d_prev1} 08:05:00", None),
         ],
     )
 
@@ -580,6 +600,93 @@ class TestCard1045LivePg16Parity(unittest.TestCase):
         sc2, sr2, _ = _sq_exec_raw(self.sconns["ops"], p2.d1_sql, [])
         pc2, pr2, _ = _pg_exec_raw(self.pg_conn, mut2, [])
         self.assertFalse(compare_result_sets("mut_costs_round", sc2, sr2, pc2, pr2).ok)
+
+        # CR r1 #3a: verify_callback_won_race & verify_repair_callback_won_race status='success' guard
+        for sid in (
+            "card1045.post_market_chain.verify_callback_won_race",
+            "card1045.controller_daily_workflows.verify_repair_callback_won_race",
+        ):
+            p = self.by_id[sid]
+            self._assert_read_parity(p, [d["prev5"], "run-prev5-wait", "prod-verify-wait"], allow_empty=True)
+            mut = p.pg_sql.replace("status = 'success'", "TRUE")
+            self.assertNotEqual(mut, p.pg_sql)
+            sc, sr, _ = _sq_exec_raw(self.sconns["ops"], p.d1_sql, [d["prev5"], "run-prev5-wait", "prod-verify-wait"])
+            pc, pr, _ = _pg_exec_raw(self.pg_conn, mut, [d["prev5"], "run-prev5-wait", "prod-verify-wait"])
+            self.assertEqual(len(sr), 0)
+            self.assertGreater(len(pr), 0, f"Dropping status='success' on {sid} must leak waiting row")
+
+        # CR r1 #3b: post_pipeline_attempt_count canonical_run_id guard (old run_id returns 0 rows)
+        p_att = self.by_id["card1045.admin_control.post_pipeline_attempt_count"]
+        self._assert_read_parity(p_att, [d["today"], "run-stale-old"], allow_empty=True)
+        mut_att = p_att.pg_sql.replace("canonical_run_id = $2", "($2::text IS NOT NULL OR TRUE)")
+        self.assertNotEqual(mut_att, p_att.pg_sql)
+        _, sr_att, _ = _sq_exec_raw(self.sconns["ops"], p_att.d1_sql, [d["today"], "run-stale-old"])
+        _, pr_att, _ = _pg_exec_raw(self.pg_conn, mut_att, [d["today"], "run-stale-old"])
+        self.assertEqual(len(sr_att), 0)
+        self.assertGreater(len(pr_att), 0, "Dropping canonical_run_id filter must leak current run row")
+
+        # CR r1 #3c: digest read generation filter (two generations on same artifact_path)
+        for sid in (
+            "card1045.admin_write.get_artifact_digest",
+            "card1045.admin_write.read_existing_artifact_digest",
+        ):
+            p_dig = self.by_id[sid]
+            self._assert_read_parity(p_dig, ["walk_forward/w1/hmm_detector.joblib", "1001"])
+            self._assert_read_parity(p_dig, ["walk_forward/w1/hmm_detector.joblib", "1002"])
+            mut_dig = p_dig.pg_sql.replace("generation = $2", "($2::text IS NOT NULL OR TRUE)")
+            self.assertNotEqual(mut_dig, p_dig.pg_sql)
+            sc_d, sr_d, _ = _sq_exec_raw(self.sconns["ops"], p_dig.d1_sql, ["walk_forward/w1/hmm_detector.joblib", "1002"])
+            pc_d, pr_d, _ = _pg_exec_raw(self.pg_conn, mut_dig, ["walk_forward/w1/hmm_detector.joblib", "1002"])
+            self.assertFalse(compare_result_sets(f"mut_gen_{sid}", sc_d, sr_d, pc_d, pr_d).ok)
+
+        # CR r1 #3d: retention_artifact_manifest payload_deleted_at IS NULL & checksum_verified_at IS NOT NULL
+        p_ret = self.by_id["card1045.admin_control.retention_artifact_manifest"]
+        self._assert_read_parity(p_ret, ["art-cold-del-ready"], allow_empty=True)
+        self._assert_read_parity(p_ret, ["art-cold-unverified"], allow_empty=True)
+        for clause, aid in (
+            ("payload_deleted_at IS NULL", "art-cold-del-ready"),
+            ("checksum_verified_at IS NOT NULL", "art-cold-unverified"),
+        ):
+            mut_r = p_ret.pg_sql.replace(clause, "TRUE")
+            self.assertNotEqual(mut_r, p_ret.pg_sql)
+            _, sr_r, _ = _sq_exec_raw(self.sconns["ops"], p_ret.d1_sql, [aid])
+            _, pr_r, _ = _pg_exec_raw(self.pg_conn, mut_r, [aid])
+            self.assertEqual(len(sr_r), 0)
+            self.assertEqual(len(pr_r), 1, f"Dropping {clause} must leak {aid}")
+
+        # CR r1 #3e: S12 research artifact manifest v2 version accepted & v1 rejected
+        p_s12 = self.by_id["card1045.admin_control.s12_research_artifact_manifest"]
+        v2_key = "evidence/class=raw_market_unreferenced/domain=s12_research_minute_bars/bar2_v2.json"
+        v1_key = "evidence/class=raw_market_unreferenced/domain=s12_research_minute_bars/bar0_v1.json"
+        self._assert_read_parity(p_s12, [v2_key])
+        self._assert_read_parity(p_s12, [v1_key], allow_empty=True)
+        mut_s12 = p_s12.pg_sql.replace("'s12-research-minute-bars-v2', ", "")
+        self.assertNotEqual(mut_s12, p_s12.pg_sql)
+        _, sr_v2, _ = _sq_exec_raw(self.sconns["ops"], p_s12.d1_sql, [v2_key])
+        _, pr_v2, _ = _pg_exec_raw(self.pg_conn, mut_s12, [v2_key])
+        self.assertEqual((len(sr_v2), len(pr_v2)), (1, 0), "Dropping S12 v2 from IN list must fail RED")
+
+        # CR r1 #3f & SA #3: post_screener_funnel_run p.status='canonical' guard AND same-day/same-second legacy_rowid ASC tie-breaker
+        p_sfr = self.by_id["card1045.admin_trigger.post_screener_funnel_run"]
+        # #3f: non-canonical head on d_prev40 must fall back to scr-run-fallback-40
+        params_40 = [f"screener:{d['prev40']}:TW:production:market_screener", d["prev40"]]
+        self._assert_read_parity(p_sfr, params_40)
+        _, sr_40, _ = _sq_exec_raw(self.sconns["ops"], p_sfr.d1_sql, params_40)
+        self.assertEqual(sr_40[0][0], "scr-run-fallback-40")
+        mut_canon = p_sfr.pg_sql.replace("AND p.status = 'canonical'", "")
+        self.assertNotEqual(mut_canon, p_sfr.pg_sql)
+        _, pr_40_mut, _ = _pg_exec_raw(self.pg_conn, mut_canon, params_40)
+        self.assertEqual(pr_40_mut[0][0], "scr-run-noncanon-40", "Dropping p.status='canonical' must return non-canonical head")
+
+        # SA #3: same-day, same-second tie on d_prev5 -> earlier legacy_rowid ('scr-tie-z-first') wins on BOTH SQLite and PG16
+        params_tie = [f"screener:{d['prev5']}:TW:production:market_screener", d["prev5"]]
+        self._assert_read_parity(p_sfr, params_tie)
+        _, sr_tie, _ = _sq_exec_raw(self.sconns["ops"], p_sfr.d1_sql, params_tie)
+        self.assertEqual(sr_tie[0][0], "scr-tie-z-first")
+        mut_tie = p_sfr.pg_sql.replace("legacy_rowid ASC", "run_id ASC")
+        self.assertNotEqual(mut_tie, p_sfr.pg_sql)
+        _, pr_tie_mut, _ = _pg_exec_raw(self.pg_conn, mut_tie, params_tie)
+        self.assertEqual(pr_tie_mut[0][0], "scr-tie-a-second", "Flipping legacy_rowid ASC back to run_id ASC must diverge")
 
     def test_05_sha_lockfile_verify(self) -> None:
         entries = {p.statement_id: (p.d1_sql, p.pg_sql) for p in self.pairs}

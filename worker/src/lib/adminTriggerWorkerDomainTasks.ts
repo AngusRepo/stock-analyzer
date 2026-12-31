@@ -1913,7 +1913,7 @@ export const ADMIN_TRIGGER_POST_SCREENER_FUNNEL_RUN_PG_SQL = `SELECT sfr.run_id,
      SELECT run_id
        FROM ops.screener_funnel_runs
       WHERE date = $2 AND status = 'success'
-      ORDER BY created_at DESC, run_id ASC
+      ORDER BY created_at DESC, legacy_rowid ASC
       LIMIT 1
    )
  )
